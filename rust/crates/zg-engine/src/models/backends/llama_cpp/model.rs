@@ -31,8 +31,9 @@ use crate::domain::model::{
 };
 use crate::models::{
     artifacts::{
-        ArtifactHttpClient, ArtifactSource, LocalModelBackend, ModelDownloadProgressReporter,
-        ResolveArtifacts, default_model_cache, resolve_model_artifacts,
+        ArtifactConfig, ArtifactHttpClient, ArtifactSource, LocalModelBackend,
+        ModelDownloadProgressReporter, ResolveArtifacts, default_model_cache,
+        resolve_model_artifacts,
     },
     catalog::{EmbeddingCatalogEntry, LlamaCppConfig},
     runtime::ModelComputeRuntime,
@@ -41,12 +42,14 @@ use crate::models::{
         ModelError, input_text, validate_inputs, validate_result,
     },
 };
+use crate::utils::replace_nul_with_space;
 
 mod policy;
 use crate::models::runtime::llama_config::LlamaResources;
 use policy::{LlamaExecutionBackend, LlamaExecutionBudget};
 mod pool;
 use pool::{LlamaContextPoolState, LlamaResponseSender};
+mod vision;
 mod worker;
 
 static LLAMA_BACKEND: super::backend_loading::BackendInitialization<InitializedBackend> =
@@ -92,6 +95,7 @@ pub(crate) struct LlamaCppEmbeddingModel {
 }
 
 struct LoadedLlamaModel {
+    vision: Arc<Mutex<Option<zg_llama_native::VisionContext>>>,
     contexts: LlamaContextPool,
     model: Arc<LlamaModel>,
     model_path: PathBuf,
@@ -207,18 +211,13 @@ impl LlamaCppEmbeddingModel {
         Ok(model)
     }
 
-    async fn load_model(
+    async fn resolve_gguf(
         &self,
+        artifact: &'static ArtifactConfig,
+        cache_file: &'static str,
         on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
         signal: Option<&CancellationToken>,
-        execution_lease: Option<Arc<dyn Send + Sync>>,
-    ) -> Result<LoadedLlamaModel, ModelError> {
-        let artifact = self
-            .entry
-            .download
-            .artifacts
-            .first()
-            .ok_or_else(|| ModelError::internal("llama.cpp artifact metadata is missing"))?;
+    ) -> Result<(PathBuf, ModelDownloadProgressReporter), ModelError> {
         let reporter = ModelDownloadProgressReporter::new(
             self.entry.reference,
             on_progress,
@@ -230,7 +229,7 @@ impl LlamaCppEmbeddingModel {
                 self.entry.download.hugging_face,
                 self.model_cache_dir.clone(),
             )
-            .with_local_path(artifact.path, self.entry.cache_file),
+            .with_local_path(artifact.path, cache_file),
         )
         .chain(
             self.entry
@@ -243,7 +242,7 @@ impl LlamaCppEmbeddingModel {
             ResolveArtifacts {
                 model: self.entry.reference,
                 sources,
-                artifacts: self.entry.download.artifacts,
+                artifacts: std::slice::from_ref(artifact),
                 reporter: &reporter,
                 signal,
             },
@@ -252,7 +251,25 @@ impl LlamaCppEmbeddingModel {
         let path = resolved.paths.get(artifact.path).cloned().ok_or_else(|| {
             ModelError::storage_failure("Resolved llama.cpp model artifact is missing")
         })?;
-        validate_gguf_file(&path, self.entry.uri).await?;
+        validate_gguf_file(&path, artifact.path).await?;
+        Ok((path, reporter))
+    }
+
+    async fn load_model(
+        &self,
+        on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
+        signal: Option<&CancellationToken>,
+        execution_lease: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<LoadedLlamaModel, ModelError> {
+        let artifact = self
+            .entry
+            .download
+            .artifacts
+            .first()
+            .ok_or_else(|| ModelError::internal("llama.cpp artifact metadata is missing"))?;
+        let (path, reporter) = self
+            .resolve_gguf(artifact, self.entry.cache_file, on_progress, signal)
+            .await?;
         let device = self.device;
         let resources = Arc::clone(&self.resources);
         let reporter_for_load = reporter.clone();
@@ -344,18 +361,7 @@ impl EmbeddingModel for LlamaCppEmbeddingModel {
     ) -> Result<EmbeddingResult, ModelError> {
         validate_inputs(&self.info, inputs)?;
         check_cancelled(options.signal.as_ref())?;
-        let texts = inputs
-            .iter()
-            .map(|input| {
-                let text = input_text(input)?;
-                if text.contains('\0') {
-                    return Err(ModelError::invalid_argument(
-                        "llama.cpp embedding input must not contain NUL bytes",
-                    ));
-                }
-                Ok(format_text(&text, options.purpose, self.entry.format))
-            })
-            .collect::<Result<Vec<_>, ModelError>>()?;
+
         let model = self
             .ensure_loaded(
                 options.on_progress.clone(),
@@ -364,9 +370,7 @@ impl EmbeddingModel for LlamaCppEmbeddingModel {
             )
             .await
             .map_err(|error| embed_error(self.entry, error))?;
-        let first = self
-            .embed_texts(Arc::clone(&model), texts.clone(), &options)
-            .await;
+        let first = self.embed_inputs(&model, inputs, &options).await;
         let result = match first {
             Ok(result) => result,
             Err(error) if should_fallback_to_cpu(model.gpu, &error) => {
@@ -382,7 +386,7 @@ impl EmbeddingModel for LlamaCppEmbeddingModel {
                     )
                     .await
                     .map_err(|fallback| embed_error(self.entry, fallback))?;
-                self.embed_texts(cpu, texts, &options)
+                self.embed_inputs(&cpu, inputs, &options)
                     .await
                     .map_err(|error| embed_error(self.entry, error))?
             }
@@ -507,6 +511,7 @@ fn loaded_llama_model(
 ) -> LoadedLlamaModel {
     let model = Arc::new(model);
     LoadedLlamaModel {
+        vision: Arc::default(),
         contexts: LlamaContextPool::new(Arc::clone(&model), backend, resources),
         model,
         model_path: path.to_path_buf(),
@@ -567,6 +572,40 @@ fn report_warning(
 }
 
 impl LlamaCppEmbeddingModel {
+    async fn embed_inputs(
+        &self,
+        loaded: &Arc<LoadedLlamaModel>,
+        inputs: &[Vec<Content>],
+        options: &EmbeddingOptions,
+    ) -> Result<EmbeddingResult, ModelError> {
+        // Keep text runs together for the context pool. A mixed batch still
+        // returns one vector per input and reports original truncation indices.
+        let is_text = |row: &Vec<Content>| !matches!(row.as_slice(), [Content::Image(_)]);
+        let mut result = EmbeddingResult {
+            vectors: Vec::new(),
+            truncated: Vec::new(),
+        };
+        for batch in inputs.chunk_by(|a, b| is_text(a) && is_text(b)) {
+            if let [Content::Image(image)] = batch[0].as_slice() {
+                result
+                    .vectors
+                    .push(self.embed_image(loaded, image, options).await?);
+            } else {
+                let texts = format_inputs(batch, options.purpose, self.entry.format)?;
+                let text = self.embed_texts(Arc::clone(loaded), texts, options).await?;
+                if batch.len() == inputs.len() {
+                    return Ok(text);
+                }
+                let offset = result.vectors.len();
+                result
+                    .truncated
+                    .extend(text.truncated.into_iter().map(|i| offset + i));
+                result.vectors.extend(text.vectors);
+            }
+        }
+        Ok(result)
+    }
+
     async fn embed_texts(
         &self,
         loaded: Arc<LoadedLlamaModel>,
@@ -805,13 +844,25 @@ fn lock_llama_mutex<T>(mutex: &StdMutex<T>) -> StdMutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn format_inputs(
+    inputs: &[Vec<Content>],
+    purpose: EmbeddingPurpose,
+    format: &str,
+) -> Result<Vec<String>, ModelError> {
+    inputs
+        .iter()
+        .map(|input| Ok(format_text(&input_text(input)?, purpose, format)))
+        .collect()
+}
+
 fn format_text(text: &str, purpose: EmbeddingPurpose, format: &str) -> String {
+    let text = replace_nul_with_space(text);
     if format == "qwen3" {
         return match purpose {
             EmbeddingPurpose::Query => {
                 format!("Instruct: Retrieve relevant documents for the given query\nQuery: {text}")
             }
-            EmbeddingPurpose::Document => text.to_owned(),
+            EmbeddingPurpose::Document => text.into_owned(),
         };
     }
     match purpose {

@@ -1,3 +1,5 @@
+mod overlap;
+
 use super::storage::SearchStorage;
 
 use std::{
@@ -19,8 +21,9 @@ use crate::{
         stage_trace::StageTrace,
     },
     domain::{
-        Content, Entity, EntityFragment, EntityId, FileId, FileRecord,
-        model::{EmbeddingModelInfo, EmbeddingPurpose},
+        CollectionKind, Content, EntityFragment, EntityId, FileId, FileRecord, FtsConfig,
+        ImageContent, IndexedEntity,
+        model::{EmbeddingMetric, EmbeddingModelInfo, EmbeddingPurpose},
     },
     models::{EmbeddingOptions, ModelError, ModelRuntimeLease},
     storage::types::{StoragePathFilter, StorageSearchFilter, StorageSearchHit, StoredSearchData},
@@ -41,10 +44,13 @@ const RECALL_TARGET_FACTOR: usize = 5;
 const RECALL_MIN_TARGET_CANDIDATES: usize = 50;
 
 #[derive(Clone, Debug)]
-pub(crate) struct SearchPlan {
+pub(crate) struct SearchPlan<'a> {
+    pub kinds: Vec<CollectionKind>,
+    pub query_image: Option<&'a ImageContent>,
     pub routes: Vec<SearchRoute>,
     /// Optional pre-fuse query-group IDs aligned with `routes` (preserves group identity under `--fuse`).
     pub route_group_ids: Vec<String>,
+    pub fts: Option<FtsConfig>,
     pub limit: Option<usize>,
     pub retain_covered_hits: bool,
     pub trace: bool,
@@ -52,7 +58,7 @@ pub(crate) struct SearchPlan {
     pub filter: QueryFilter,
 }
 
-impl SearchPlan {
+impl SearchPlan<'_> {
     fn group_selection(&self) -> super::ranking::GroupSelection {
         super::ranking::GroupSelection {
             limit: self.limit.unwrap_or(DEFAULT_LIMIT),
@@ -93,7 +99,7 @@ impl SearchEvidence {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SearchHit {
-    pub entity: Entity,
+    pub entity: IndexedEntity,
     pub file: FileRecord,
     pub evidence: Vec<SearchEvidence>,
     /// Source coordinates of a nested result represented by this hit.
@@ -106,7 +112,7 @@ pub(crate) struct SearchHit {
     pub trace: Option<SearchHitTrace>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SearchPlanResult {
     pub routes: Vec<ResolvedSearchRoute>,
     pub hits: Vec<SearchHit>,
@@ -118,7 +124,7 @@ pub(crate) struct SearchPlanResult {
 pub(crate) trait SearchEmbeddingRuntime: Send + Sync {
     fn info(&self) -> &EmbeddingModelInfo;
 
-    async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, ModelError>;
+    async fn embed_queries(&self, queries: &[Vec<Content>]) -> Result<Vec<Vec<f32>>, ModelError>;
 }
 
 #[async_trait]
@@ -127,13 +133,9 @@ impl SearchEmbeddingRuntime for ModelRuntimeLease {
         self.info()
     }
 
-    async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, ModelError> {
+    async fn embed_queries(&self, queries: &[Vec<Content>]) -> Result<Vec<Vec<f32>>, ModelError> {
         self.embed(
-            &queries
-                .iter()
-                .cloned()
-                .map(|text| vec![Content::Text(text)])
-                .collect::<Vec<_>>(),
+            queries,
             EmbeddingOptions {
                 purpose: EmbeddingPurpose::Query,
                 ..EmbeddingOptions::default()
@@ -156,14 +158,10 @@ impl SearchEmbeddingRuntime for RequestEmbeddingRuntime<'_> {
         self.model.info()
     }
 
-    async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, ModelError> {
+    async fn embed_queries(&self, queries: &[Vec<Content>]) -> Result<Vec<Vec<f32>>, ModelError> {
         self.model
             .embed(
-                &queries
-                    .iter()
-                    .cloned()
-                    .map(|text| vec![Content::Text(text)])
-                    .collect::<Vec<_>>(),
+                queries,
                 EmbeddingOptions {
                     purpose: EmbeddingPurpose::Query,
                     signal: self.signal.clone(),
@@ -180,7 +178,6 @@ impl SearchEmbeddingRuntime for RequestEmbeddingRuntime<'_> {
 struct RecallRoute {
     route: ResolvedSearchRoute,
     filter: Option<StorageSearchFilter>,
-    vector_route_id: Option<String>,
     is_symbol_recall: bool,
 }
 
@@ -206,15 +203,15 @@ struct InternalEvidence {
 
 pub(crate) async fn search_workspace_index(
     workspace_root: &Path,
-    plan: SearchPlan,
+    plan: SearchPlan<'_>,
     storage: &dyn SearchStorage,
-    embedding_models: &[&dyn SearchEmbeddingRuntime],
+    model: Option<&dyn SearchEmbeddingRuntime>,
 ) -> Result<SearchPlanResult, EngineError> {
     search_with_stage_trace(
         workspace_root,
         plan,
         storage,
-        embedding_models,
+        model,
         configured_paths().as_ref(),
     )
     .await
@@ -223,16 +220,11 @@ pub(crate) async fn search_workspace_index(
 #[allow(clippy::too_many_lines)]
 async fn search_with_stage_trace(
     workspace_root: &Path,
-    plan: SearchPlan,
+    plan: SearchPlan<'_>,
     storage: &dyn SearchStorage,
-    embedding_models: &[&dyn SearchEmbeddingRuntime],
+    model: Option<&dyn SearchEmbeddingRuntime>,
     watched: Option<&HashSet<PathBuf>>,
 ) -> Result<SearchPlanResult, EngineError> {
-    if embedding_models.len() > 1 {
-        return Err(EngineError::unsupported(
-            "this version supports only one embedding model per workspace",
-        ));
-    }
     let total_started = Instant::now();
     let plan_started = Instant::now();
     let routes = resolve_routes(&plan.routes, &plan.route_group_ids)?;
@@ -244,8 +236,7 @@ async fn search_with_stage_trace(
     let filter_started = Instant::now();
     let filter = search_plan_to_storage_filter(workspace_root, &plan, storage)?;
     let filter_duration = filter_started.elapsed();
-    let has_searchable_files =
-        !filter_matches_no_files(filter.as_ref()) && storage.has_indexed_fragments()?;
+    let has_searchable_files = !plan.kinds.is_empty() && !filter_matches_no_files(filter.as_ref());
 
     let embedding_started = Instant::now();
     let vectors = if has_searchable_files
@@ -253,10 +244,10 @@ async fn search_with_stage_trace(
             .iter()
             .any(|route| route.mode == SearchRouteMode::Vector)
     {
-        let model = embedding_models.first().ok_or_else(|| {
+        let model = model.ok_or_else(|| {
             EngineError::unsupported("vector search requires a configured embedding model")
         })?;
-        embed_vector_routes(&routes, *model).await?
+        embed_vector_routes(&routes, model, plan.query_image).await?
     } else {
         HashMap::new()
     };
@@ -271,6 +262,7 @@ async fn search_with_stage_trace(
             &routes,
             filter.as_ref(),
             plan.prefer_symbol,
+            &plan.kinds,
             &vectors,
             limit,
             storage,
@@ -313,8 +305,12 @@ async fn search_with_stage_trace(
         .map(|_| 1.0 / (RRF_K + 1.0))
         .sum();
     let hits = super::ranking::rank(
-        hits,
-        &routes,
+        overlap::deduplicate(hits, &routes, plan.fts.as_ref()),
+        if plan.query_image.is_some() {
+            &[]
+        } else {
+            &routes
+        },
         &plan.filter,
         maximum_rrf,
         selection,
@@ -380,7 +376,7 @@ fn resolve_routes(
         .collect()
 }
 
-fn validate_modified_range(plan: &SearchPlan) -> Result<(), EngineError> {
+fn validate_modified_range(plan: &SearchPlan<'_>) -> Result<(), EngineError> {
     if plan.filter.modified_after_epoch_ms.is_some_and(|after| {
         plan.filter
             .modified_before_epoch_ms
@@ -395,13 +391,14 @@ fn validate_modified_range(plan: &SearchPlan) -> Result<(), EngineError> {
 }
 
 struct ModelQueryVector {
-    model: String,
+    metric: EmbeddingMetric,
     values: Vec<f32>,
 }
 
 async fn embed_vector_routes(
     routes: &[ResolvedSearchRoute],
     model: &dyn SearchEmbeddingRuntime,
+    image: Option<&ImageContent>,
 ) -> Result<HashMap<String, ModelQueryVector>, EngineError> {
     let vector_routes = routes
         .iter()
@@ -412,7 +409,12 @@ async fn embed_vector_routes(
     for batch in vector_routes.chunks(maximum) {
         let queries = batch
             .iter()
-            .map(|route| route.query.clone())
+            .map(|route| {
+                vec![image.map_or_else(
+                    || Content::Text(route.query.clone()),
+                    |image| Content::Image(image.clone()),
+                )]
+            })
             .collect::<Vec<_>>();
         let embedded = model
             .embed_queries(&queries)
@@ -427,7 +429,7 @@ async fn embed_vector_routes(
             vectors.insert(
                 route.id.clone(),
                 ModelQueryVector {
-                    model: model.info().model().reference(),
+                    metric: model.info().metric(),
                     values: vector,
                 },
             );
@@ -441,6 +443,7 @@ fn collect_adaptive_recall(
     routes: &[ResolvedSearchRoute],
     filter: Option<&StorageSearchFilter>,
     prefer_symbol: bool,
+    kinds: &[CollectionKind],
     vectors: &HashMap<String, ModelQueryVector>,
     limit: usize,
     storage: &dyn SearchStorage,
@@ -460,19 +463,12 @@ fn collect_adaptive_recall(
                 SearchRouteMode::Fts => {
                     storage.search_fts(&route.route.query, depth, route.filter.as_ref())?
                 }
-                SearchRouteMode::Vector => vectors
-                    .get(route.vector_route_id.as_deref().unwrap_or(&route.route.id))
-                    .map_or_else(
-                        || Ok(Vec::new()),
-                        |vector| {
-                            storage.search_vector(
-                                &vector.model,
-                                &vector.values,
-                                depth,
-                                route.filter.as_ref(),
-                            )
-                        },
-                    )?,
+                SearchRouteMode::Vector => {
+                    let vector = vectors
+                        .get(&route.route.id)
+                        .ok_or_else(|| EngineError::internal("missing vector for recall route"))?;
+                    recall_vector(storage, kinds, vector, depth, route.filter.as_ref())?
+                }
             };
             saturated |= hits.len() >= depth;
             if let Some(observation) = observation.as_deref_mut() {
@@ -517,7 +513,7 @@ struct ActiveRouteEvidence<'a> {
 
 #[allow(clippy::too_many_lines)]
 fn word_shared_evidence_key(
-    entity: &Entity,
+    entity: &IndexedEntity,
     file: &FileRecord,
     active_routes: &[ActiveRouteEvidence<'_>],
     fts_config: Option<&crate::domain::FtsConfig>,
@@ -567,7 +563,8 @@ fn word_shared_evidence_key(
             indexed_heading_parts.push(trimmed);
         }
     }
-    let shared_heading_owned = (!indexed_heading_parts.is_empty()).then(|| indexed_heading_parts.join("\n"));
+    let shared_heading_owned =
+        (!indexed_heading_parts.is_empty()).then(|| indexed_heading_parts.join("\n"));
     let shared_heading = shared_heading_owned.as_deref();
 
     // Without a proven shared caption or indexed shared heading/scope, never fold (no `unit:` fallback!).
@@ -651,13 +648,9 @@ fn word_shared_evidence_key(
         .or_else(|| shared_heading.map(str::to_owned))
         .unwrap_or_else(|| "file_root".to_owned());
 
-    let shared_group = if all_matched_caption
-        && let Some(cap) = shared_caption
-    {
+    let shared_group = if all_matched_caption && let Some(cap) = shared_caption {
         format!("caption:{cap}")
-    } else if all_matched_heading
-        && let Some(hd) = shared_heading
-    {
+    } else if all_matched_heading && let Some(hd) = shared_heading {
         format!("heading:{hd}")
     } else {
         // Mixed routes where one matched caption and another matched heading: scope by both!
@@ -714,8 +707,15 @@ fn effective_candidate_count(
     let mut dense_ids = Vec::new();
     let mut non_dense_count = 0usize;
     for (id, candidate) in candidates {
-        if cached_word_files.get(&candidate.file_id).copied().unwrap_or(false)
-            && per_file_counts.get(&candidate.file_id).copied().unwrap_or(0) > 1
+        if cached_word_files
+            .get(&candidate.file_id)
+            .copied()
+            .unwrap_or(false)
+            && per_file_counts
+                .get(&candidate.file_id)
+                .copied()
+                .unwrap_or(0)
+                > 1
             && candidate
                 .evidence
                 .iter()
@@ -798,6 +798,35 @@ fn aggregate_word_shared_evidence_hits(
     out
 }
 
+/// Only collections sharing an embedding space reach the same vector route.
+/// Rank their union before feeding this route into reciprocal rank fusion.
+fn recall_vector(
+    storage: &dyn SearchStorage,
+    kinds: &[CollectionKind],
+    query: &ModelQueryVector,
+    limit: usize,
+    filter: Option<&StorageSearchFilter>,
+) -> Result<Vec<StorageSearchHit>, EngineError> {
+    if let [kind] = kinds {
+        return storage.search_vector(*kind, &query.values, limit, filter);
+    }
+    let mut hits = Vec::new();
+    for &kind in kinds {
+        hits.extend(storage.search_vector(kind, &query.values, limit, filter)?);
+    }
+    hits.sort_by(|left, right| {
+        let order = match query.metric {
+            EmbeddingMetric::DotProduct => right.score.total_cmp(&left.score),
+            EmbeddingMetric::Cosine | EmbeddingMetric::Euclidean => {
+                left.score.total_cmp(&right.score)
+            }
+        };
+        order.then_with(|| left.document_id.cmp(&right.document_id))
+    });
+    hits.truncate(limit);
+    Ok(hits)
+}
+
 fn build_recall_routes(
     routes: &[ResolvedSearchRoute],
     filter: Option<&StorageSearchFilter>,
@@ -807,24 +836,13 @@ fn build_recall_routes(
         .iter()
         .cloned()
         .map(|route| RecallRoute {
-            vector_route_id: (route.mode == SearchRouteMode::Vector).then(|| route.id.clone()),
             route,
             filter: filter.cloned(),
             is_symbol_recall: false,
         })
         .collect::<Vec<_>>();
     if prefer_symbol {
-        let mut symbol_routes = HashSet::new();
         for route in routes {
-            // Model expansion creates independent vector searches, while symbol
-            // recall still searches all FTS partitions for the original route.
-            let logical_id = route
-                .id
-                .split_once('@')
-                .map_or(route.id.as_str(), |(id, _)| id);
-            if !symbol_routes.insert(logical_id) {
-                continue;
-            }
             let symbol_names = extract_symbol_names(&route.query);
             if symbol_names.is_empty() {
                 continue;
@@ -833,13 +851,12 @@ fn build_recall_routes(
             symbol_filter.symbol_names = Some(symbol_names);
             output.push(RecallRoute {
                 route: ResolvedSearchRoute {
-                    id: format!("{logical_id}.prefer-symbol"),
+                    id: format!("{}.prefer-symbol", route.id),
                     mode: SearchRouteMode::Fts,
                     query: route.query.clone(),
                     original_group_id: route.original_group_id.clone(),
                 },
                 filter: Some(symbol_filter),
-                vector_route_id: None,
                 is_symbol_recall: true,
             });
         }
@@ -954,7 +971,7 @@ fn fuse_candidates(candidates: HashMap<EntityId, Candidate>) -> Vec<Candidate> {
 }
 
 fn load_candidates(
-    candidates: Vec<Candidate>,
+    mut candidates: Vec<Candidate>,
     limit: usize,
     trace: bool,
     storage: &dyn SearchStorage,
@@ -962,6 +979,23 @@ fn load_candidates(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
+    // Only code can move up during reranking. Keep the first limit images in fused
+    // order so over-recall never fetches hundreds of full-size originals.
+    let mut images_left = limit;
+    candidates.retain(|candidate| {
+        if candidate
+            .evidence
+            .first()
+            .is_none_or(|evidence| evidence.hit.collection != CollectionKind::Image)
+        {
+            return true;
+        }
+        if images_left == 0 {
+            return false;
+        }
+        images_left -= 1;
+        true
+    });
     let mut seen = HashSet::new();
     let hits = candidates
         .iter()
@@ -1133,23 +1167,27 @@ fn extract_symbol_names(query: &str) -> Vec<String> {
 
 fn search_plan_to_storage_filter(
     workspace_root: &Path,
-    plan: &SearchPlan,
+    plan: &SearchPlan<'_>,
     storage: &dyn SearchStorage,
 ) -> Result<Option<StorageSearchFilter>, EngineError> {
-    let types = crate::file_selection::file_types(
-        &plan.filter.file_types,
-        &plan.filter.excluded_file_types,
-    )?;
-    let has_types =
-        !plan.filter.file_types.is_empty() || !plan.filter.excluded_file_types.is_empty();
-    let format_path = compile_format_filter(&plan.filter);
+    compile_search_filter(workspace_root, &plan.filter, storage)
+}
+
+pub(super) fn compile_search_filter(
+    workspace_root: &Path,
+    filter: &QueryFilter,
+    storage: &dyn SearchStorage,
+) -> Result<Option<StorageSearchFilter>, EngineError> {
+    let types = crate::file_selection::file_types(&filter.file_types, &filter.excluded_file_types)?;
+    let has_types = !filter.file_types.is_empty() || !filter.excluded_file_types.is_empty();
+    let format_path = compile_format_filter(filter);
     let push_formats = format_path.is_some() && !storage.has_non_unicode_file_names()?;
     let residual_format = (!push_formats).then_some(format_path.as_ref()).flatten();
-    let needs_attributes = plan.filter.modified_after_epoch_ms.is_some()
-        || plan.filter.modified_before_epoch_ms.is_some();
+    let needs_attributes =
+        filter.modified_after_epoch_ms.is_some() || filter.modified_before_epoch_ms.is_some();
     let glob_filter = resolve_glob_filter(
         workspace_root,
-        &plan.filter.globs,
+        &filter.globs,
         || storage.has_non_unicode_file_names(),
         needs_attributes || has_types || residual_format.is_some(),
         || {
@@ -1159,7 +1197,7 @@ fn search_plan_to_storage_filter(
                     .into_iter()
                     .filter(|file| {
                         matches_file_filters(
-                            &plan.filter,
+                            filter,
                             &types,
                             residual_format,
                             &file.relative_path,
@@ -1173,7 +1211,7 @@ fn search_plan_to_storage_filter(
                     .list_file_paths()?
                     .into_iter()
                     .filter(|(_, path)| {
-                        matches_file_filters(&plan.filter, &types, residual_format, path, None)
+                        matches_file_filters(filter, &types, residual_format, path, None)
                     })
                     .collect())
             }
@@ -1184,8 +1222,7 @@ fn search_plan_to_storage_filter(
         (Some(glob), Some(formats)) => Some(all(vec![glob, formats])),
         (glob, formats) => glob.or(formats),
     };
-    let symbol_types =
-        (!plan.filter.symbol_types.is_empty()).then(|| plan.filter.symbol_types.clone());
+    let symbol_types = (!filter.symbol_types.is_empty()).then(|| filter.symbol_types.clone());
     if file_ids.is_none() && symbol_types.is_none() && path.is_none() {
         Ok(None)
     } else {
@@ -1198,9 +1235,9 @@ fn search_plan_to_storage_filter(
     }
 }
 
-fn matches_file_filters(
+pub(super) fn matches_file_filters(
     filter: &QueryFilter,
-    types: &ignore::types::Types,
+    types: &ripgrep::ignore::types::Types,
     format: Option<&StoragePathFilter>,
     relative: &Path,
     modified: Option<u64>,
@@ -1222,7 +1259,7 @@ fn matches_file_filters(
 #[cfg(test)]
 fn resolve_filtered_file_ids(
     workspace_root: &Path,
-    plan: &SearchPlan,
+    plan: &SearchPlan<'_>,
     files: &[FileRecord],
 ) -> Result<Vec<FileId>, EngineError> {
     let matcher = crate::file_selection::GlobMatcher::new(workspace_root, &plan.filter.globs)?;
@@ -1279,9 +1316,9 @@ mod tests {
     use crate::{
         EngineResult,
         domain::{
-            ByteRange, CodeMetadata, Content, Entity, EntityFragment, EntityId, EntityMetadata,
-            FileCategory, FileFormat, FileId, FileIndexStatus, FileRecord, FileSnapshot,
-            FragmentId, GlobRule, Range, SymbolType, TextRange,
+            ByteRange, CodeMetadata, CollectionKind, Content, ContentKind, Entity, EntityFragment,
+            EntityId, EntityMetadata, FileCategory, FileFormat, FileId, FileIndexStatus,
+            FileRecord, FileSnapshot, FragmentId, GlobRule, Range, SymbolType, TextRange,
             model::{EmbeddingMetric, EmbeddingModelInfo},
         },
         file_selection::GlobMatcher,
@@ -1300,31 +1337,33 @@ mod tests {
 
     struct FixtureModel {
         info: EmbeddingModelInfo,
-        calls: Arc<Mutex<Vec<Vec<String>>>>,
+        calls: Mutex<Vec<Vec<Content>>>,
     }
 
     impl FixtureModel {
         fn new() -> Self {
+            Self::with_kinds(
+                "fixture",
+                [ContentKind::Text, ContentKind::Code, ContentKind::Image],
+            )
+        }
+
+        fn text_only() -> Self {
+            Self::with_kinds("prose", [ContentKind::Text, ContentKind::Code])
+        }
+
+        fn with_kinds(name: &str, kinds: impl IntoIterator<Item = ContentKind>) -> Self {
             Self {
                 info: EmbeddingModelInfo::new(
-                    crate::domain::model::ModelInfo::new(
-                        "local".to_owned(),
-                        "fixture".to_owned(),
-                        [
-                            crate::domain::ContentKind::Text,
-                            crate::domain::ContentKind::Code,
-                            crate::domain::ContentKind::Image,
-                        ],
-                        8,
-                    )
-                    .expect("valid model metadata"),
+                    crate::domain::model::ModelInfo::new("local", name, kinds, 8)
+                        .expect("valid model metadata"),
                     2,
                     EmbeddingMetric::Cosine,
                     None,
                     None,
                 )
                 .expect("valid embedding metadata"),
-                calls: Arc::new(Mutex::new(Vec::new())),
+                calls: Mutex::default(),
             }
         }
     }
@@ -1335,13 +1374,22 @@ mod tests {
             &self.info
         }
 
-        async fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>, ModelError> {
+        async fn embed_queries(
+            &self,
+            queries: &[Vec<Content>],
+        ) -> Result<Vec<Vec<f32>>, ModelError> {
             self.calls
                 .lock()
                 .expect("query call mutex")
-                .push(queries.to_vec());
+                .extend_from_slice(queries);
             Ok(queries.iter().map(|_| vec![0.25, 0.75]).collect())
         }
+    }
+
+    #[derive(Clone)]
+    struct FixtureEntity {
+        entity: Entity,
+        file: FileRecord,
     }
 
     struct FixtureStorage {
@@ -1349,7 +1397,7 @@ mod tests {
         forbid_enumeration: bool,
         fts_config: Option<crate::domain::FtsConfig>,
         files: Vec<FileRecord>,
-        entities: HashMap<String, StoredEntity>,
+        entities: HashMap<String, FixtureEntity>,
         fts: HashMap<String, Vec<FixtureHit>>,
         vector: Vec<FixtureHit>,
         reorder_deeper_vector_results: bool,
@@ -1506,7 +1554,13 @@ mod tests {
                         stored.entity.metadata().cloned(),
                         fragments,
                     )?;
-                    data.entities.insert(hit.entity_id.clone(), stored);
+                    data.entities.insert(
+                        hit.entity_id.clone(),
+                        StoredEntity {
+                            entity: stored.entity.search_projection(),
+                            file: stored.file,
+                        },
+                    );
                 }
                 if let Some(found) = self
                     .fts
@@ -1537,16 +1591,508 @@ mod tests {
 
         fn search_vector(
             &self,
-            _model: &str,
+            kind: CollectionKind,
             _vector: &[f32],
             limit: usize,
             filter: Option<&StorageSearchFilter>,
         ) -> EngineResult<Vec<StorageSearchHit>> {
-            let mut hits = self.hits_with_filter(&self.vector, limit, filter);
+            let mut hits = self.hits_with_filter(&self.vector, usize::MAX, filter);
+            hits.retain(|hit| hit.collection == kind);
+            hits.truncate(limit);
             if self.reorder_deeper_vector_results && limit > super::RECALL_INITIAL_DEPTH {
                 hits.reverse();
             }
             Ok(hits)
+        }
+    }
+
+    fn routed_workspace(
+        root: &Path,
+        text: &FixtureModel,
+        image: Option<&FixtureModel>,
+    ) -> crate::domain::Workspace {
+        use crate::domain::{FtsConfig, IndexDescriptor, IndexState, Workspace, WorkspaceLayout};
+        let routes = image
+            .map(|model| (ContentKind::Image, model.info.clone()))
+            .into_iter()
+            .collect();
+        let descriptor = IndexDescriptor::new(
+            FtsConfig::default(),
+            std::collections::BTreeMap::new(),
+            routes,
+            text.info.clone(),
+            false,
+            crate::domain::ImageIndexing::Auto,
+        )
+        .expect("routes");
+        Workspace::new(
+            root,
+            WorkspaceLayout::new(root).expect("layout"),
+            crate::domain::ScanRules::default(),
+            crate::workspace::CURRENT_INDEX_VERSION,
+            Some(uuid::Uuid::new_v4().to_string()),
+            0,
+            0,
+            None,
+            IndexState::Enabled(Box::new(descriptor)),
+        )
+        .expect("workspace")
+    }
+
+    #[tokio::test]
+    async fn invalid_query_image_is_rejected_before_a_waiting_refresh() {
+        use crate::api::context::{
+            ContextOptions,
+            options::{QueryImage, RefreshPolicy},
+        };
+        let root = tempfile::tempdir().expect("workspace");
+        let model = FixtureModel::new();
+        let workspace = routed_workspace(root.path(), &model, None);
+        crate::workspace::manifest::write_workspace_manifest(
+            workspace.layout().manifest_path(),
+            &workspace,
+        )
+        .expect("write manifest");
+        let request = ContextOptions {
+            root: Some(root.path().into()),
+            query_image: Some(QueryImage::Bytes {
+                format: FileFormat::Png,
+                data: b"broken image".to_vec(),
+            }),
+            refresh: Some(RefreshPolicy::Wait),
+            ..ContextOptions::default()
+        };
+        let preflight = request
+            .clone()
+            .prepare_for_refresh()
+            .await
+            .err()
+            .expect("daemon preflight rejects corrupt image");
+        let direct = crate::ZvecGrep::new()
+            .context(request)
+            .await
+            .expect_err("direct search rejects corrupt image");
+        assert_eq!(preflight.message(), direct.message());
+        assert!(!workspace.layout().index_dir().exists());
+    }
+
+    fn stored_image(source: FileRecord, data: &[u8]) -> FixtureEntity {
+        let content = Content::Image(
+            crate::domain::ImageContent::new(data.to_vec(), FileFormat::Png).expect("image"),
+        );
+        let id = EntityId::new(source.id(), &content, &Range::Full).expect("image id");
+        FixtureEntity {
+            entity: Entity::new(
+                id.clone(),
+                source.id(),
+                Range::Full,
+                content,
+                None,
+                vec![EntityFragment::simple(FragmentId::new(&id, 0), Range::Full)],
+            )
+            .expect("image entity"),
+            file: source,
+        }
+    }
+
+    fn image_storage() -> (FixtureStorage, Vec<u8>) {
+        let mut storage = pushdown_storage();
+        let text = entity(&file(0, "guide.md", 1), "orchard", Content::Text);
+        let code = symbol_entity(
+            &file(1, "main.rs", 1),
+            "fn orchard() {}",
+            SymbolType::Function,
+            "orchard",
+        );
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .expect("encode PNG");
+        let data = encoded.into_inner();
+        let image = stored_image(file(2, "photo.png", 1), &data);
+        storage.fts.insert(
+            "orchard".to_owned(),
+            vec![hit(&text, 0, StorageSearchPath::Fts, 4.0)],
+        );
+        for (entry, score) in [(text, 0.3), (code, 0.6), (image, 0.1)] {
+            storage
+                .vector
+                .push(hit(&entry, 0, StorageSearchPath::Vector, score));
+            storage.files.push(entry.file.clone());
+            storage
+                .entities
+                .insert(entry.entity.id().as_str().to_owned(), entry);
+        }
+        (storage, data)
+    }
+
+    #[test]
+    fn native_collection_coverage_obeys_filters_and_merges_by_metric() {
+        use crate::storage::{
+            IndexStore,
+            types::{IndexedFragment, WorkspaceIndexStorageOptions},
+        };
+        let (fixture, _) = image_storage();
+        for metric in [
+            EmbeddingMetric::Cosine,
+            EmbeddingMetric::Euclidean,
+            EmbeddingMetric::DotProduct,
+        ] {
+            let dir = tempfile::tempdir().expect("workspace");
+            let mut model = FixtureModel::new();
+            model.info = EmbeddingModelInfo::new(model.info.model().clone(), 2, metric, None, None)
+                .expect("metric");
+            let workspace = routed_workspace(dir.path(), &model, Some(&model));
+            let targets = workspace
+                .index()
+                .descriptor()
+                .expect("descriptor")
+                .content_indexes();
+            let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                fts: crate::domain::FtsConfig::default(),
+                graph_enabled: false,
+                storage_path: dir.path().join("index"),
+                indexes: targets.clone(),
+            })
+            .expect("real index");
+            for source in &fixture.files {
+                let owner = &fixture
+                    .entities
+                    .values()
+                    .find(|entry| entry.file.id() == source.id())
+                    .expect("entity")
+                    .entity;
+                assert_eq!(
+                    store
+                        .resolve_file_ids(&[source.relative_path().to_path_buf()])
+                        .expect("id"),
+                    [source.id()]
+                );
+                let entry = IndexedFragment {
+                    entity_id: owner.id().clone(),
+                    fragment_id: owner.fragments()[0].id.clone(),
+                    model: model.info.model().reference(),
+                    vector: if matches!(owner.content(), Content::Image(_)) {
+                        vec![0.0, 1.0]
+                    } else {
+                        vec![1.0, 0.0]
+                    },
+                    fts_text: "orchard".into(),
+                };
+                store
+                    .replace_file(source, std::slice::from_ref(owner), &[entry])
+                    .expect("insert");
+            }
+            let query = super::ModelQueryVector {
+                metric,
+                values: vec![0.0, 1.0],
+            };
+            let hits = super::recall_vector(
+                &store,
+                &[CollectionKind::Text, CollectionKind::Image],
+                &query,
+                1,
+                None,
+            )
+            .expect("recall");
+            assert_eq!(
+                hits[0].file_id,
+                FileId::new(2),
+                "{metric:?} must select the image"
+            );
+            if metric == EmbeddingMetric::Cosine {
+                assert_filtered_coverage(dir.path(), &store, &targets);
+            }
+            store.close().expect("close");
+        }
+    }
+
+    fn assert_filtered_coverage(
+        root: &Path,
+        store: &crate::storage::IndexStore,
+        targets: &[crate::domain::ContentIndex],
+    ) {
+        use crate::{
+            api::context::ContextOptions, pipelines::indexed_search::service::populated_targets,
+        };
+        use std::collections::BTreeSet;
+        let coverage = |filter| {
+            populated_targets(
+                root,
+                store,
+                &ContextOptions {
+                    filter,
+                    ..Default::default()
+                },
+                targets,
+                &BTreeSet::new(),
+            )
+            .expect("coverage")
+        };
+        let text = BTreeSet::from([CollectionKind::Text]);
+        let image = BTreeSet::from([CollectionKind::Image]);
+        assert_eq!(
+            populated_targets(
+                root,
+                store,
+                &ContextOptions::default(),
+                targets,
+                &BTreeSet::from([FileId::new(2)]),
+            )
+            .expect("exclude replaced image"),
+            text
+        );
+        for filter in [
+            QueryFilter {
+                categories: vec![FileCategory::Code],
+                ..Default::default()
+            },
+            QueryFilter {
+                categories: vec![FileCategory::Document],
+                ..Default::default()
+            },
+            QueryFilter {
+                symbol_types: vec![SymbolType::Function],
+                ..Default::default()
+            },
+            QueryFilter {
+                globs: glob_rules(&["guide.md"]),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(coverage(filter), text);
+        }
+        assert_eq!(
+            coverage(QueryFilter {
+                included_formats: vec![FileFormat::Png],
+                ..Default::default()
+            }),
+            image
+        );
+        assert!(
+            coverage(QueryFilter {
+                globs: glob_rules(&["missing.txt"]),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+    }
+
+    async fn search_collections(
+        workspace: &crate::domain::Workspace,
+        storage: &FixtureStorage,
+        options: &crate::api::context::ContextOptions,
+        models: &[&dyn SearchEmbeddingRuntime],
+    ) -> crate::api::context::ContextResult {
+        use crate::pipelines::indexed_search::{context, service};
+        let request = context::normalize_context_request(options).expect("valid query");
+        let targets = service::query_targets(
+            workspace.index().descriptor().expect("index"),
+            options,
+            request.input(),
+        )
+        .expect("targets");
+        context::context_from_index(
+            workspace,
+            storage,
+            &targets,
+            &targets.iter().map(|t| t.kind).collect(),
+            models,
+            options,
+            &request,
+        )
+        .await
+        .expect("indexed search")
+    }
+
+    #[tokio::test]
+    async fn shared_model_embeds_once_and_pools_vectors_before_hybrid_ranking() {
+        use crate::api::context::{ContextOptions, options::QueryImage};
+        let dir = tempfile::tempdir().expect("workspace");
+        let model = FixtureModel::new();
+        let workspace = routed_workspace(dir.path(), &model, Some(&model));
+        let (storage, data) = image_storage();
+        let mut options = ContextOptions {
+            routes: vec![SearchRoute {
+                mode: SearchRouteMode::Vector,
+                query: "orchard".into(),
+            }],
+            trace: true,
+            limit: Some(1),
+            ..Default::default()
+        };
+        let vector = search_collections(&workspace, &storage, &options, &[&model]).await;
+        let groups = vector.diagnostics.index.expect("index").result_groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].kinds,
+            [CollectionKind::Text, CollectionKind::Image]
+        );
+        assert_eq!(vector.items.len(), 1);
+        assert_eq!(vector.items[0].relative_path, Path::new("photo.png"));
+        assert_eq!(
+            vector.items[0].content,
+            format!("[image:png bytes={}]", data.len())
+        );
+        assert_eq!(model.calls.lock().expect("calls").len(), 1);
+
+        options.query = Some(options.routes.remove(0).query);
+        let hybrid = search_collections(&workspace, &storage, &options, &[&model]).await;
+        assert_eq!(hybrid.items[0].relative_path, Path::new("guide.md"));
+        assert_eq!(hybrid.items[0].matched_by, MatchedBy::FtsAndVector);
+        let recall = &hybrid.items[0].trace.as_ref().expect("trace").recall;
+        assert_eq!(
+            recall
+                .iter()
+                .find(|e| e.path == SearchRouteMode::Vector)
+                .expect("vector evidence")
+                .rank,
+            Some(2)
+        );
+
+        options.query = None;
+        options.limit = Some(3);
+        options.query_image = Some(QueryImage::Bytes {
+            format: FileFormat::Png,
+            data: data.clone(),
+        });
+        let example = search_collections(&workspace, &storage, &options, &[&model]).await;
+        assert_eq!(example.items.len(), 3);
+        assert!(
+            example
+                .items
+                .iter()
+                .all(|item| item.matched_by == MatchedBy::Vector)
+        );
+        let calls = model.calls.lock().expect("model calls");
+        assert_eq!(calls.len(), 3);
+        assert!(matches!(&calls[2][..], [Content::Image(image)] if image.data()==data));
+    }
+
+    #[tokio::test]
+    async fn loads_only_the_requested_images_after_fusion() {
+        let (mut storage, data) = image_storage();
+        for index in 3..40 {
+            let image = stored_image(file(index, &format!("photo{index}.png"), 1), &data);
+            storage
+                .vector
+                .push(hit(&image, 0, StorageSearchPath::Vector, 0.9));
+            storage
+                .entities
+                .insert(image.entity.id().as_str().to_owned(), image);
+        }
+        let mut plan = plan(vec![SearchRoute {
+            mode: SearchRouteMode::Vector,
+            query: "orchard".into(),
+        }]);
+        plan.kinds = vec![CollectionKind::Text, CollectionKind::Image];
+        plan.limit = Some(1);
+        let result = search_workspace_index(
+            Path::new("/workspace"),
+            plan,
+            &storage,
+            Some(&FixtureModel::new()),
+        )
+        .await
+        .expect("search");
+        assert_eq!(result.hits[0].file.id(), FileId::new(2));
+        let batches = storage.load_batches.lock().expect("load batches");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].len(),
+            3,
+            "only one image and both text candidates"
+        );
+        assert_eq!(batches[0][0].file_id, FileId::new(2));
+    }
+
+    #[tokio::test]
+    async fn different_models_get_independent_limits_and_compatible_inputs_only() {
+        use crate::api::context::{ContextOptions, options::QueryImage};
+        let dir = tempfile::tempdir().expect("workspace");
+        let text = FixtureModel::text_only();
+        let image = FixtureModel::new();
+        let workspace = routed_workspace(dir.path(), &text, Some(&image));
+        let (storage, data) = image_storage();
+        let mut options = ContextOptions {
+            query: Some("orchard".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let result = search_collections(&workspace, &storage, &options, &[&text, &image]).await;
+        let groups = result.diagnostics.index.expect("index").result_groups;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(result.group_results[0].result_groups, groups);
+        assert_eq!(result.items.len(), 2);
+        for (i, group) in groups.iter().enumerate() {
+            assert_eq!((group.item_start, group.item_count), (i, 1));
+            assert_eq!(result.items[i].rank, 1);
+        }
+        assert_eq!(result.items[0].matched_by, MatchedBy::FtsAndVector);
+        assert_eq!(result.items[1].matched_by, MatchedBy::Vector);
+        options.target_kinds = vec![CollectionKind::Image];
+        let by_text = search_collections(&workspace, &storage, &options, &[&image]).await;
+        assert_eq!(by_text.items[0].relative_path, Path::new("photo.png"));
+        options.target_kinds.clear();
+        options.query = None;
+        options.query_image = Some(QueryImage::Bytes {
+            format: FileFormat::Png,
+            data,
+        });
+        let by_image = search_collections(&workspace, &storage, &options, &[&image]).await;
+        assert_eq!(by_image.items[0].relative_path, Path::new("photo.png"));
+        assert_eq!(text.calls.lock().expect("text calls").len(), 1);
+        assert_eq!(image.calls.lock().expect("image calls").len(), 3);
+    }
+
+    #[test]
+    fn image_search_rejects_missing_collections_and_incompatible_routes() {
+        use crate::{
+            api::context::ContextOptions,
+            pipelines::indexed_search::{context::QueryInput, service::query_targets},
+        };
+        let dir = tempfile::tempdir().expect("workspace");
+        let model = FixtureModel::new();
+        let options = ContextOptions {
+            target_kinds: vec![CollectionKind::Image],
+            ..Default::default()
+        };
+        let workspace = routed_workspace(dir.path(), &FixtureModel::text_only(), None);
+        assert!(
+            query_targets(
+                workspace.index().descriptor().expect("index"),
+                &options,
+                QueryInput::TextVector
+            )
+            .is_err()
+        );
+        let workspace = routed_workspace(dir.path(), &model, Some(&model));
+        let index = workspace.index().descriptor().expect("index");
+        assert!(!options.can_use_fts_only());
+        for target_kinds in [
+            vec![CollectionKind::Image],
+            vec![CollectionKind::Text, CollectionKind::Image],
+        ] {
+            let request = ContextOptions {
+                target_kinds,
+                ..Default::default()
+            };
+            let error = query_targets(index, &request, QueryInput::Lexical)
+                .expect_err("explicit image target requires vectors");
+            assert_eq!(error.code(), crate::EngineError::UNSUPPORTED);
+            assert!(error.message().contains("vector query"));
+            let targets = query_targets(index, &request, QueryInput::TextVector)
+                .expect("text vector can search both collections");
+            assert_eq!(targets.len(), request.target_kinds.len());
+        }
+        for target_kinds in [vec![], vec![CollectionKind::Text]] {
+            let request = ContextOptions {
+                target_kinds,
+                ..Default::default()
+            };
+            let fts = query_targets(index, &request, QueryInput::Lexical).expect("text search");
+            assert_eq!(fts.len(), 1);
+            assert_eq!(fts[0].kind, CollectionKind::Text);
         }
     }
 
@@ -1588,7 +2134,7 @@ mod tests {
         }]);
         request.limit = Some(1);
         let root = tempfile::tempdir().expect("workspace");
-        let result = search_workspace_index(root.path(), request, &storage, &[])
+        let result = search_workspace_index(root.path(), request, &storage, None)
             .await
             .expect("search");
         assert_eq!(result.hits[0].entity.id(), &definition_id);
@@ -1666,7 +2212,7 @@ mod tests {
                     Path::new("/workspace"),
                     request.clone(),
                     &storage,
-                    &[&model],
+                    Some(&model),
                 )
                 .await
                 .expect("mixed search");
@@ -1727,7 +2273,7 @@ mod tests {
                 },
             ]),
             &storage,
-            &[&model],
+            Some(&model),
         )
         .await
         .expect("hybrid search");
@@ -1753,8 +2299,62 @@ mod tests {
         );
         assert_eq!(
             model.calls.lock().expect("query calls").as_slice(),
-            &[vec!["alpha".to_owned()]]
+            &[vec![Content::Text("alpha".to_owned())]]
         );
+    }
+
+    #[tokio::test]
+    async fn overlap_cannot_displace_the_top_result_at_the_cutoff() {
+        let guide = file(1, "guide.md", 100);
+        let other = file(2, "other.md", 100);
+        let metadata = EntityMetadata::Markdown(crate::domain::MarkdownMetadata {
+            heading: Some("Guide".into()),
+            level: Some(1),
+            scope: None,
+        });
+        let entries = [
+            stored_entity(
+                &guide,
+                0,
+                "one needle",
+                Content::Text,
+                Some(metadata.clone()),
+            ),
+            entity(&other, "needle", Content::Text),
+            stored_entity(
+                &guide,
+                4,
+                "needle and needle",
+                Content::Text,
+                Some(metadata),
+            ),
+        ];
+        let first = entries[0].entity.id().clone();
+        let mut storage = pushdown_storage();
+        storage.files = vec![guide, other];
+        storage.fts.insert(
+            "needle".into(),
+            entries
+                .iter()
+                .map(|e| hit(e, 0, StorageSearchPath::Fts, 1.0))
+                .collect(),
+        );
+        storage.entities = entries
+            .into_iter()
+            .map(|e| (e.entity.id().as_str().to_owned(), e))
+            .collect();
+        for limit in [1, 3] {
+            let mut request = plan(vec![SearchRoute {
+                mode: SearchRouteMode::Fts,
+                query: "needle".into(),
+            }]);
+            request.limit = Some(limit);
+            let result = search_workspace_index(Path::new("/workspace"), request, &storage, None)
+                .await
+                .expect("ranked documents");
+            assert_eq!(result.hits[0].entity.id(), &first);
+            assert_eq!(result.hits.len(), limit);
+        }
     }
 
     fn mixed_stage_fixture() -> (FixtureStorage, EntityId, EntityId) {
@@ -1818,7 +2418,7 @@ mod tests {
                     Path::new("/workspace"),
                     request.clone(),
                     &storage,
-                    &[&model],
+                    Some(&model),
                     None,
                 )
                 .await
@@ -1827,7 +2427,7 @@ mod tests {
                     Path::new("/workspace"),
                     request,
                     &storage,
-                    &[&model],
+                    Some(&model),
                     Some(&watched),
                 )
                 .await
@@ -1898,7 +2498,6 @@ mod tests {
                 original_group_id: None,
             },
             filter: None,
-            vector_route_id: None,
             is_symbol_recall: false,
         };
         let first_route = route("first", "first query");
@@ -1975,7 +2574,7 @@ mod tests {
             Path::new("/workspace"),
             plan,
             &storage,
-            &[&FixtureModel::new()],
+            Some(&FixtureModel::new()),
         )
         .await
         .expect("search");
@@ -2045,7 +2644,7 @@ mod tests {
             query: "guide".into(),
         }]);
         request.limit = Some(1);
-        let result = search_workspace_index(Path::new("/workspace"), request, &storage, &[])
+        let result = search_workspace_index(Path::new("/workspace"), request, &storage, None)
             .await
             .expect("search");
         let [hit] = result.hits.as_slice() else {
@@ -2078,7 +2677,8 @@ mod tests {
                 mode: SearchRouteMode::Fts,
                 query: "query".to_owned(),
             }]);
-            let result = search_workspace_index(Path::new("/workspace"), plan, &storage, &[]).await;
+            let result =
+                search_workspace_index(Path::new("/workspace"), plan, &storage, None).await;
             if missing {
                 assert!(result.expect("interrupted replacement").hits.is_empty());
             } else {
@@ -2100,8 +2700,13 @@ mod tests {
         let removed = hit(&stored, 1, StorageSearchPath::Fts, 1.0);
         for keep_fragment in [false, true] {
             let mut data = StoredSearchData::default();
-            data.entities
-                .insert(stored.entity.id().clone(), stored.clone());
+            data.entities.insert(
+                stored.entity.id().clone(),
+                StoredEntity {
+                    entity: stored.entity.search_projection(),
+                    file: stored.file.clone(),
+                },
+            );
             if keep_fragment {
                 data.fragments
                     .insert(retained.hit.document_id.clone(), retained.fragment.clone());
@@ -2137,46 +2742,6 @@ mod tests {
                 assert!(result.is_none());
             }
         }
-    }
-
-    #[tokio::test]
-    async fn multiple_models_are_rejected_before_query_embedding() {
-        let source = file(1, "src/service.rs", 200);
-        let owner = entity(&source, "Service implementation", Content::Code);
-        let storage = FixtureStorage {
-            paths_only: false,
-            forbid_enumeration: false,
-            fts_config: None,
-            files: vec![source],
-            entities: HashMap::from([(owner.entity.id().as_str().to_owned(), owner.clone())]),
-            fts: HashMap::from([(
-                "Service".to_owned(),
-                vec![hit(&owner, 0, StorageSearchPath::Fts, 2.0)],
-            )]),
-            vector: Vec::new(),
-            reorder_deeper_vector_results: false,
-            filters: Arc::new(Mutex::new(Vec::new())),
-            load_batches: Mutex::default(),
-        };
-        let first = FixtureModel::new();
-        let mut second = FixtureModel::new();
-        {
-            let mut metadata = serde_json::to_value(&second.info).expect("model metadata");
-            metadata["model"]["name"] = serde_json::json!("second");
-            second.info = serde_json::from_value(metadata).expect("valid model metadata");
-        }
-        let mut query = plan(vec![SearchRoute {
-            mode: SearchRouteMode::Vector,
-            query: "Service".to_owned(),
-        }]);
-        query.prefer_symbol = true;
-        let error =
-            search_workspace_index(Path::new("/workspace"), query, &storage, &[&first, &second])
-                .await
-                .expect_err("multiple models are unsupported");
-        assert!(error.message().contains("only one embedding model"));
-        assert!(first.calls.lock().expect("first model calls").is_empty());
-        assert!(second.calls.lock().expect("second model calls").is_empty());
     }
 
     #[tokio::test]
@@ -2221,7 +2786,7 @@ mod tests {
         plan.filter.included_formats = vec![FileFormat::Rust];
         plan.prefer_symbol = true;
 
-        let result = search_workspace_index(Path::new("/workspace"), plan, &storage, &[])
+        let result = search_workspace_index(Path::new("/workspace"), plan, &storage, None)
             .await
             .expect("filtered search");
 
@@ -2779,11 +3344,12 @@ mod tests {
                         compile_path_filter(&filter.globs, || storage.has_non_unicode_file_names())
                             .expect("planner")
                             .expect("pushdown");
-                    let mut overrides = ignore::overrides::OverrideBuilder::new(root.path());
+                    let mut overrides =
+                        ripgrep::ignore::overrides::OverrideBuilder::new(root.path());
                     for pattern in &patterns {
                         overrides.add(pattern).expect("override");
                     }
-                    let mut walker = ignore::WalkBuilder::new(root.path());
+                    let mut walker = ripgrep::ignore::WalkBuilder::new(root.path());
                     walker
                         .standard_filters(false)
                         .overrides(overrides.build().expect("overrides"));
@@ -3067,7 +3633,7 @@ mod tests {
             });
             let entity = Entity::new(id, spam_file.id(), range, content, Some(meta), vec![frag])
                 .expect("entity");
-            let stored = StoredEntity {
+            let stored = FixtureEntity {
                 entity,
                 file: spam_file.clone(),
             };
@@ -3082,10 +3648,10 @@ mod tests {
                 .insert(stored.entity.id().as_str().to_owned(), stored);
         }
 
-        let target_content = Content::Text("distinct relevant Architecture document hit".to_owned());
+        let target_content =
+            Content::Text("distinct relevant Architecture document hit".to_owned());
         let target_range = Range::Full;
-        let target_id =
-            EntityId::new(other_file.id(), &target_content, &target_range).expect("id");
+        let target_id = EntityId::new(other_file.id(), &target_content, &target_range).expect("id");
         let target_frag = EntityFragment::simple(FragmentId::new(&target_id, 0), Range::Full);
         let target_entity = Entity::new(
             target_id.clone(),
@@ -3096,7 +3662,7 @@ mod tests {
             vec![target_frag],
         )
         .expect("entity");
-        let target_stored = StoredEntity {
+        let target_stored = FixtureEntity {
             entity: target_entity,
             file: other_file,
         };
@@ -3111,7 +3677,7 @@ mod tests {
             query: "Architecture".to_owned(),
         }]);
         request.limit = Some(7);
-        let res = search_workspace_index(Path::new("/workspace"), request, &storage, &[])
+        let res = search_workspace_index(Path::new("/workspace"), request, &storage, None)
             .await
             .expect("search");
         assert!(res.hits.len() <= 7);
@@ -3205,10 +3771,17 @@ mod tests {
                 }],
                 ..WordMetadata::default()
             });
-            let entity = Entity::new(id, formula_file.id(), range, content, Some(meta), vec![frag.clone()])
-                .expect("entity");
+            let entity = Entity::new(
+                id,
+                formula_file.id(),
+                range,
+                content,
+                Some(meta),
+                vec![frag.clone()],
+            )
+            .expect("entity");
             formula_linear_hits.push(super::SearchHit {
-                entity,
+                entity: entity.search_projection(),
                 file: formula_file.clone(),
                 evidence: vec![super::SearchEvidence {
                     fragment: frag,
@@ -3263,10 +3836,17 @@ mod tests {
                 unit_kind: WordUnitKind::Formula,
                 ..WordMetadata::default()
             });
-            let entity = Entity::new(id, formula_file.id(), range, content, Some(meta), vec![frag.clone()])
-                .expect("entity");
+            let entity = Entity::new(
+                id,
+                formula_file.id(),
+                range,
+                content,
+                Some(meta),
+                vec![frag.clone()],
+            )
+            .expect("entity");
             visual_formula_hits.push(super::SearchHit {
-                entity,
+                entity: entity.search_projection(),
                 file: formula_file.clone(),
                 evidence: vec![super::SearchEvidence {
                     fragment: frag,
@@ -3363,10 +3943,17 @@ mod tests {
                 }],
                 ..WordMetadata::default()
             });
-            let entity = Entity::new(id, hybrid_file.id(), range, content, Some(meta), vec![frag.clone()])
-                .expect("entity");
+            let entity = Entity::new(
+                id,
+                hybrid_file.id(),
+                range,
+                content,
+                Some(meta),
+                vec![frag.clone()],
+            )
+            .expect("entity");
             hybrid_hits.push(super::SearchHit {
-                entity,
+                entity: entity.search_projection(),
                 file: hybrid_file.clone(),
                 evidence: vec![
                     super::SearchEvidence {
@@ -3403,7 +3990,9 @@ mod tests {
             "T23-4/D22: hybrid shared-caption FTS + independent visual Vector hits must NOT collapse"
         );
         assert!(
-            kept_hybrid.iter().all(|h| h.evidence.len() == 2 && h.matched_by == MatchedBy::FtsAndVector),
+            kept_hybrid
+                .iter()
+                .all(|h| h.evidence.len() == 2 && h.matched_by == MatchedBy::FtsAndVector),
             "T23-4/D22: all routes (FTS + Vector) must be preserved on every surviving hybrid hit"
         );
 
@@ -3421,9 +4010,9 @@ mod tests {
             );
             let id = EntityId::new(code_file.id(), &content, &range).expect("id");
             let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
-            let entity = Entity::new(id, code_file.id(), range, content, None, vec![frag])
-                .expect("entity");
-            let stored = StoredEntity {
+            let entity =
+                Entity::new(id, code_file.id(), range, content, None, vec![frag]).expect("entity");
+            let stored = FixtureEntity {
                 entity,
                 file: code_file.clone(),
             };
@@ -3443,9 +4032,10 @@ mod tests {
             query: "helper".to_owned(),
         }]);
         code_plan.limit = Some(7);
-        let code_out = search_workspace_index(Path::new("/workspace"), code_plan, &code_storage, &[])
-            .await
-            .expect("code search");
+        let code_out =
+            search_workspace_index(Path::new("/workspace"), code_plan, &code_storage, None)
+                .await
+                .expect("code search");
         assert!(!code_out.hits.is_empty());
         assert_eq!(
             code_storage.load_batches.lock().expect("batches").len(),
@@ -3456,9 +4046,8 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn d22_t23_r3_analyzer_aware_folding_ecole_counterexample_and_real_docx_lossless_context_item() {
-        use std::fmt::Write as _;
-        use std::io::Write;
+    async fn d22_t23_r3_analyzer_aware_folding_ecole_counterexample_and_real_docx_lossless_context_item()
+     {
         use crate::domain::{
             ContentKind, EntityMetadata, FtsConfig, LocalPageLocation, MediaEntityRef,
             MediaLocation, MediaOccurrence, MediaRenderStatus, PageLocateAggregate,
@@ -3474,6 +4063,8 @@ mod tests {
             IndexStore,
             types::{IndexedFragment, WorkspaceIndexStorageOptions},
         };
+        use std::fmt::Write as _;
+        use std::io::Write;
 
         // 1. Exact R3 D22 counterexample (`École` vs `école` under case-sensitive whitespace):
         //    Two media share caption `图 1 école`, while each has unique title `École`.
@@ -3558,7 +4149,7 @@ mod tests {
             });
             let entity = Entity::new(id, ecole_file.id(), range, content, Some(meta), vec![frag])
                 .expect("entity");
-            let stored = StoredEntity {
+            let stored = FixtureEntity {
                 entity,
                 file: ecole_file.clone(),
             };
@@ -3580,7 +4171,7 @@ mod tests {
                 query: "École".to_owned(),
             }]),
             &ecole_storage,
-            &[],
+            None,
         )
         .await
         .expect("ecole search");
@@ -3604,7 +4195,7 @@ mod tests {
                 query: "École".to_owned(),
             }]),
             &ecole_storage,
-            &[],
+            None,
         )
         .await
         .expect("ecole lc search");
@@ -3637,7 +4228,11 @@ mod tests {
                 16,
                 image::Rgba([u8::try_from(i * 5).unwrap_or(0), 120, 200, 255]),
             );
-            im.put_pixel(0, 0, image::Rgba([255, u8::try_from(i).unwrap_or(0), 0, 255]));
+            im.put_pixel(
+                0,
+                0,
+                image::Rgba([255, u8::try_from(i).unwrap_or(0), 0, 255]),
+            );
             let mut pb = Vec::new();
             image::DynamicImage::ImageRgba8(im)
                 .write_to(&mut std::io::Cursor::new(&mut pb), image::ImageFormat::Png)
@@ -3684,7 +4279,8 @@ mod tests {
                 zip.start_file("word/document.xml", opts).expect("doc");
                 zip.write_all(doc_xml.as_bytes()).expect("doc");
                 if let Some(r) = rels {
-                    zip.start_file("word/_rels/document.xml.rels", opts).expect("drels");
+                    zip.start_file("word/_rels/document.xml.rels", opts)
+                        .expect("drels");
                     zip.write_all(r.as_bytes()).expect("drels");
                 }
                 for (name, data) in media {
@@ -3697,8 +4293,8 @@ mod tests {
         };
 
         let gallery_docx = build_docx_bytes(&gallery_body, Some(&gallery_rels), &extra_parts);
-        let gallery_parsed =
-            zg_ooxml::parse_docx(&gallery_docx, &zg_ooxml::OoxmlLimits::default()).expect("gallery");
+        let gallery_parsed = zg_ooxml::parse_docx(&gallery_docx, &zg_ooxml::OoxmlLimits::default())
+            .expect("gallery");
         let mut gallery_norm = HashMap::new();
         for (name, data) in &extra_parts {
             let n = zg_ooxml::normalize_embedded_image(data, name, 1024 * 1024).expect("n");
@@ -3720,8 +4316,8 @@ mod tests {
             derived_status: crate::domain::FileDerivedStatus::Complete,
             warnings: Vec::new(),
         };
-        let gallery_extracted =
-            extract_word(&gallery_prepared, ChunkOptions::default(), false).expect("extract gallery");
+        let gallery_extracted = extract_word(&gallery_prepared, ChunkOptions::default(), false)
+            .expect("extract gallery");
 
         let target_docx = build_docx_bytes(
             r"<w:p><w:r><w:t>Target service Architecture rollout checklist</w:t></w:r></w:p>",
@@ -3763,13 +4359,16 @@ mod tests {
         let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
             graph_enabled: false,
             storage_path: layout.index_dir().into(),
-            embeddings: vec![schema.clone()],
+            indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
             fts: FtsConfig::default(),
         })
         .expect("open store");
 
         let fids = store
-            .resolve_file_ids(&[PathBuf::from("shared_gallery.docx"), PathBuf::from("target.docx")])
+            .resolve_file_ids(&[
+                PathBuf::from("shared_gallery.docx"),
+                PathBuf::from("target.docx"),
+            ])
             .expect("fids");
 
         for (fid, rel, out) in [
@@ -3813,10 +4412,17 @@ mod tests {
                     });
                 }
                 entities.push(
-                    Entity::new(eid, fid, ext.source_range, ext.content, ext.metadata, efrags)
-                        .expect("entity")
-                        .with_source_map(ext.source_map)
-                        .expect("map"),
+                    Entity::new(
+                        eid,
+                        fid,
+                        ext.source_range,
+                        ext.content,
+                        ext.metadata,
+                        efrags,
+                    )
+                    .expect("entity")
+                    .with_source_map(ext.source_map)
+                    .expect("map"),
                 );
             }
             let mut rec = FileRecord::new(
@@ -3844,7 +4450,7 @@ mod tests {
             query: "Architecture".to_owned(),
         }]);
         real_plan.limit = Some(7);
-        let real_res = search_workspace_index(temp.path(), real_plan, &store, &[])
+        let real_res = search_workspace_index(temp.path(), real_plan, &store, None)
             .await
             .expect("real search");
 
@@ -3921,10 +4527,13 @@ mod tests {
             .collect()
     }
 
-    fn plan(routes: Vec<SearchRoute>) -> SearchPlan {
+    fn plan(routes: Vec<SearchRoute>) -> SearchPlan<'static> {
         SearchPlan {
+            kinds: vec![crate::domain::CollectionKind::Text],
+            query_image: None,
             routes,
             route_group_ids: Vec::new(),
+            fts: Some(super::FtsConfig::default()),
             limit: Some(10),
             retain_covered_hits: false,
             trace: true,
@@ -3950,32 +4559,34 @@ mod tests {
         .expect("file")
     }
 
-    fn entity(file: &FileRecord, text: &str, content_kind: fn(String) -> Content) -> StoredEntity {
-        stored_entity(file, text, content_kind, None)
+    fn entity(file: &FileRecord, text: &str, content_kind: fn(String) -> Content) -> FixtureEntity {
+        stored_entity(file, 0, text, content_kind, None)
     }
 
-    fn symbol_entity(file: &FileRecord, text: &str, kind: SymbolType, name: &str) -> StoredEntity {
+    fn symbol_entity(file: &FileRecord, text: &str, kind: SymbolType, name: &str) -> FixtureEntity {
         let metadata = EntityMetadata::Code(CodeMetadata {
             symbol_type: Some(kind),
             symbol_name: Some(name.to_owned()),
             ..CodeMetadata::default()
         });
-        stored_entity(file, text, Content::Code, Some(metadata))
+        stored_entity(file, 0, text, Content::Code, Some(metadata))
     }
 
     fn stored_entity(
         file: &FileRecord,
+        start: usize,
         text: &str,
         content_kind: fn(String) -> Content,
         metadata: Option<EntityMetadata>,
-    ) -> StoredEntity {
+    ) -> FixtureEntity {
         let source_range = Range::Text(
-            TextRange::from_coordinates(0, text.len(), 1, 1, 0, text.len()).expect("source range"),
+            TextRange::from_coordinates(start, start + text.len(), 1, 1, start, start + text.len())
+                .expect("source range"),
         );
         let content = content_kind(text.to_owned());
         let id = EntityId::new(file.id(), &content, &source_range).expect("entity id");
         let fragment = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
-        StoredEntity {
+        FixtureEntity {
             entity: Entity::new(
                 id,
                 file.id(),
@@ -3989,10 +4600,16 @@ mod tests {
         }
     }
 
-    fn hit(stored: &StoredEntity, ordinal: u32, path: StorageSearchPath, score: f64) -> FixtureHit {
+    fn hit(
+        stored: &FixtureEntity,
+        ordinal: u32,
+        path: StorageSearchPath,
+        score: f64,
+    ) -> FixtureHit {
         let fragment_id = FragmentId::new(stored.entity.id(), ordinal);
         FixtureHit {
             hit: StorageSearchHit {
+                collection: stored.entity.content().collection(),
                 document_id: fragment_id.as_str().to_owned(),
                 entity_id: stored.entity.id().clone(),
                 file_id: stored.file.id(),

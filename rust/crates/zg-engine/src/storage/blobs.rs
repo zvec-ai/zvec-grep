@@ -87,10 +87,7 @@ use crate::{
 pub(crate) enum BlobReadError {
     InvalidHash,
     Missing,
-    Corrupted {
-        expected: String,
-        actual: String,
-    },
+    Corrupted { expected: String, actual: String },
     Io(String),
 }
 
@@ -195,29 +192,21 @@ impl BlobStore {
             return Ok(stats);
         }
         let shards = fs::read_dir(&self.root).map_err(|err| {
-            EngineError::from_io(
-                format!("read blob directory {}", self.root.display()),
-                &err,
-            )
+            EngineError::from_io(format!("read blob directory {}", self.root.display()), &err)
         })?;
         for shard_entry in shards {
-            let shard_entry = shard_entry.map_err(|err| {
-                EngineError::from_io("iterate blob shard directory", &err)
-            })?;
+            let shard_entry = shard_entry
+                .map_err(|err| EngineError::from_io("iterate blob shard directory", &err))?;
             let shard_path = shard_entry.path();
             if !shard_path.is_dir() {
                 continue;
             }
             let files = fs::read_dir(&shard_path).map_err(|err| {
-                EngineError::from_io(
-                    format!("read blob shard {}", shard_path.display()),
-                    &err,
-                )
+                EngineError::from_io(format!("read blob shard {}", shard_path.display()), &err)
             })?;
             for entry in files {
-                let entry = entry.map_err(|err| {
-                    EngineError::from_io("iterate blob shard entry", &err)
-                })?;
+                let entry =
+                    entry.map_err(|err| EngineError::from_io("iterate blob shard entry", &err))?;
                 let path = entry.path();
                 if !path.is_file() {
                     continue;

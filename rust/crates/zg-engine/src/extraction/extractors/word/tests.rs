@@ -443,7 +443,7 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
     // First doc times out -> TransientDegraded + Unavailable, does NOT poison next doc (T28)!
     let p1 = SourcePath::new("timeout.docx").expect("path");
     let fmts = [crate::domain::FileFormat::Word];
-    let prepared1 = op
+    let crate::extraction::Preparation::Ready(prepared1) = op
         .prepare(ExtractionRequest {
             path: &p1,
             formats: &fmts,
@@ -456,7 +456,9 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
         })
         .await
         .expect("timeout doc still prepares")
-        .expect("some prepared");
+    else {
+        panic!("expected prepared Word document")
+    };
     let first = prepared1
         .extract(&p1, &fmts, ChunkOptions::default(), false, false)
         .expect("extract 1");
@@ -467,7 +469,7 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
 
     // Second doc in the SAME operation paginates cleanly!
     let p2 = SourcePath::new("healthy.docx").expect("path");
-    let prepared2 = op
+    let crate::extraction::Preparation::Ready(prepared2) = op
         .prepare(ExtractionRequest {
             path: &p2,
             formats: &fmts,
@@ -480,7 +482,9 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
         })
         .await
         .expect("healthy doc prepares")
-        .expect("some prepared");
+    else {
+        panic!("expected prepared Word document")
+    };
     let second = prepared2
         .extract(&p2, &fmts, ChunkOptions::default(), false, false)
         .expect("extract 2");
@@ -517,7 +521,10 @@ async fn pagination_two_layer_guard_and_per_doc_timeout_isolation() {
         .expect("locate unaligned")
         .into_aggregate();
     assert!(unaligned_loc.verified_pages.is_empty());
-    assert_eq!(unaligned_loc.completeness, WordPageCompleteness::Unavailable);
+    assert_eq!(
+        unaligned_loc.completeness,
+        WordPageCompleteness::Unavailable
+    );
     assert!(
         unaligned_loc
             .unavailable_reasons
@@ -586,7 +593,8 @@ async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media(
 
     // D09: Text-only PDF page strings provide NO rendered object-survival proof, so EVEN WHEN
     // `enable_inline_bracket = true`, both images MUST stay Unavailable!
-    let res_on_no_proof = align_document_with_page_texts(&parsed.document, &pages, "mock-pdf:v1", true);
+    let res_on_no_proof =
+        align_document_with_page_texts(&parsed.document, &pages, "mock-pdf:v1", true);
     assert!(
         res_on_no_proof
             .media_locations
@@ -598,8 +606,12 @@ async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media(
     // When an explicit backend proof confirms `doc_occ:0` (and even `doc_occ:1`) survived on p.1,
     // `doc_occ:0` passes all 8 conditions while hidden `doc_occ:1` is STILL rejected (T19)!
     let mut proof = RenderedMediaProof::default();
-    proof.surviving_inline_pages.insert("doc_occ:0".to_owned(), 1);
-    proof.surviving_inline_pages.insert("doc_occ:1".to_owned(), 1);
+    proof
+        .surviving_inline_pages
+        .insert("doc_occ:0".to_owned(), 1);
+    proof
+        .surviving_inline_pages
+        .insert("doc_occ:1".to_owned(), 1);
     let res_proved = align_document_with_page_texts_and_media_proof(
         &parsed.document,
         &pages,
@@ -641,10 +653,13 @@ async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media(
   </w:body>
 </w:document>"#;
     let br_bytes = build_docx(br_xml, None, Some(rels), &[("word/media/img1.png", &png)]);
-    let br_parsed = zg_ooxml::parse_docx(&br_bytes, &zg_ooxml::OoxmlLimits::default()).expect("parse br");
+    let br_parsed =
+        zg_ooxml::parse_docx(&br_bytes, &zg_ooxml::OoxmlLimits::default()).expect("parse br");
     let br_pages = vec!["Before explicit break After explicit break".to_owned()];
     let mut br_proof = RenderedMediaProof::default();
-    br_proof.surviving_inline_pages.insert("doc_occ:0".to_owned(), 1);
+    br_proof
+        .surviving_inline_pages
+        .insert("doc_occ:0".to_owned(), 1);
     let br_res = align_document_with_page_texts_and_media_proof(
         &br_parsed.document,
         &br_pages,
@@ -660,7 +675,8 @@ async fn inline_bracket_disabled_by_default_and_rejects_hidden_or_textbox_media(
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn d01_d02_d04_d08_no_false_exact_pages_cross_page_split_table_formula_exclusion_and_default_off() {
+async fn d01_d02_d04_d08_no_false_exact_pages_cross_page_split_table_formula_exclusion_and_default_off()
+ {
     // D08: Default LibreOfficePdfPaginator is conservatively disabled until M0 sandbox verification!
     let default_pag = LibreOfficePdfPaginator::new(LibreOfficePaginatorConfig {
         enabled: false,
@@ -672,7 +688,8 @@ async fn d01_d02_d04_d08_no_false_exact_pages_cross_page_split_table_formula_exc
         None,
         &[],
     );
-    let stub_parsed = zg_ooxml::parse_docx(&doc_stub, &zg_ooxml::OoxmlLimits::default()).expect("stub");
+    let stub_parsed =
+        zg_ooxml::parse_docx(&doc_stub, &zg_ooxml::OoxmlLimits::default()).expect("stub");
     let pag_off = default_pag
         .paginate(
             &SourcePath::new("stub.docx").expect("p"),
@@ -712,7 +729,8 @@ async fn d01_d02_d04_d08_no_false_exact_pages_cross_page_split_table_formula_exc
     let mut pages = vec![String::new(); 10];
     pages[2] = "Deployment Runbook\nABCDEFGHIJKLMNOP QRSTUVWXYZabcdef".to_owned();
     pages[7] = "First paragraph half remains on page eight.".to_owned();
-    pages[8] = "Second paragraph half continues onto page nine.\nTable prose stays on page nine".to_owned();
+    pages[8] = "Second paragraph half continues onto page nine.\nTable prose stays on page nine"
+        .to_owned();
     pages[9] = "Second cell on page ten".to_owned();
 
     let svc = WordExtractionService::with_ports(
@@ -790,7 +808,10 @@ async fn d01_d02_d04_d08_no_false_exact_pages_cross_page_split_table_formula_exc
     // D04: Per-cell alignment gives cell 1 exact [9] and cell 2 exact [10], while synthetic `|` yields NoTextEvidence!
     let c1_off = text.find("Table prose stays on page nine").expect("c1");
     let c1_loc = map
-        .locate_for_match_in_text(text, c1_off..c1_off + "Table prose stays on page nine".len())
+        .locate_for_match_in_text(
+            text,
+            c1_off..c1_off + "Table prose stays on page nine".len(),
+        )
         .expect("c1 loc")
         .into_aggregate();
     assert_eq!(c1_loc.verified_pages, vec![9]);
@@ -904,7 +925,8 @@ async fn d13_footnote_associates_with_citing_chapter_and_preserves_hyperlinks() 
 }
 
 #[tokio::test]
-async fn d21_d25_encrypted_docx_skips_cleanly_max_filesize_propagates_and_captioned_tiny_img_kept() {
+async fn d21_d25_encrypted_docx_skips_cleanly_max_filesize_propagates_and_captioned_tiny_img_kept()
+{
     let svc = WordExtractionService::with_ports(
         Arc::new(DisabledWordPaginator),
         Arc::new(LatexRustFormulaRenderer::new()),
@@ -993,7 +1015,10 @@ async fn d21_d25_encrypted_docx_skips_cleanly_max_filesize_propagates_and_captio
     };
     let out = extract_word(&prepared, ChunkOptions::default(), true).expect("extract bar");
     assert_eq!(out.media_occurrences.len(), 1);
-    assert_eq!(out.media_occurrences[0].render_status, MediaRenderStatus::Ready);
+    assert_eq!(
+        out.media_occurrences[0].render_status,
+        MediaRenderStatus::Ready
+    );
 }
 
 #[tokio::test]
@@ -1251,7 +1276,8 @@ fn d01_strict_monotonic_anchors_two_anchor_inversion_same_page_dup_and_list_mark
   </w:body>
 </w:document>"#;
     let toc_docx = build_docx(toc_doc_xml, None, None, &[]);
-    let toc_parsed = zg_ooxml::parse_docx(&toc_docx, &zg_ooxml::OoxmlLimits::default()).expect("toc");
+    let toc_parsed =
+        zg_ooxml::parse_docx(&toc_docx, &zg_ooxml::OoxmlLimits::default()).expect("toc");
     let mut toc_pages = vec!["cover".to_owned(); 9];
     toc_pages[1] = "Table of Contents: Budget .... 9".to_owned(); // page 2
     toc_pages[7] = "first verified paragraph".to_owned(); // page 8
@@ -1307,12 +1333,8 @@ fn d01_strict_monotonic_anchors_two_anchor_inversion_same_page_dup_and_list_mark
         "Verified paragraph zeta eight".to_owned(),
         "Blank body where Budget was omitted".to_owned(),
     ];
-    let multi_res = align_document_with_page_texts(
-        &multi_parsed.document,
-        &multi_pages,
-        "mock-pdf:v1",
-        false,
-    );
+    let multi_res =
+        align_document_with_page_texts(&multi_parsed.document, &multi_pages, "mock-pdf:v1", false);
     assert!(matches!(
         multi_res.document_status,
         crate::domain::WordDocumentPaginationStatus::Verified { page_count: 9, .. }
@@ -1346,9 +1368,8 @@ fn d01_strict_monotonic_anchors_two_anchor_inversion_same_page_dup_and_list_mark
     let dup_docx = build_docx(dup_doc_xml, None, None, &[]);
     let dup_parsed =
         zg_ooxml::parse_docx(&dup_docx, &zg_ooxml::OoxmlLimits::default()).expect("dup");
-    let dup_pages = vec![
-        "Repeated phrase alpha. Unique paragraph beta. Repeated phrase alpha.".to_owned(),
-    ];
+    let dup_pages =
+        vec!["Repeated phrase alpha. Unique paragraph beta. Repeated phrase alpha.".to_owned()];
     let dup_res =
         align_document_with_page_texts(&dup_parsed.document, &dup_pages, "mock-pdf:v1", false);
     assert!(
@@ -1396,9 +1417,8 @@ fn d01_strict_monotonic_anchors_two_anchor_inversion_same_page_dup_and_list_mark
     );
     let list_parsed =
         zg_ooxml::parse_docx(&list_docx, &zg_ooxml::OoxmlLimits::default()).expect("list");
-    let list_pages = vec![
-        "1. First numbered item present\nSecond item without rendered marker".to_owned(),
-    ];
+    let list_pages =
+        vec!["1. First numbered item present\nSecond item without rendered marker".to_owned()];
     let list_res =
         align_document_with_page_texts(&list_parsed.document, &list_pages, "mock-pdf:v1", false);
     assert!(
@@ -1494,7 +1514,10 @@ fn d01_r3_partial_alignment_advances_cursor_and_rejects_short_cjk_substrings() {
         res2.document_status
     );
     assert!(
-        matches!(res2.location_for_block(2), LocalPageLocation::Unavailable { .. }),
+        matches!(
+            res2.location_for_block(2),
+            LocalPageLocation::Unavailable { .. }
+        ),
         "D01-R3: Budget must never receive page 2"
     );
 
@@ -1597,7 +1620,8 @@ fn d01_r3_partial_alignment_advances_cursor_and_rejects_short_cjk_substrings() {
   </w:body>
 </w:document>"#;
     let cjk_docx = build_docx(cjk_sub_xml, None, None, &[]);
-    let cjk_parsed = zg_ooxml::parse_docx(&cjk_docx, &zg_ooxml::OoxmlLimits::default()).expect("cjk");
+    let cjk_parsed =
+        zg_ooxml::parse_docx(&cjk_docx, &zg_ooxml::OoxmlLimits::default()).expect("cjk");
 
     // 3a. "税" inside compound word "税率变化" between same-page neighbors -> STILL Unavailable!
     let cjk_compound_pages = vec![
@@ -1914,9 +1938,15 @@ async fn d15_untitled_long_table_row_partition_cross_entity_header_and_cell_para
                 })
                 .collect();
             assert!(
-                frag_slices.iter().any(|s| s.contains("AlphaCellPara first distinct note here."))
-                    && frag_slices.iter().any(|s| s.contains("BetaCellPara second distinct note here."))
-                    && frag_slices.iter().any(|s| s.contains("GammaCellPara third distinct note here.")),
+                frag_slices
+                    .iter()
+                    .any(|s| s.contains("AlphaCellPara first distinct note here."))
+                    && frag_slices
+                        .iter()
+                        .any(|s| s.contains("BetaCellPara second distinct note here."))
+                    && frag_slices
+                        .iter()
+                        .any(|s| s.contains("GammaCellPara third distinct note here.")),
                 "D15: oversized multi-paragraph cell must degrade along paragraph boundaries: {frag_slices:?}"
             );
             saw_para_aligned_big_cell = true;
@@ -2041,7 +2071,11 @@ async fn d16_table_cell_caption_and_document_start_media_ownership() {
             _ => None,
         })
         .collect();
-    assert!(proxy_texts.iter().any(|t| t.contains("Figure 1: System Overview")));
+    assert!(
+        proxy_texts
+            .iter()
+            .any(|t| t.contains("Figure 1: System Overview"))
+    );
     assert!(proxy_texts.iter().any(|t| t.contains("图 2 内部部署结构")));
 
     // Case C: Pure image-only document (no text anywhere) still emits 0 text entities & stays FileRoot!
@@ -2348,8 +2382,7 @@ async fn d08_r3_version_probe_inherited_stdout_and_saturated_permit_wait_bounded
     let ok_script = tmp.path().join("fake_soffice_ok.sh");
     std::fs::write(&ok_script, "#!/bin/sh\necho \"LibreOffice 24.8.1.2\"\n")
         .expect("write ok script");
-    std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod ok");
+    std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).expect("chmod ok");
     assert_eq!(
         probe_soffice_version(&ok_script, Duration::from_secs(2)).as_deref(),
         Some("LibreOffice 24.8.1.2")
@@ -2589,21 +2622,30 @@ async fn word_extraction_populates_python_docx_coordinates_and_optional_approx_p
     assert_eq!(s31.location_part, Some(WordLocationPart::Body));
     assert_eq!(s31.body_para_range, Some((2, 3)));
     assert_eq!(s31.approx_page, Some(1));
-    assert_eq!(s31.location_label(), "3. 违约责任 > 3.1 一般条款 | body p#2-3");
+    assert_eq!(
+        s31.location_label(),
+        "3. 违约责任 > 3.1 一般条款 | body p#2-3"
+    );
 
     let s32 = find_meta("3.2 赔偿上限");
     assert_eq!(s32.location_part, Some(WordLocationPart::Table));
     assert_eq!(s32.body_table_index, Some(1));
     assert_eq!(s32.table_row_range, Some((1, 2)));
     assert_eq!(s32.approx_page, Some(2));
-    assert_eq!(s32.location_label(), "3. 违约责任 > 3.2 赔偿上限 | table#1 r1-2");
+    assert_eq!(
+        s32.location_label(),
+        "3. 违约责任 > 3.2 赔偿上限 | table#1 r1-2"
+    );
 
     // Empty `<w:p/>` at p#6 MUST keep p#7 aligned with `python-docx` `doc.paragraphs[6]`!
     let s33 = find_meta("3.3 免责条款");
     assert_eq!(s33.location_part, Some(WordLocationPart::Body));
     assert_eq!(s33.body_para_range, Some((5, 7)));
     assert_eq!(s33.approx_page, Some(2));
-    assert_eq!(s33.location_label(), "3. 违约责任 > 3.3 免责条款 | body p#5-7");
+    assert_eq!(
+        s33.location_label(),
+        "3. 违约责任 > 3.3 免责条款 | body p#5-7"
+    );
 
     // Without `<w:lastRenderedPageBreak/>`, approx_page MUST be None across every entity!
     let bytes_no_breaks = build_docx(

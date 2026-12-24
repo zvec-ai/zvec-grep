@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +17,7 @@ use crate::models::{
 };
 
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_MULTIMODAL_IMAGES: usize = 10;
+const MAX_MULTIMODAL_IMAGES: usize = 5;
 /// Serialized JSON request byte ceiling for Qwen3-VL multimodal batches (v2.2 §5.3 / T09).
 const MAX_MULTIMODAL_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
@@ -177,9 +178,7 @@ impl QwenEmbeddingModel {
                 },
             });
             let actual_bytes = serde_json::to_vec(&request)
-                .map_err(|err| {
-                    ModelError::internal(format!("serialize Qwen3 VL request: {err}"))
-                })?
+                .map_err(|err| ModelError::internal(format!("serialize Qwen3 VL request: {err}")))?
                 .len();
             if actual_bytes > max_request_bytes {
                 return Err(ModelError::new(
@@ -343,6 +342,7 @@ struct ReqwestQwenHttpClient {
 impl ReqwestQwenHttpClient {
     fn new() -> Result<Self, ModelError> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(REMOTE_TIMEOUT)
             .build()
             .map_err(|error| {
@@ -825,7 +825,7 @@ struct MultimodalSerializedBatch {
 /// Partition multimodal inputs across three dimensions using **exact** `serde_json` serialized
 /// byte measurements (D19 / v2.2 §5.3 / T09):
 /// 1. `max_items` (`max_batch_size`),
-/// 2. `max_images` (`MAX_MULTIMODAL_IMAGES = 10`),
+/// 2. `max_images` (`MAX_MULTIMODAL_IMAGES = 5`),
 /// 3. `max_request_bytes` (exact serialized UTF-8 JSON payload including JSON escaping,
 ///    Base64 4/3 expansion, Data URI prefix, comma separators, and request envelope).
 ///
@@ -916,26 +916,10 @@ fn image_to_data_uri(format: FileFormat, bytes: &[u8]) -> String {
         FileFormat::Webp => "image/webp",
         _ => "image/png",
     };
-    format!("data:{mime};base64,{}", bytes_to_base64(bytes))
-}
-
-fn bytes_to_base64(bytes: &[u8]) -> String {
-    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied();
-        let third = chunk.get(2).copied();
-        output.push(char::from(CHARS[usize::from(first >> 2)]));
-        output.push(char::from(
-            CHARS[usize::from(((first & 3) << 4) | second.unwrap_or(0) >> 4)],
-        ));
-        output.push(second.map_or('=', |second| {
-            char::from(CHARS[usize::from(((second & 15) << 2) | third.unwrap_or(0) >> 6)])
-        }));
-        output.push(third.map_or('=', |third| char::from(CHARS[usize::from(third & 63)])));
-    }
-    output
+    format!(
+        "data:{mime};base64,{}",
+        Base64Display::new(bytes, &STANDARD)
+    )
 }
 
 fn model_name(entry: QwenConfig) -> &'static str {

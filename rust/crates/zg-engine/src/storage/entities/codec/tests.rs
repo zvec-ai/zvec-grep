@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{CodeMetadata, MarkdownMetadata, SymbolType};
+use crate::domain::{CodeMetadata, ImageContent, MarkdownMetadata, SymbolType};
 use serde_json::{Value, json};
 
 fn text_range() -> Range {
@@ -37,7 +37,7 @@ fn round_trip(entity: &Entity) {
     let encoded = encode_entity(entity).expect("encode entity");
     assert_eq!(
         decode_entity(&encoded, entity.metadata()).expect("decode entity"),
-        *entity
+        entity.search_projection()
     );
 }
 
@@ -213,11 +213,12 @@ fn stored_file_identities_reject_values_outside_u32() {
 }
 
 #[test]
-fn entity_records_preserve_image_content_ranges_and_external_metadata() {
+fn entity_records_preserve_image_summary_ranges_and_external_metadata() {
     round_trip(&entity());
     let record: Value =
         serde_json::from_str(&encode_entity(&entity()).expect("encode entity")).expect("JSON");
-    assert_eq!(record["content"]["value"]["data"], "AAH/");
+    assert_eq!(record["content"]["value"]["byte_len"], 3);
+    assert!(record["content"]["value"].get("data").is_none());
     assert_eq!(record["content"]["value"]["format"], "png");
     assert!(
         record.get("metadata").is_none(),
@@ -246,6 +247,7 @@ fn entity_records_preserve_image_content_ranges_and_external_metadata() {
             is_exported: false,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -389,8 +391,8 @@ fn rejects_corrupt_identities_images_and_ranges() {
         ("format", json!("rust")),
         ("format", json!("not-a-format")),
         ("format", json!(65535)),
-        ("data", json!("")),
-        ("data", json!("invalid base64!")),
+        ("byte_len", json!(0)),
+        ("byte_len", json!(-1)),
     ] {
         let mut record = original.clone();
         record["content"]["value"][field] = value;

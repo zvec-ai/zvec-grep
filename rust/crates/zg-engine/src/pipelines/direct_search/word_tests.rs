@@ -23,6 +23,38 @@ use crate::{
     workspace::{CURRENT_INDEX_VERSION, manifest::write_workspace_manifest},
 };
 
+#[test]
+fn native_word_search_uses_indexed_text_and_only_falls_back_on_explicit_text() {
+    let dir = build_indexed_word_workspace();
+    let sources = DocumentSources::default();
+    let indexed = dir.path().join("indexed.docx");
+    let source = sources
+        .read_word(&indexed, false)
+        .expect("read")
+        .expect("indexed");
+    let text = String::from_utf8(source.bytes).expect("utf8");
+    assert!(text.contains("Page two mentions canary rollback plan."));
+    assert!(text.contains("Page nine repeats canary rollback verification."));
+    assert!(!text.contains("proxy only"));
+    let missing = dir.path().join("unindexed.docx");
+    assert!(
+        sources
+            .read_word(&missing, false)
+            .expect("read")
+            .expect("skip")
+            .bytes
+            .is_empty()
+    );
+    assert!(sources.read_word(&missing, true).expect("raw").is_none());
+    assert!(native_pdf::raw_word_fallback(&["-na".into()]));
+    assert!(!native_pdf::raw_word_fallback(&[
+        "-e".into(),
+        "-a".into(),
+        "--".into(),
+        "--text".into()
+    ]));
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_indexed_word_workspace() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -42,7 +74,7 @@ fn build_indexed_word_workspace() -> tempfile::TempDir {
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
-        embeddings: vec![schema.clone()],
+        indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
         fts: fts.clone(),
     })
     .expect("store");
@@ -230,8 +262,15 @@ fn build_indexed_word_workspace() -> tempfile::TempDir {
         1,
         None,
         IndexState::Enabled(Box::new(
-            IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
-                .expect("descriptor"),
+            IndexDescriptor::new(
+                fts,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                schema,
+                false,
+                crate::domain::ImageIndexing::Auto,
+            )
+            .expect("descriptor"),
         )),
     )
     .expect("workspace");
@@ -443,7 +482,7 @@ async fn d04_rg_excludes_synthetic_table_pipes_before_matching_and_limits() {
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
-        embeddings: vec![schema.clone()],
+        indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
         fts: fts.clone(),
     })
     .expect("store");
@@ -583,8 +622,15 @@ async fn d04_rg_excludes_synthetic_table_pipes_before_matching_and_limits() {
         1,
         None,
         IndexState::Enabled(Box::new(
-            IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
-                .expect("descriptor"),
+            IndexDescriptor::new(
+                fts,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                schema,
+                false,
+                crate::domain::ImageIndexing::Auto,
+            )
+            .expect("descriptor"),
         )),
     )
     .expect("workspace");
@@ -668,188 +714,199 @@ async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
     let parent = tempfile::tempdir().expect("parent");
     let parent_root = fs::canonicalize(parent.path()).expect("canon parent");
 
-    let build_sub_ws = |name: &str, init_key: bool| -> (std::path::PathBuf, WorkspaceLayout, String) {
-        let ws_root = parent_root.join(name);
-        fs::create_dir_all(&ws_root).expect("mkdir ws");
-        let docx_path = ws_root.join(format!("{name}.docx"));
-        fs::write(&docx_path, b"PK\x03\x04stub-docx").expect("docx");
+    let build_sub_ws =
+        |name: &str, init_key: bool| -> (std::path::PathBuf, WorkspaceLayout, String) {
+            let ws_root = parent_root.join(name);
+            fs::create_dir_all(&ws_root).expect("mkdir ws");
+            let docx_path = ws_root.join(format!("{name}.docx"));
+            fs::write(&docx_path, b"PK\x03\x04stub-docx").expect("docx");
 
-        let layout = WorkspaceLayout::new(&ws_root).expect("layout");
-        fs::create_dir_all(layout.storage_dir()).expect("storage");
-        let fts = FtsConfig::default();
-        let schema = EmbeddingModelInfo::new(
-            ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
-            3,
-            EmbeddingMetric::Cosine,
-            Some(512),
-            None,
-        )
-        .expect("schema");
-        let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
-            graph_enabled: false,
-            storage_path: layout.index_dir().into(),
-            embeddings: vec![schema.clone()],
-            fts: fts.clone(),
-        })
-        .expect("store");
+            let layout = WorkspaceLayout::new(&ws_root).expect("layout");
+            fs::create_dir_all(layout.storage_dir()).expect("storage");
+            let fts = FtsConfig::default();
+            let schema = EmbeddingModelInfo::new(
+                ModelInfo::new("test", "m", [ContentKind::Text], 8).expect("model"),
+                3,
+                EmbeddingMetric::Cosine,
+                Some(512),
+                None,
+            )
+            .expect("schema");
+            let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                graph_enabled: false,
+                storage_path: layout.index_dir().into(),
+                indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
+                fts: fts.clone(),
+            })
+            .expect("store");
 
-        let mut img = image::RgbaImage::new(8, 8);
-        let shade = if name == "ws_a" { 40 } else { 200 };
-        for p in img.pixels_mut() {
-            *p = image::Rgba([shade, 100, 150, 255]);
-        }
-        let mut png_cur = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut png_cur, image::ImageFormat::Png)
-            .expect("png");
-        let png = png_cur.into_inner();
-        let sha = crate::utils::sha256_hex(&png);
-        BlobStore::new(layout.index_dir())
-            .write_blob(&sha, &png)
-            .expect("blob");
+            let mut img = image::RgbaImage::new(8, 8);
+            let shade = if name == "ws_a" { 40 } else { 200 };
+            for p in img.pixels_mut() {
+                *p = image::Rgba([shade, 100, 150, 255]);
+            }
+            let mut png_cur = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut png_cur, image::ImageFormat::Png)
+                .expect("png");
+            let png = png_cur.into_inner();
+            let sha = crate::utils::sha256_hex(&png);
+            BlobStore::new(layout.index_dir())
+                .write_blob(&sha, &png)
+                .expect("blob");
 
-        let text = format!("Shared cross_ws_needle inside {name}");
-        let file_id = store
-            .resolve_file_ids(&[PathBuf::from(format!("{name}.docx"))])
-            .expect("file id")[0];
-        let source_map = WordSourceMap {
-            document_start: 0,
-            text_len: text.len(),
-            document_pagination: WordDocumentPaginationStatus::Verified {
-                backend: "mock".to_owned(),
-                page_count: 1,
-            },
-            parts: vec![WordSourcePart {
-                range: 0..text.len(),
-                block_id: 1,
-                origin: WordFieldOrigin::Body,
-                location: LocalPageLocation::VerifiedSpan {
-                    pages: vec![1],
-                    method: WordPageLocatorMethod::DirectLayout,
+            let text = format!("Shared cross_ws_needle inside {name}");
+            let file_id = store
+                .resolve_file_ids(&[PathBuf::from(format!("{name}.docx"))])
+                .expect("file id")[0];
+            let source_map = WordSourceMap {
+                document_start: 0,
+                text_len: text.len(),
+                document_pagination: WordDocumentPaginationStatus::Verified {
+                    backend: "mock".to_owned(),
+                    page_count: 1,
                 },
-            }],
-        };
-        let range = Range::Word(Arc::new(WordRange {
-            unit_ordinal: 0,
-            pages: source_map.locate(0..text.len()).expect("loc").into_aggregate(),
-        }));
-        let content = Content::Text(text.clone());
-        let entity_id = EntityId::new(file_id, &content, &range).expect("eid");
-        let frag_id = FragmentId::new(&entity_id, 0);
-        let occ_id = format!("occ:{name}");
-        let entity = Entity::new(
-            entity_id.clone(),
-            file_id,
-            range,
-            content,
-            Some(EntityMetadata::Word(WordMetadata {
-                heading: Some(format!("Section {name}")),
-                level: Some(1),
-                unit_kind: WordUnitKind::Section,
-                attached_media: vec![WordAttachedMedia {
-                    occurrence_id: occ_id.clone(),
-                    kind: WordMediaKind::Image,
-                    blob_sha256: Some(sha.clone()),
-                    mime: Some("image/png".to_owned()),
-                    width: Some(8),
-                    height: Some(8),
-                    byte_size: Some(png.len() as u64),
-                    alt_text: Some(format!("Img {name}")),
-                    title: None,
-                    caption: None,
-                    formula_linear: None,
-                    formula_label: None,
+                parts: vec![WordSourcePart {
+                    range: 0..text.len(),
+                    block_id: 1,
+                    origin: WordFieldOrigin::Body,
                     location: LocalPageLocation::VerifiedSpan {
                         pages: vec![1],
                         method: WordPageLocatorMethod::DirectLayout,
                     },
-                    render_status: MediaRenderStatus::Ready,
-                    projection_status: None,
-                    anchor_byte_offset: Some(0),
                 }],
-                ..WordMetadata::default()
-            })),
-            vec![EntityFragment::simple(frag_id.clone(), Range::Full)],
-        )
-        .expect("ent")
-        .with_source_map(Some(Arc::new(source_map)))
-        .expect("map");
-
-        let mut file = FileRecord::new(
-            file_id,
-            SourcePath::new(format!("{name}.docx")).expect("rel"),
-            FileSnapshot {
-                size_bytes: fs::metadata(&docx_path).expect("meta").len(),
-                modified_epoch_ms: Some(0),
-                content_hash: Some(crate::utils::sha256_hex(
-                    &fs::read(&docx_path).expect("read"),
-                )),
-            },
-            FileIndexStatus::Indexed {
-                indexed_epoch_ms: 0,
-                entity_count: 1,
-            },
-        )
-        .expect("file");
-        file.set_media_occurrences(vec![MediaOccurrence {
-            occurrence_id: occ_id,
-            kind: WordMediaKind::Image,
-            blob_sha256: Some(sha.clone()),
-            mime: Some("image/png".to_owned()),
-            width: Some(8),
-            height: Some(8),
-            byte_size: Some(png.len() as u64),
-            alt_text: Some(format!("Img {name}")),
-            title: None,
-            caption: None,
-            formula_linear: None,
-            formula_label: None,
-            section_entity_id: Some(entity_id.as_str().to_owned()),
-            context_span_refs: std::iter::once(0..text.len()).collect(),
-            location: MediaLocation::Word(LocalPageLocation::VerifiedSpan {
-                pages: vec![1],
-                method: WordPageLocatorMethod::DirectLayout,
-            }),
-            render_status: MediaRenderStatus::Ready,
-            projection_status: None,
-            source_part: None,
-        }]);
-        store
-            .replace_file(
-                &file,
-                &[entity],
-                &[IndexedFragment {
-                    entity_id,
-                    fragment_id: frag_id,
-                    model: schema.model().reference(),
-                    vector: vec![1.0, 0.0, 0.0],
-                    fts_text: text,
-                }],
+            };
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: 0,
+                pages: source_map
+                    .locate(0..text.len())
+                    .expect("loc")
+                    .into_aggregate(),
+            }));
+            let content = Content::Text(text.clone());
+            let entity_id = EntityId::new(file_id, &content, &range).expect("eid");
+            let frag_id = FragmentId::new(&entity_id, 0);
+            let occ_id = format!("occ:{name}");
+            let entity = Entity::new(
+                entity_id.clone(),
+                file_id,
+                range,
+                content,
+                Some(EntityMetadata::Word(WordMetadata {
+                    heading: Some(format!("Section {name}")),
+                    level: Some(1),
+                    unit_kind: WordUnitKind::Section,
+                    attached_media: vec![WordAttachedMedia {
+                        occurrence_id: occ_id.clone(),
+                        kind: WordMediaKind::Image,
+                        blob_sha256: Some(sha.clone()),
+                        mime: Some("image/png".to_owned()),
+                        width: Some(8),
+                        height: Some(8),
+                        byte_size: Some(png.len() as u64),
+                        alt_text: Some(format!("Img {name}")),
+                        title: None,
+                        caption: None,
+                        formula_linear: None,
+                        formula_label: None,
+                        location: LocalPageLocation::VerifiedSpan {
+                            pages: vec![1],
+                            method: WordPageLocatorMethod::DirectLayout,
+                        },
+                        render_status: MediaRenderStatus::Ready,
+                        projection_status: None,
+                        anchor_byte_offset: Some(0),
+                    }],
+                    ..WordMetadata::default()
+                })),
+                vec![EntityFragment::simple(frag_id.clone(), Range::Full)],
             )
-            .expect("replace");
-        store.close().expect("close");
+            .expect("ent")
+            .with_source_map(Some(Arc::new(source_map)))
+            .expect("map");
 
-        let workspace = Workspace::new(
-            &ws_root,
-            layout.clone(),
-            ScanRules::default(),
-            CURRENT_INDEX_VERSION,
-            Some(uuid::Uuid::new_v4().to_string()),
-            1,
-            1,
-            None,
-            IndexState::Enabled(Box::new(
-                IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
+            let mut file = FileRecord::new(
+                file_id,
+                SourcePath::new(format!("{name}.docx")).expect("rel"),
+                FileSnapshot {
+                    size_bytes: fs::metadata(&docx_path).expect("meta").len(),
+                    modified_epoch_ms: Some(0),
+                    content_hash: Some(crate::utils::sha256_hex(
+                        &fs::read(&docx_path).expect("read"),
+                    )),
+                },
+                FileIndexStatus::Indexed {
+                    indexed_epoch_ms: 0,
+                    entity_count: 1,
+                },
+            )
+            .expect("file");
+            file.set_media_occurrences(vec![MediaOccurrence {
+                occurrence_id: occ_id,
+                kind: WordMediaKind::Image,
+                blob_sha256: Some(sha.clone()),
+                mime: Some("image/png".to_owned()),
+                width: Some(8),
+                height: Some(8),
+                byte_size: Some(png.len() as u64),
+                alt_text: Some(format!("Img {name}")),
+                title: None,
+                caption: None,
+                formula_linear: None,
+                formula_label: None,
+                section_entity_id: Some(entity_id.as_str().to_owned()),
+                context_span_refs: std::iter::once(0..text.len()).collect(),
+                location: MediaLocation::Word(LocalPageLocation::VerifiedSpan {
+                    pages: vec![1],
+                    method: WordPageLocatorMethod::DirectLayout,
+                }),
+                render_status: MediaRenderStatus::Ready,
+                projection_status: None,
+                source_part: None,
+            }]);
+            store
+                .replace_file(
+                    &file,
+                    &[entity],
+                    &[IndexedFragment {
+                        entity_id,
+                        fragment_id: frag_id,
+                        model: schema.model().reference(),
+                        vector: vec![1.0, 0.0, 0.0],
+                        fts_text: text,
+                    }],
+                )
+                .expect("replace");
+            store.close().expect("close");
+
+            let workspace = Workspace::new(
+                &ws_root,
+                layout.clone(),
+                ScanRules::default(),
+                CURRENT_INDEX_VERSION,
+                Some(uuid::Uuid::new_v4().to_string()),
+                1,
+                1,
+                None,
+                IndexState::Enabled(Box::new(
+                    IndexDescriptor::new(
+                        fts,
+                        BTreeMap::new(),
+                        BTreeMap::new(),
+                        schema,
+                        false,
+                        crate::domain::ImageIndexing::Auto,
+                    )
                     .expect("desc"),
-            )),
-        )
-        .expect("ws");
-        write_workspace_manifest(layout.manifest_path(), &workspace).expect("manifest");
-        if init_key {
-            load_or_create_media_key(&layout).expect("init key");
-        }
-        (ws_root, layout, sha)
-    };
+                )),
+            )
+            .expect("ws");
+            write_workspace_manifest(layout.manifest_path(), &workspace).expect("manifest");
+            if init_key {
+                load_or_create_media_key(&layout).expect("init key");
+            }
+            (ws_root, layout, sha)
+        };
 
     // Phase 1: `ws_a` has NO `media.key`, `ws_b` HAS its own `media.key`.
     let (ws_a_root, ws_a_layout, _) = build_sub_ws("ws_a", false);
@@ -1019,7 +1076,8 @@ async fn d04_r3_rg_invert_match_ignores_synthetic_table_separators() {
         zip.finish().expect("finish");
     }
     let docx_bytes = cur.into_inner();
-    let parsed = zg_ooxml::parse_docx(&docx_bytes, &zg_ooxml::OoxmlLimits::default()).expect("parse");
+    let parsed =
+        zg_ooxml::parse_docx(&docx_bytes, &zg_ooxml::OoxmlLimits::default()).expect("parse");
     let prepared = WordPreparedSource {
         document: parsed.document,
         pagination: crate::extraction::WordPaginationResult::unavailable(
@@ -1054,7 +1112,7 @@ async fn d04_r3_rg_invert_match_ignores_synthetic_table_separators() {
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
-        embeddings: vec![schema.clone()],
+        indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
         fts: fts.clone(),
     })
     .expect("store");
@@ -1090,10 +1148,17 @@ async fn d04_r3_rg_invert_match_ignores_synthetic_table_separators() {
             });
         }
         entities.push(
-            Entity::new(eid, file_id, ext.source_range, ext.content, ext.metadata, efrags)
-                .expect("ent")
-                .with_source_map(ext.source_map)
-                .expect("map"),
+            Entity::new(
+                eid,
+                file_id,
+                ext.source_range,
+                ext.content,
+                ext.metadata,
+                efrags,
+            )
+            .expect("ent")
+            .with_source_map(ext.source_map)
+            .expect("map"),
         );
     }
     let meta = fs::metadata(&docx_path).expect("meta");
@@ -1125,8 +1190,15 @@ async fn d04_r3_rg_invert_match_ignores_synthetic_table_separators() {
         1,
         None,
         IndexState::Enabled(Box::new(
-            IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
-                .expect("desc"),
+            IndexDescriptor::new(
+                fts,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                schema,
+                false,
+                crate::domain::ImageIndexing::Auto,
+            )
+            .expect("desc"),
         )),
     )
     .expect("ws");

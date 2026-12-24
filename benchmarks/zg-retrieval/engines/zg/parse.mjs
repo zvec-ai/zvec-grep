@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { stripVTControlCharacters } from "node:util";
 import {
   scoreResponse as evaluateResponse,
   VisibleFormatError,
@@ -67,16 +68,17 @@ function fail(message) {
 }
 
 function visibleText(response) {
+  const content = response?.content;
   if (
-    !response ||
-    !Array.isArray(response.content) ||
-    response.content.length !== 1 ||
-    response.content[0]?.type !== "text" ||
-    typeof response.content[0].text !== "string"
+    !Array.isArray(content) ||
+    !content.length ||
+    !content.every(
+      (block) => block?.type === "text" && typeof block.text === "string",
+    )
   ) {
-    fail("Expected the public search response's single text content block.");
+    fail("Expected public search text content.");
   }
-  return response.content[0].text;
+  return content.map((block) => block.text).join("\n");
 }
 
 function parseRange(text) {
@@ -97,154 +99,76 @@ function parseRange(text) {
   fail(`Unknown range: ${text}`);
 }
 
-function parseCompactResponse(text, lines, freshness) {
-  while (lines.at(-1) === "") lines.pop();
-  if (lines[0] === "status: possibly_stale") {
-    if (freshness === "fresh")
-      fail("Global diagnostics conflict with freshness.");
-    lines.shift();
-    if (lines[0] === "results: served_from_current_index") {
-      lines.shift();
-      if (!/^background_refresh: \S.*$/.test(lines.shift() ?? ""))
-        fail("Missing background refresh status.");
-    }
-    while (lines[0] === "") lines.shift();
-  } else {
-    const status = lines.lastIndexOf("status: possibly_stale");
-    if (status >= 0) {
-      const diagnostics = lines.slice(status);
-      if (
-        diagnostics.length === 1 ||
-        (diagnostics.length === 3 &&
-          diagnostics[1] === "results: served_from_current_index" &&
-          /^background_refresh: \S.*$/.test(diagnostics[2]))
-      ) {
-        if (freshness === "fresh")
-          fail("Global diagnostics conflict with freshness.");
-        lines.splice(status);
-      }
-    }
+// Only a legacy matchedBy prefix identifies header fields. In compact output
+// even "score=0.1 " can be part of the filename.
+function parseHeader(line) {
+  const match =
+    /^#\s*([1-9]\d*)\s(.+?):(\d+(?:-\d+)?|file|page:\d+|bytes:\d+-\d+)\s*$/.exec(
+      line,
+    );
+  if (!match) fail("Invalid ranked search result.");
+  let path = match[2];
+  const legacy =
+    /^\s*(?:\[(?:group_coverage: [^\]]+|global_fill)\]\s+)?(score=\S+\s+)?matchedBy=(\S+)\s/.exec(
+      path,
+    );
+  const matched_by = legacy?.[2] ?? null;
+  if (legacy) {
+    if (!["fts", "vector", "fts+vector", "lexical"].includes(matched_by))
+      fail("Unknown search route.");
+    path = path.slice(legacy[0].length);
+    // A score may precede or follow the route. Consume it only once.
+    if (!legacy[1])
+      path = path.replace(/^score=-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?\s/i, "");
   }
-  // An empty string is not a successful empty search. The product has explicit empty labels.
-  if (lines[0] === "No matches." || lines[0] === "No searchable files.") {
-    const emptyReason =
-      lines.shift() === "No matches." ? "no_matches" : "no_searchable_files";
-    if (lines[0]?.startsWith("missing: ")) lines.shift();
-    if (lines.some((line) => line !== ""))
-      fail("Unexpected text after empty result.");
-    return { text, items: [], freshness, empty_reason: emptyReason };
-  }
-  const header =
-    /^#([1-9]\d*) (?!matchedBy=)(.+?):((?:[1-9]\d*(?:-[1-9]\d*)?)|file|page:[1-9]\d*|bytes:\d+-\d+)$/;
-  const items = [];
-  let item;
-  let sourceStarted = false;
-  for (const line of lines) {
-    const match = header.exec(line);
-    if (match) {
-      const rank = Number(match[1]);
-      if (!Number.isSafeInteger(rank) || rank !== items.length + 1 || rank > 10)
-        fail("Expected consecutive native top-10 ranks.");
-      if (!relativePath(match[2]))
-        fail("Expected an unambiguous repository-relative path.");
-      item = {
-        rank,
-        path: match[2],
-        range: parseRange(match[3]),
-        matched_by: null,
-        header: line,
-        metadata: [],
-        outline: [],
-        source_lines: [],
-        unnumbered_source: [],
-        raw_lines: [line],
-        matched_range: null,
-      };
-      items.push(item);
-      sourceStarted = false;
-      continue;
-    }
-    if (!item) {
-      if (line === "") continue;
-      fail("Unknown public search output before the first ranked item.");
-    }
-    item.raw_lines.push(line);
-    if (line === "" || line === "  …") continue;
-    if (
-      !sourceStarted &&
-      /^(?:status: possibly_stale$|symbol: |heading: |heading_level: \d+$|scope: )/.test(
-        line,
-      )
-    ) {
-      item.metadata.push(line);
-      continue;
-    }
-    const source = /^ {2}([1-9]\d*): (.*)$/.exec(line);
-    if (source && item.range.kind === "text") {
-      const number = Number(source[1]);
-      if (
-        !Number.isSafeInteger(number) ||
-        number <= (item.source_lines.at(-1)?.line ?? 0)
-      )
-        fail("Repeated or unordered visible source lines.");
-      if (number < item.range.start_line || number > item.range.end_line)
-        fail("Visible source falls outside the item's public range.");
-      item.source_lines.push({ line: number, text: source[2] });
-      sourceStarted = true;
-      continue;
-    }
-    if (line.startsWith("  ") && item.range.kind === "other") {
-      item.unnumbered_source.push(line.slice(2));
-      sourceStarted = true;
-      continue;
-    }
-    fail(`Unknown line in result #${item.rank}: ${line.slice(0, 80)}`);
-  }
-  if (items.length === 0)
-    fail("Missing explicit empty result or ranked items.");
-  return { text, items, freshness, empty_reason: null };
+  if (!relativePath(path) || /^\s*matchedBy=/.test(path))
+    fail("Expected an unambiguous repository-relative path.");
+  return {
+    rank: Number(match[1]),
+    path,
+    range: parseRange(match[3]),
+    matched_by,
+  };
 }
 
-/** Parse only the public, single-query MCP search text. Never consult hidden structuredContent. */
+/** Parse public locations and source evidence, independent of surrounding display text. */
 export function parseVisibleResponse(response) {
   const text = visibleText(response);
-  if (text.includes("\x1b") || text.includes("\r"))
-    fail("Unexpected terminal escapes or line framing.");
-  const lines = text.split("\n");
-  const first =
-    /^freshness: (fresh|possibly_stale|served_from_current_index)$/.exec(
-      lines.shift() ?? "",
-    );
-  if (!first) fail("Missing public MCP freshness header.");
-  if (lines[0] === "results: served_from_current_index") {
-    lines.shift();
-    if (!/^background_refresh: \S.*$/.test(lines.shift() ?? ""))
-      fail("Missing background refresh status.");
-  } else if (lines[0]?.startsWith("background_refresh: ")) {
-    if (first[1] !== "served_from_current_index")
-      fail("Unexpected background refresh status.");
-    lines.shift();
-  }
+  // Keep the original text for output measurement. Only normalize the parsing copy.
+  const visible = stripVTControlCharacters(text).replaceAll("\r\n", "\n");
+  if (visible.includes("\r")) fail("Unexpected line framing.");
+  const lines = visible.split("\n");
+  while (lines.at(-1) === "") lines.pop();
   const items = [];
   let item;
   let section = "metadata";
-  const header =
-    /^#([1-9]\d*)(?: \[(?:group_coverage: [^\]\n]+|global_fill)\])? matchedBy=(fts\+vector|fts|vector|lexical)(?: score=(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?))? (.+?):((?:[1-9]\d*(?:-[1-9]\d*)?)|file|page:[1-9]\d*|bytes:\d+-\d+)$/;
-  if (!lines.some((line) => header.test(line)))
-    return parseCompactResponse(text, lines, first[1]);
+  let freshness = null;
+  let emptyReason = null;
   for (const line of lines) {
-    const match = header.exec(line);
-    if (match) {
-      const rank = Number(match[1]);
-      if (!Number.isSafeInteger(rank) || rank !== items.length + 1 || rank > 10)
+    // The renderer indents quoted text by two spaces or a tab. A single
+    // padding space on a result header must not hide its native rank.
+    const preview =
+      (section !== "metadata" || item?.range.kind === "other") &&
+      /^(?: {2}|\t)(.*)$/.exec(line);
+    const status = /^freshness:\s*(\S+)/.exec(line);
+    if (status) {
+      freshness = status[1];
+      continue;
+    }
+    if (/^No (?:matches|searchable files)\.?\s*$/.test(line)) {
+      if (emptyReason || items.length) fail("Conflicting search results.");
+      emptyReason = line.startsWith("No matches")
+        ? "no_matches"
+        : "no_searchable_files";
+      continue;
+    }
+    if (!preview && /^\s*#\s*[+-]?\d/.test(line)) {
+      if (emptyReason) fail("Conflicting search results.");
+      const hit = parseHeader(line.trimStart());
+      if (hit.rank !== items.length + 1 || hit.rank > 10)
         fail("Expected consecutive native top-10 ranks.");
-      if (!relativePath(match[4]))
-        fail("Expected an unambiguous repository-relative path.");
       item = {
-        rank,
-        path: match[4],
-        range: parseRange(match[5]),
-        matched_by: match[2],
+        ...hit,
         header: line,
         metadata: [],
         outline: [],
@@ -257,10 +181,7 @@ export function parseVisibleResponse(response) {
       section = "metadata";
       continue;
     }
-    if (!item) {
-      if (line === "") continue;
-      fail("Unknown public search output before the first ranked item.");
-    }
+    if (!item) continue;
     item.raw_lines.push(line);
     if (line === "source:") {
       section = "source";
@@ -274,20 +195,22 @@ export function parseVisibleResponse(response) {
       item.outline.push(line.slice("outline: ".length));
       continue;
     }
-    if (/^matched: /.test(line)) {
-      item.matched_range = parseRange(line.slice(9));
+    if (line.startsWith("matched:")) {
+      item.matched_range = parseRange(line.slice("matched:".length).trim());
       continue;
     }
-    if (
-      section === "metadata" &&
-      /^(?:groups: |status: possibly_stale$|symbol: |heading: |heading_level: \d+$|scope: )/.test(
-        line,
-      )
-    ) {
-      item.metadata.push(line);
+    if (section === "outline") {
+      item.outline.push(line);
       continue;
     }
-    const source = /^([1-9]\d*)(?::|-)?\t(.*)$/.exec(line);
+    if (line === "" || line === "..." || line === "  …") continue;
+    if (preview) {
+      item.unnumbered_source.push(preview[1]);
+      continue;
+    }
+    const source =
+      /^(\d+)(?::|-)?\t(.*)$/.exec(line) ??
+      (item.range.kind === "text" && /^ *(\d+): (.*)$/.exec(line));
     if (source) {
       const number = Number(source[1]);
       if (
@@ -304,35 +227,13 @@ export function parseVisibleResponse(response) {
       )
         fail("Visible source falls outside the item's public range.");
       item.source_lines.push({ line: number, text: source[2] });
-      section = "source";
       continue;
     }
-    if (
-      line.startsWith("\t") &&
-      item.range.kind === "other" &&
-      section !== "outline"
-    ) {
-      item.unnumbered_source.push(line.slice(1));
-      section = "source";
-      continue;
-    }
-    if (line.startsWith("  ") && section === "source") {
-      item.unnumbered_source.push(line.slice(2));
-      continue;
-    }
-    if (line === "" || line === "...") {
-      if (section === "outline") item.outline.push(line);
-      continue;
-    }
-    if (section === "outline") {
-      item.outline.push(line);
-      continue;
-    }
-    fail(`Unknown line in result #${item.rank}: ${line.slice(0, 80)}`);
+    item.metadata.push(line);
   }
-  if (items.length === 0)
+  if (!items.length && !emptyReason)
     fail("Missing explicit empty result or ranked items.");
-  return { text, items, freshness: first[1], empty_reason: null };
+  return { text, items, freshness, empty_reason: emptyReason };
 }
 
 export function scoreResponse(response, gold, options = {}) {

@@ -363,7 +363,9 @@ impl NumberingTracker {
 fn normalize_bullet(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed.chars().all(|c| ('\u{F000}'..='\u{F0FF}').contains(&c))
+        || trimmed
+            .chars()
+            .all(|c| ('\u{F000}'..='\u{F0FF}').contains(&c))
     {
         "•"
     } else {

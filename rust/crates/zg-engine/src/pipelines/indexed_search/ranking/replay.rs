@@ -21,6 +21,7 @@ struct Candidate {
     language: Option<Language>,
     signature: Option<String>,
     kind: Option<String>,
+    matched_by: Option<MatchedBy>,
     score: f64,
     rank: usize,
 }
@@ -30,15 +31,8 @@ const BEFORE_FUNCTION_ANCHORS: Policy = Policy {
     ..Policy::CURRENT
 };
 
-#[test]
-#[ignore = "requires local fixed candidate snapshots"]
-#[allow(clippy::too_many_lines)]
-fn replay_rule_ablation() {
-    let directory =
-        std::path::PathBuf::from(std::env::var_os("ZG_RANK_REPLAY").expect("snapshot directory"));
-    let input = std::fs::read(directory.join("pools.json")).expect("read pools");
-    let cases: Vec<Case> = serde_json::from_slice(&input).expect("decode pools");
-    let variants = [
+fn variants() -> &'static [(&'static str, Policy)] {
+    &[
         ("baseline", Policy::BASELINE),
         (
             "path",
@@ -70,6 +64,13 @@ fn replay_rule_ablation() {
             },
         ),
         ("all", Policy::CURRENT),
+        (
+            "no_hybrid_discount",
+            Policy {
+                hybrid_decay: None,
+                ..Policy::CURRENT
+            },
+        ),
         ("no_function_anchors", BEFORE_FUNCTION_ANCHORS),
         (
             "no_weak",
@@ -97,10 +98,20 @@ fn replay_rule_ablation() {
             Policy {
                 support_weight: 0.0,
                 anchored_functions: false,
+                hybrid_decay: None,
                 ..Policy::CURRENT
             },
         ),
-    ];
+    ]
+}
+
+#[test]
+#[ignore = "requires local fixed candidate snapshots"]
+fn replay_rule_ablation() {
+    let directory =
+        std::path::PathBuf::from(std::env::var_os("ZG_RANK_REPLAY").expect("snapshot directory"));
+    let input = std::fs::read(directory.join("pools.json")).expect("read pools");
+    let cases: Vec<Case> = serde_json::from_slice(&input).expect("decode pools");
     let mut output = Vec::new();
     for case in cases {
         let candidates = snapshot_candidates(&case);
@@ -110,7 +121,7 @@ fn replay_rule_ablation() {
             query: case.query.clone(),
             original_group_id: None,
         }];
-        for (name, policy) in variants {
+        for &(name, policy) in variants() {
             let hits = rank_with_policy(
                 candidates.clone(),
                 &routes,
@@ -167,6 +178,7 @@ pub(super) fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
                 is_exported: false,
                 is_declaration: false,
                 is_conditional: false,
+                has_rust_path_override: false,
                 package: candidate.package.clone(),
                 has_internal_linkage: false,
                 declares_type: false,
@@ -183,6 +195,7 @@ pub(super) fn snapshot_candidates(case: &Case) -> Vec<SearchHit> {
                 candidate.rank,
                 metadata,
             );
+            result.matched_by = candidate.matched_by.unwrap_or(MatchedBy::Fts);
             // Line intervals are conservative for same-line overlap in CLI snapshots.
             result.entity = Entity::new(
                 result.entity.id().clone(),

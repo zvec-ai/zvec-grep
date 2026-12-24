@@ -441,7 +441,10 @@ fn f04_f21_drawings_hidden_ole_exclusion_and_textbox() {
     );
     let out = parse_docx(&bytes, &OoxmlLimits::default()).expect("parse docx");
     // Only non-hidden, non-OLE image enters referenced_media_parts!
-    assert_eq!(out.document.referenced_media_parts, vec!["word/media/vis.png"]);
+    assert_eq!(
+        out.document.referenced_media_parts,
+        vec!["word/media/vis.png"]
+    );
 
     let para = match &out.document.blocks[0] {
         WordBlock::Paragraph(p) => p,
@@ -450,7 +453,10 @@ fn f04_f21_drawings_hidden_ole_exclusion_and_textbox() {
     assert_eq!(para.media.len(), 2); // vis + hid (OLE excluded completely!)
     assert_eq!(para.media[0].placement, MediaPlacement::Inline);
     assert!(!para.media[0].hidden);
-    assert_eq!(para.media[0].alt_text.as_deref(), Some("System Architecture"));
+    assert_eq!(
+        para.media[0].alt_text.as_deref(),
+        Some("System Architecture")
+    );
     assert_eq!(para.media[0].title.as_deref(), Some("Arch"));
     assert_eq!(para.media[1].placement, MediaPlacement::FloatingAnchor);
     assert!(para.media[1].hidden);
@@ -675,9 +681,7 @@ fn f07_f10_f11_f12_f22_f23_security_budgets_and_cfb_discrimination() {
     ));
 
     // 2. XML depth budget enforced cleanly (iterative, no stack overflow).
-    let mut deep_xml = format!(
-        r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}"><w:body>"#
-    );
+    let mut deep_xml = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W_NS}"><w:body>"#);
     for _ in 0..300 {
         deep_xml.push_str("<w:sdt><w:sdtContent>");
     }
@@ -876,7 +880,11 @@ fn d06_d10_d25_omml_prescript_strict_whitelists_mc_revisions_and_standalone_omat
             _ => None,
         })
         .collect();
-    assert_eq!(formulas.len(), 7, "6 oMathPara + 1 promoted standalone oMath");
+    assert_eq!(
+        formulas.len(),
+        7,
+        "6 oMathPara + 1 promoted standalone oMath"
+    );
 
     // 1. PreSubSup kept distinct from post-script (D06) and renders PNG cleanly!
     assert_eq!(formulas[0].linear_text, "_(92)^(235)U");
@@ -1092,7 +1100,14 @@ fn d13_d23_d24_footnote_local_xmlns_empty_doc_long_prolog_duplicate_rid_and_lfh_
     assert_eq!(standalone.matches("xmlns:m").count(), 1);
 
     // D23: Local file header filename mismatch against central directory must be rejected!
-    let mut tampered = make_docx("<w:p><w:r><w:t>ok</w:t></w:r></w:p>", None, None, None, "", &[]);
+    let mut tampered = make_docx(
+        "<w:p><w:r><w:t>ok</w:t></w:r></w:p>",
+        None,
+        None,
+        None,
+        "",
+        &[],
+    );
     // Patch the first occurrence of `word/document.xml` (inside the local file header) to `word/documenX.xml`.
     let needle = b"word/document.xml";
     let first_pos = tampered
@@ -1257,7 +1272,10 @@ fn d10_omml_inherits_paragraph_character_style_double_toggle_and_direct_unhide()
         2,
         "fully vanished oMathPara must not emit a phantom formula block"
     );
-    assert_eq!(formulas[0].linear_text, "VIS1+DBL_TOGGLE+DIRECT_UNHIDE+HIST_OK");
+    assert_eq!(
+        formulas[0].linear_text,
+        "VIS1+DBL_TOGGLE+DIRECT_UNHIDE+HIST_OK"
+    );
     assert!(!formulas[0].linear_text.contains("CHAR_HIDDEN"));
     assert_eq!(formulas[1].linear_text, "PARA_CHAR_TOGGLE+PARA_DIRECT_OK");
     assert!(!formulas[1].linear_text.contains("PARA_DEFAULT_HIDDEN"));
@@ -1318,15 +1336,33 @@ fn d13_inline_math_splice_preserves_exact_hyperlink_footnote_and_media_adjacency
     assert_eq!(p0.text, "AxB");
     assert_eq!(p0.hyperlinks.len(), 2);
     assert_eq!(p0.hyperlinks[0].text_range, (0, 1));
-    assert_eq!(&p0.text[p0.hyperlinks[0].text_range.0..p0.hyperlinks[0].text_range.1], "A");
+    assert_eq!(
+        &p0.text[p0.hyperlinks[0].text_range.0..p0.hyperlinks[0].text_range.1],
+        "A"
+    );
     assert_eq!(p0.hyperlinks[1].text_range, (2, 3));
-    assert_eq!(&p0.text[p0.hyperlinks[1].text_range.0..p0.hyperlinks[1].text_range.1], "B");
+    assert_eq!(
+        &p0.text[p0.hyperlinks[1].text_range.0..p0.hyperlinks[1].text_range.1],
+        "B"
+    );
     assert_eq!(p0.footnote_refs.len(), 2);
-    assert_eq!(p0.footnote_refs[0].para_byte_offset, 1, "fn 1 must stay BEFORE inline math x");
-    assert_eq!(p0.footnote_refs[1].para_byte_offset, 2, "fn 2 must shift AFTER inline math x");
+    assert_eq!(
+        p0.footnote_refs[0].para_byte_offset, 1,
+        "fn 1 must stay BEFORE inline math x"
+    );
+    assert_eq!(
+        p0.footnote_refs[1].para_byte_offset, 2,
+        "fn 2 must shift AFTER inline math x"
+    );
     assert_eq!(p0.media.len(), 2);
-    assert_eq!(p0.media[0].para_byte_offset, 1, "img1 must stay BEFORE inline math x");
-    assert_eq!(p0.media[1].para_byte_offset, 2, "img2 must shift AFTER inline math x");
+    assert_eq!(
+        p0.media[0].para_byte_offset, 1,
+        "img1 must stay BEFORE inline math x"
+    );
+    assert_eq!(
+        p0.media[1].para_byte_offset, 2,
+        "img2 must shift AFTER inline math x"
+    );
 
     let WordBlock::Paragraph(p1) = &out.document.blocks[1] else {
         panic!("expected paragraph 1");
@@ -1334,9 +1370,15 @@ fn d13_inline_math_splice_preserves_exact_hyperlink_footnote_and_media_adjacency
     assert_eq!(p1.text, "PyQ z");
     assert_eq!(p1.hyperlinks.len(), 2);
     assert_eq!(p1.hyperlinks[0].text_range, (0, 3));
-    assert_eq!(&p1.text[p1.hyperlinks[0].text_range.0..p1.hyperlinks[0].text_range.1], "PyQ");
+    assert_eq!(
+        &p1.text[p1.hyperlinks[0].text_range.0..p1.hyperlinks[0].text_range.1],
+        "PyQ"
+    );
     assert_eq!(p1.hyperlinks[1].text_range, (4, 5));
-    assert_eq!(&p1.text[p1.hyperlinks[1].text_range.0..p1.hyperlinks[1].text_range.1], "z");
+    assert_eq!(
+        &p1.text[p1.hyperlinks[1].text_range.0..p1.hyperlinks[1].text_range.1],
+        "z"
+    );
 }
 
 #[test]
@@ -1365,12 +1407,18 @@ fn d25_parenthesized_prose_stays_inline_and_narrow_colorful_legend_preserved() {
 
     // First two paragraphs MUST remain normal paragraphs with spliced inline math!
     let WordBlock::Paragraph(p0) = &out.document.blocks[0] else {
-        panic!("expected `(see x)` to stay inline paragraph, got {:?}", out.document.blocks[0]);
+        panic!(
+            "expected `(see x)` to stay inline paragraph, got {:?}",
+            out.document.blocks[0]
+        );
     };
     assert_eq!(p0.text, "(see x)");
 
     let WordBlock::Paragraph(p1) = &out.document.blocks[1] else {
-        panic!("expected `(note)y` to stay inline paragraph, got {:?}", out.document.blocks[1]);
+        panic!(
+            "expected `(note)y` to stay inline paragraph, got {:?}",
+            out.document.blocks[1]
+        );
     };
     assert_eq!(p1.text, "(note)y");
 
@@ -1391,7 +1439,10 @@ fn d25_parenthesized_prose_stays_inline_and_narrow_colorful_legend_preserved() {
     let solid_rule = tiny_png(100, 4);
     assert!(matches!(
         normalize_embedded_image(&solid_rule, "word/media/rule.png", 1024 * 1024),
-        Err(ImageSkipReason::DecorativeSpacer { width: 100, height: 4 })
+        Err(ImageSkipReason::DecorativeSpacer {
+            width: 100,
+            height: 4
+        })
     ));
 
     // Narrow 100x4 multi-color legend gradient bar (without alt/caption) -> preserved!
@@ -1417,7 +1468,7 @@ fn d25_parenthesized_prose_stays_inline_and_narrow_colorful_legend_preserved() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn d06_d10_d25_r3_nary_hidden_limits_literal_braces_vanished_rad_hyperlinked_formula_and_bicolor_bar()
-{
+ {
     let renderer = LatexRustFormulaRenderer::new();
 
     // 1. D06: <m:nary> with supHide="1", empty <m:subHide/> (implicit true), limLoc="undOvr" / "subSup",
@@ -1476,10 +1527,15 @@ fn d06_d10_d25_r3_nary_hidden_limits_literal_braces_vanished_rad_hyperlinked_for
 
     // 1a. supHide="1": upper limit `n` MUST be omitted from BOTH linear_text and LaTeX, and render OK!
     assert_eq!(d06_formulas[0].linear_text, "∑_(i=1) x");
-    assert_eq!(d06_formulas[0].latex_equations, vec![r"\sum\limits_{i=1} x"]);
+    assert_eq!(
+        d06_formulas[0].latex_equations,
+        vec![r"\sum\limits_{i=1} x"]
+    );
     assert!(!d06_formulas[0].has_unsupported_construct);
     assert!(
-        renderer.render_formula(d06_formulas[0], 2 * 1024 * 1024).is_ok(),
+        renderer
+            .render_formula(d06_formulas[0], 2 * 1024 * 1024)
+            .is_ok(),
         "D06: valid nary with supHide=1 + limLoc=undOvr must render cleanly"
     );
 
@@ -1491,7 +1547,9 @@ fn d06_d10_d25_r3_nary_hidden_limits_literal_braces_vanished_rad_hyperlinked_for
     );
     assert!(!d06_formulas[1].has_unsupported_construct);
     assert!(
-        renderer.render_formula(d06_formulas[1], 2 * 1024 * 1024).is_ok(),
+        renderer
+            .render_formula(d06_formulas[1], 2 * 1024 * 1024)
+            .is_ok(),
         "D06: valid nary with empty <m:subHide/> + limLoc=subSup must render cleanly"
     );
 
@@ -1500,7 +1558,9 @@ fn d06_d10_d25_r3_nary_hidden_limits_literal_braces_vanished_rad_hyperlinked_for
     assert_eq!(d06_formulas[2].latex_equations, vec![r"S=\{a,b\}"]);
     assert!(!d06_formulas[2].has_unsupported_construct);
     assert!(
-        renderer.render_formula(d06_formulas[2], 2 * 1024 * 1024).is_ok(),
+        renderer
+            .render_formula(d06_formulas[2], 2 * 1024 * 1024)
+            .is_ok(),
         "D06: escaped literal set braces S=\\{{a,b\\}} must render cleanly"
     );
 
@@ -1577,18 +1637,29 @@ fn d06_d10_d25_r3_nary_hidden_limits_literal_braces_vanished_rad_hyperlinked_for
     let d25_out = parse_docx(&d25_bytes, &OoxmlLimits::default()).expect("parse d25");
     assert_eq!(d25_out.document.blocks.len(), 3);
     let WordBlock::Formula(hf0) = &d25_out.document.blocks[0] else {
-        panic!("D25: hyperlink-wrapped standalone <m:oMath> MUST promote to WordBlock::Formula, got {:?}", d25_out.document.blocks[0]);
+        panic!(
+            "D25: hyperlink-wrapped standalone <m:oMath> MUST promote to WordBlock::Formula, got {:?}",
+            d25_out.document.blocks[0]
+        );
     };
     assert_eq!(hf0.linear_text, "E=mc^2");
-    assert_eq!(hf0.hyperlink_url.as_deref(), Some("https://example.com/eq-1"));
+    assert_eq!(
+        hf0.hyperlink_url.as_deref(),
+        Some("https://example.com/eq-1")
+    );
     assert_eq!(hf0.label, None);
 
     let WordBlock::Formula(hf1) = &d25_out.document.blocks[1] else {
-        panic!("D25: hyperlink-wrapped standalone <m:oMath> + label MUST promote to WordBlock::Formula");
+        panic!(
+            "D25: hyperlink-wrapped standalone <m:oMath> + label MUST promote to WordBlock::Formula"
+        );
     };
     assert_eq!(hf1.linear_text, "a+b=c");
     assert_eq!(hf1.label.as_deref(), Some("(4.1)"));
-    assert_eq!(hf1.hyperlink_url.as_deref(), Some("https://example.com/eq-1"));
+    assert_eq!(
+        hf1.hyperlink_url.as_deref(),
+        Some("https://example.com/eq-1")
+    );
 
     let WordBlock::Paragraph(hp2) = &d25_out.document.blocks[2] else {
         panic!("D25: hyperlink wrapping prose + math must remain inline paragraph");
@@ -1613,7 +1684,10 @@ fn d06_d10_d25_r3_nary_hidden_limits_literal_braces_vanished_rad_hyperlinked_for
     }
     let mut bicolor_bytes = Vec::new();
     image::DynamicImage::ImageRgba8(bicolor)
-        .write_to(&mut Cursor::new(&mut bicolor_bytes), image::ImageFormat::Png)
+        .write_to(
+            &mut Cursor::new(&mut bicolor_bytes),
+            image::ImageFormat::Png,
+        )
         .expect("encode bicolor");
     let kept_bicolor =
         normalize_embedded_image(&bicolor_bytes, "word/media/status_bar.png", 1024 * 1024)
@@ -1628,7 +1702,10 @@ fn d06_d10_d25_r3_nary_hidden_limits_literal_braces_vanished_rad_hyperlinked_for
     }
     let mut beveled_bytes = Vec::new();
     image::DynamicImage::ImageRgba8(beveled_rule)
-        .write_to(&mut Cursor::new(&mut beveled_bytes), image::ImageFormat::Png)
+        .write_to(
+            &mut Cursor::new(&mut beveled_bytes),
+            image::ImageFormat::Png,
+        )
         .expect("encode beveled");
     assert!(
         matches!(
@@ -1876,9 +1953,7 @@ fn d24_oversized_or_unterminated_xml_declaration_rejects_instead_of_utf8_fallbac
 #[test]
 #[allow(clippy::too_many_lines)]
 fn s02_r3_docx_media_preflight_exact_opc_encoding_and_budget_semantics() {
-    use zg_ooxml::{
-        DocxMediaPreflight, preflight_docx_media_bytes, preflight_ooxml_limits,
-    };
+    use zg_ooxml::{DocxMediaPreflight, preflight_docx_media_bytes, preflight_ooxml_limits};
 
     let limits = preflight_ooxml_limits();
 

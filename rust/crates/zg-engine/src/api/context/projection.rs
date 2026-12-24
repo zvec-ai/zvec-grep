@@ -6,8 +6,8 @@ use crate::{
 };
 
 impl ContentRange {
-    pub(crate) fn project_text(
-        entity: &Entity,
+    pub(crate) fn project_text<I>(
+        entity: &Entity<I>,
         span: std::ops::Range<usize>,
     ) -> EngineResult<Self> {
         let (Content::Text(text) | Content::Code(text)) = entity.content() else {
@@ -23,12 +23,7 @@ impl ContentRange {
                 let map = entity.source_map().ok_or_else(|| {
                     EngineError::invalid_argument("PDF text selection requires a source map")
                 })?;
-                let location = map.locate(span.clone())?;
-                Ok(Self::Pdf {
-                    pages: location.page_numbers(),
-                    start_byte_offset: map.markdown_start + span.start,
-                    end_byte_offset: map.markdown_start + span.end,
-                })
+                Self::project_pdf(map, span)
             }
             Range::Word(_) => {
                 let map = entity.word_source_map().ok_or_else(|| {
@@ -62,8 +57,8 @@ impl ContentRange {
 
     /// Project a lexical/FTS match span while respecting semantic [`WordFieldOrigin`]
     /// so non-verbatim fields (`FormulaLinear`, `AltText`) never fabricate verbatim matched pages.
-    pub(crate) fn project_match_text(
-        entity: &Entity,
+    pub(crate) fn project_match_text<I>(
+        entity: &Entity<I>,
         span: std::ops::Range<usize>,
     ) -> EngineResult<Self> {
         if matches!(entity.source_range(), Range::Word(_)) {
@@ -91,25 +86,31 @@ impl ContentRange {
         Self::project_text(entity, span)
     }
 
+    pub(crate) fn project_pdf(
+        map: &crate::domain::PdfSourceMap,
+        span: std::ops::Range<usize>,
+    ) -> EngineResult<Self> {
+        Ok(Self::Pdf {
+            pages: map.locate(span.clone())?.page_numbers(),
+            start_byte_offset: map.markdown_start + span.start,
+            end_byte_offset: map.markdown_start + span.end,
+        })
+    }
+
     /// Bounding offsets describe the selected span; page membership is the union
     /// of actual selections, excluding unmatched pages between separate hits.
     pub(crate) fn project_selections(
-        entity: &Entity,
+        project: impl Fn(std::ops::Range<usize>) -> EngineResult<Self>,
         spans: impl IntoIterator<Item = std::ops::Range<usize>>,
     ) -> EngineResult<Self> {
-        let (Content::Text(text) | Content::Code(text)) = entity.content() else {
-            return Err(EngineError::invalid_argument(
-                "source projection requires text",
-            ));
-        };
-        let mut start = text.len();
+        let mut start = usize::MAX;
         let mut end = 0;
         let mut pages = std::collections::BTreeSet::new();
         let mut word_agg: Option<PageLocateAggregate> = None;
         for span in spans {
             start = start.min(span.start);
             end = end.max(span.end);
-            match Self::project_match_text(entity, span)? {
+            match project(span)? {
                 Self::Pdf {
                     pages: selected, ..
                 } => {
@@ -136,7 +137,7 @@ impl ContentRange {
                 _ => {}
             }
         }
-        let mut range = Self::project_match_text(entity, start..end)?;
+        let mut range = project(start..end)?;
         if let Self::Pdf {
             pages: selected, ..
         } = &mut range

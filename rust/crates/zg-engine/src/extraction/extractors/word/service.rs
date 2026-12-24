@@ -6,17 +6,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use zg_ooxml::formula::{FormulaRenderFailure, FormulaRendererPort, LatexRustFormulaRenderer, RenderedFormulaPng};
-use zg_ooxml::media::{
-    ImageSkipReason, NormalizedImage, normalize_embedded_image_with_options,
+use zg_ooxml::formula::{
+    FormulaRenderFailure, FormulaRendererPort, LatexRustFormulaRenderer, RenderedFormulaPng,
 };
+use zg_ooxml::media::{ImageSkipReason, NormalizedImage, normalize_embedded_image_with_options};
 use zg_ooxml::{OoxmlError, OoxmlLimits, WordBlock, WordDocument, WordFormulaBlock, parse_docx};
 
 use crate::EngineError;
 use crate::api::index::result::SkippedFileReason;
 use crate::domain::{FileDerivedStatus, SourcePath};
 
-use super::paginator::{LibreOfficePaginatorConfig, LibreOfficePdfPaginator, WordPaginationResult, WordPaginatorPort};
+use super::paginator::{
+    LibreOfficePaginatorConfig, LibreOfficePdfPaginator, WordPaginationResult, WordPaginatorPort,
+};
 
 /// Parser/extractor format version stamped into file-level derivation fingerprints.
 pub(crate) const WORD_EXTRACTION_VERSION: &str = "zg-ooxml-docx-v2";
@@ -495,9 +497,9 @@ fn map_ooxml_skip_warning(path_display: &str, err: &OoxmlError) -> String {
         OoxmlError::LegacyCfb => format!(
             "skipped {path_display}: legacy binary .doc (CFB) format is not supported in Phase 1"
         ),
-        OoxmlError::UnsupportedContentType(msg) => format!(
-            "skipped {path_display}: unsupported Office content type ({msg})"
-        ),
+        OoxmlError::UnsupportedContentType(msg) => {
+            format!("skipped {path_display}: unsupported Office content type ({msg})")
+        }
         other => format!("skipped {path_display}: {other}"),
     }
 }

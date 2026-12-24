@@ -1,7 +1,7 @@
 //! Index lifecycle and operations that span multiple tables.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
@@ -34,8 +34,8 @@ use super::{
     },
     zvec::{WAL_RECOVERY_REQUIRED, corrupt, initialize, recover_collection},
 };
-use crate::domain::FileGraphResult;
 use crate::domain::model::EmbeddingModelInfo;
+use crate::domain::{CollectionKind, ContentIndex, FileGraphResult, WorkspaceLayout};
 
 mod read_view;
 mod resolution;
@@ -47,10 +47,10 @@ static STORES: OnceLock<StoreRegistry> = OnceLock::new();
 
 struct SharedStore {
     state: Mutex<StoreState>,
-    schema: Vec<EmbeddingModelInfo>,
+    schema: Vec<ContentIndex>,
     fts: crate::domain::FtsConfig,
     read_only: bool,
-    graph_enabled: bool,
+    graph_enabled: OnceLock<bool>,
     // The native handles must close before the operating-system lock is released.
     _lock: File,
 }
@@ -91,7 +91,7 @@ pub(crate) struct IndexedSourceEntity {
 #[serde(deny_unknown_fields)]
 struct SchemaRecord {
     path_encoding: PathEncoding,
-    embeddings: Vec<EmbeddingModelInfo>,
+    indexes: Vec<ContentIndex>,
     fts: crate::domain::FtsConfig,
 }
 
@@ -102,16 +102,16 @@ enum PathEncoding {
 }
 
 impl SchemaRecord {
-    fn new(embeddings: &[EmbeddingModelInfo], fts: crate::domain::FtsConfig) -> Self {
+    fn new(indexes: &[ContentIndex], fts: crate::domain::FtsConfig) -> Self {
         Self {
             path_encoding: PathEncoding::Components,
-            embeddings: embeddings.to_vec(),
+            indexes: indexes.to_vec(),
             fts,
         }
     }
 
     fn validate(self) -> EngineResult<Self> {
-        validate_models(&self.embeddings).map_err(|error| {
+        validate_indexes(&self.indexes).map_err(|error| {
             EngineError::storage_failure(format!(
                 "invalid stored embedding model information: {error}"
             ))
@@ -123,29 +123,27 @@ impl SchemaRecord {
     }
 }
 
-fn validate_models(embeddings: &[EmbeddingModelInfo]) -> EngineResult<()> {
-    if embeddings.is_empty() {
+fn validate_indexes(indexes: &[ContentIndex]) -> EngineResult<()> {
+    if !indexes
+        .iter()
+        .any(|index| index.kind == CollectionKind::Text)
+    {
         return Err(EngineError::invalid_argument(
-            "at least one embedding model is required",
+            "the text collection is required",
         ));
     }
-    let mut models = std::collections::HashSet::new();
     let mut collections = HashSet::new();
-    for embedding in embeddings {
+    for index in indexes {
+        let embedding = &index.embedding;
         if !(1..=20_000).contains(&embedding.dimension()) {
             return Err(EngineError::invalid_argument(
                 "embedding dimension must be in 1..=20,000",
             ));
         }
-        if !models.insert(embedding.model().reference()) {
-            return Err(EngineError::invalid_argument(
-                "embedding model references must be unique",
-            ));
-        }
-        let collection = IndexLayout::fragment_collection_name(embedding);
-        if !collections.insert(collection.clone()) {
+        if !collections.insert(index.kind) {
             return Err(EngineError::invalid_argument(format!(
-                "embedding models share index collection {collection}; use different models"
+                "duplicate {} collection",
+                index.kind.as_str()
             )));
         }
     }
@@ -153,11 +151,8 @@ fn validate_models(embeddings: &[EmbeddingModelInfo]) -> EngineResult<()> {
 }
 
 fn validate_write_options(options: &WorkspaceIndexStorageOptions) -> EngineResult<()> {
-    if let WorkspaceIndexStorageOptions::ReadWrite {
-        embeddings, fts, ..
-    } = options
-    {
-        validate_models(embeddings)?;
+    if let WorkspaceIndexStorageOptions::ReadWrite { indexes, fts, .. } = options {
+        validate_indexes(indexes)?;
         fts.validate()?;
     }
     Ok(())
@@ -176,6 +171,92 @@ impl IndexStore {
 
     #[allow(clippy::too_many_lines)]
     pub(crate) fn open(options: WorkspaceIndexStorageOptions) -> EngineResult<Self> {
+        Self::open_with(options, false)
+    }
+
+    /// Read the published state for consent preflight without creating files or recovering WAL.
+    /// A busy index is inspected again by the operation holding workspace admission.
+    pub(crate) fn inspect_published<T>(
+        layout: &WorkspaceLayout,
+        inspect: impl FnOnce(&Self) -> EngineResult<T>,
+    ) -> EngineResult<Option<T>> {
+        let inspect_state = || {
+            use crate::workspace::lock::{LockMode, try_acquire_existing_file_lock};
+            let lock_path = layout.workspace_lock_path();
+            if !file_exists(lock_path)? {
+                return Ok(None);
+            }
+            let _access = try_acquire_existing_file_lock(
+                lock_path,
+                LockMode::Shared,
+                "inspect published index",
+            )?;
+            if !file_exists(&IndexLayout::new(layout.index_dir()).lock_path())?
+                || crate::workspace::index::needs_recovery(layout)?
+            {
+                return Ok(None);
+            }
+            let storage = Self::open_with(
+                WorkspaceIndexStorageOptions::ReadOnly {
+                    storage_path: layout.index_dir().to_owned(),
+                    graph_enabled: false,
+                },
+                true,
+            )?;
+            inspect(&storage).map(Some)
+        };
+        match inspect_state() {
+            Err(error)
+                if matches!(
+                    error.code(),
+                    EngineError::NOT_FOUND
+                        | EngineError::RESOURCE_BUSY
+                        | EngineError::RESOURCE_CLOSED
+                        | WAL_RECOVERY_REQUIRED
+                ) =>
+            {
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    fn reuse_reader(
+        shared: Arc<SharedStore>,
+        layout: IndexLayout<'_>,
+        options: &WorkspaceIndexStorageOptions,
+        inspect_only: bool,
+    ) -> EngineResult<Self> {
+        let busy = || EngineError::resource_busy("workspace storage is already open");
+        if !options.is_read_only() || !shared.read_only {
+            return Err(busy());
+        }
+        if !inspect_only {
+            // Preflight only needs zvec. The first regular reader chooses the published
+            // graph mode so inspection neither creates SQLite sidecars nor blocks graph reads.
+            let enabled = options.graph_enabled();
+            if shared.graph_enabled.get().is_none() {
+                let mut state = lock_state(&shared)?;
+                shared.graph_enabled.get_or_init(|| {
+                    if enabled {
+                        state.graph = open_graph(&layout.graph_db_path(), OpenMode::ReadOnly)
+                            .map_err(EngineError::into_report);
+                    }
+                    enabled
+                });
+            }
+            if shared.graph_enabled.get() != Some(&enabled) {
+                return Err(busy());
+            }
+        }
+        Ok(Self {
+            shared: Mutex::new(Some(shared)),
+            storage_dir: options.storage_path().to_path_buf(),
+            read_only: true,
+        })
+    }
+
+    fn open_with(options: WorkspaceIndexStorageOptions, inspect_only: bool) -> EngineResult<Self> {
         let graph_enabled = options.graph_enabled();
         validate_write_options(&options)?;
         initialize()?;
@@ -197,20 +278,12 @@ impl IndexStore {
         }
         let path = fs::canonicalize(home)
             .map_err(|error| io_error("locate index directory", home, &error))?;
+        let layout = IndexLayout::new(&path);
         let mut registry = registry()?;
         if let Some(shared) = registry.get(&path).and_then(Weak::upgrade) {
-            if read_only && shared.read_only && graph_enabled == shared.graph_enabled {
-                return Ok(Self {
-                    shared: Mutex::new(Some(shared)),
-                    storage_dir: path,
-                    read_only,
-                });
-            }
-            return Err(EngineError::resource_busy(
-                "workspace storage is already open",
-            ));
+            drop(registry);
+            return Self::reuse_reader(shared, layout, &options, inspect_only);
         }
-        let layout = IndexLayout::new(&path);
         let (mut lock, mut schema, new_storage) = prepare_storage(layout, options.clone())?;
         let optimize_marker = layout.optimize_marker_path();
         let needs_optimize = file_exists(&optimize_marker)?;
@@ -242,7 +315,7 @@ impl IndexStore {
         .map_err(EngineError::into_report);
         let tables = open_tables(layout, &schema, read_only);
         let (files, directories, entities, fragments) = match tables {
-            Err(error) if read_only && error.code() == WAL_RECOVERY_REQUIRED => {
+            Err(error) if !inspect_only && read_only && error.code() == WAL_RECOVERY_REQUIRED => {
                 // open_tables has dropped every partial native reader.
                 (lock, schema) = recover_wal(layout, options, lock)?;
                 open_tables(layout, &schema, true)?
@@ -251,8 +324,6 @@ impl IndexStore {
         };
         if !read_only {
             directories.load()?;
-        }
-        if !read_only {
             // Repeat the same range after failures that leave directories in place.
             sync_directory(&path)?;
             if let Some(outer) = outer {
@@ -270,10 +341,14 @@ impl IndexStore {
                 needs_optimize,
                 closed: false,
             }),
-            schema: schema.embeddings,
+            schema: schema.indexes,
             fts: schema.fts,
             read_only,
-            graph_enabled,
+            graph_enabled: if inspect_only {
+                OnceLock::new()
+            } else {
+                OnceLock::from(graph_enabled)
+            },
             _lock: lock,
         });
         registry.insert(path.clone(), Arc::downgrade(&shared));
@@ -432,15 +507,29 @@ impl IndexStore {
         self.read_snapshot(|view| view.search_fts(query, limit, filter))
     }
 
+    pub(crate) fn filtered_kinds(
+        &self,
+        kinds: &[CollectionKind],
+        filter: Option<&StorageSearchFilter>,
+    ) -> EngineResult<BTreeSet<CollectionKind>> {
+        if fragments::empty_filter(filter) {
+            return Ok(BTreeSet::new());
+        }
+        self.read(|state| {
+            let filter = fragments::build_filter(filter, &|path| state.directories.get(path))?;
+            state.fragments.filtered_kinds(kinds, filter.as_deref())
+        })
+    }
+
     pub(crate) fn search_vector(
         &self,
-        model: &str,
+        kind: CollectionKind,
         vector: &[f32],
         limit: usize,
         filter: Option<&StorageSearchFilter>,
     ) -> EngineResult<Vec<StorageSearchHit>> {
         let shared = self.shared()?;
-        validate_vector(vector, model_schema(&shared.schema, model)?)?;
+        validate_vector(vector, model_schema(&shared.schema, kind)?)?;
         self.read(|state| {
             if limit == 0 || fragments::empty_filter(filter) {
                 return Ok(Vec::new());
@@ -448,7 +537,7 @@ impl IndexStore {
             let filter = fragments::build_filter(filter, &|path| state.directories.get(path))?;
             state
                 .fragments
-                .search_vector(model, vector, limit, filter.as_deref())
+                .search_vector(kind, vector, limit, filter.as_deref())
         })
     }
 
@@ -643,7 +732,7 @@ fn open_tables(
         Files::open(layout, read_only)?,
         Directories::open(layout, read_only)?,
         Entities::open(layout, read_only)?,
-        Fragments::open(layout, &schema.embeddings, &schema.fts, read_only)?,
+        Fragments::open(layout, &schema.indexes, &schema.fts, read_only)?,
     ))
 }
 
@@ -657,7 +746,7 @@ fn recover_wal(
     drop(shared_lock);
     let recovery_lock = acquire_storage_lock(layout, false)?;
     let (schema, _) = load_schema(layout, options.clone())?;
-    for collection in layout.collection_dirs(&schema.embeddings) {
+    for collection in layout.collection_dirs(&schema.indexes) {
         recover_collection(&collection)?;
     }
     drop(recovery_lock);
@@ -878,9 +967,9 @@ fn validate_batch(
     file: &FileRecord,
     entities: &[Entity],
     entries: &[IndexedFragment],
-    schema: &[EmbeddingModelInfo],
+    schema: &[ContentIndex],
 ) -> EngineResult<()> {
-    let mut entity_ids = HashSet::new();
+    let mut kinds = HashMap::with_capacity(entities.len());
     let mut fragment_ids = HashSet::new();
     for entity in entities {
         if entity.file_id() != file.id() {
@@ -888,7 +977,10 @@ fn validate_batch(
                 "entity belongs to a different file",
             ));
         }
-        if !entity_ids.insert(entity.id()) {
+        if kinds
+            .insert(entity.id(), entity.content().collection())
+            .is_some()
+        {
             return Err(EngineError::invalid_argument("duplicate entity id"));
         }
         for fragment in entity.fragments() {
@@ -899,19 +991,28 @@ fn validate_batch(
     }
     fragments::validate_projections(entities, entries)?;
     for entry in entries {
-        validate_vector(&entry.vector, model_schema(schema, &entry.model)?)?;
+        let model = model_schema(schema, kinds[&entry.entity_id])?;
+        if entry.model.split_once('/') != Some((model.model().provider(), model.model().name())) {
+            return Err(EngineError::invalid_argument(
+                "projection model does not match its collection",
+            ));
+        }
+        validate_vector(&entry.vector, model)?;
     }
     Ok(())
 }
 
-fn model_schema<'a>(
-    schemas: &'a [EmbeddingModelInfo],
-    model: &str,
-) -> EngineResult<&'a EmbeddingModelInfo> {
+fn model_schema(
+    schemas: &[ContentIndex],
+    kind: CollectionKind,
+) -> EngineResult<&EmbeddingModelInfo> {
     schemas
         .iter()
-        .find(|schema| schema.model().reference() == model)
-        .ok_or_else(|| EngineError::invalid_argument(format!("unknown embedding model {model:?}")))
+        .find(|index| index.kind == kind)
+        .map(|index| &index.embedding)
+        .ok_or_else(|| {
+            EngineError::invalid_argument(format!("missing {} collection", kind.as_str()))
+        })
 }
 
 fn validate_vector(vector: &[f32], schema: &EmbeddingModelInfo) -> EngineResult<()> {
@@ -939,31 +1040,28 @@ fn load_schema(
                 ))
             })?
             .validate()?;
-        if let WorkspaceIndexStorageOptions::ReadWrite {
-            embeddings, fts, ..
-        } = &options
-        {
+        if let WorkspaceIndexStorageOptions::ReadWrite { indexes, fts, .. } = &options {
             schema.fts.ensure_index_compatible(fts).map_err(|error| {
                 error.with_help("Rebuild the index with `zg --index --rebuild`.")
             })?;
-            if schema.embeddings.len() != embeddings.len() {
+            if schema.indexes.len() != indexes.len() {
                 return Err(EngineError::invalid_argument(
                     "embedding model set changed; rebuild the index",
                 ));
             }
-            for stored in &schema.embeddings {
-                let current =
-                    model_schema(embeddings, &stored.model().reference()).map_err(|_| {
-                        EngineError::invalid_argument(
-                            "embedding model set changed; rebuild the index",
-                        )
-                    })?;
-                stored.ensure_index_compatible(current).map_err(|error| {
-                    error.with_help("Rebuild the index with `zg --index --rebuild`.")
+            for stored in &schema.indexes {
+                let current = model_schema(indexes, stored.kind).map_err(|_| {
+                    EngineError::invalid_argument("embedding model set changed; rebuild the index")
                 })?;
+                stored
+                    .embedding
+                    .ensure_index_compatible(current)
+                    .map_err(|error| {
+                        error.with_help("Rebuild the index with `zg --index --rebuild`.")
+                    })?;
             }
         }
-        for collection_path in layout.collection_dirs(&schema.embeddings) {
+        for collection_path in layout.collection_dirs(&schema.indexes) {
             if !directory_exists(&collection_path)? {
                 let collection = collection_path
                     .strip_prefix(layout.root())
@@ -993,15 +1091,12 @@ fn load_schema(
             "existing workspace storage is missing its schema; rebuild the index",
         ));
     }
-    let WorkspaceIndexStorageOptions::ReadWrite {
-        embeddings, fts, ..
-    } = options
-    else {
+    let WorkspaceIndexStorageOptions::ReadWrite { indexes, fts, .. } = options else {
         return Err(EngineError::not_found(
             "workspace storage schema does not exist",
         ));
     };
-    let schema = SchemaRecord::new(&embeddings, fts);
+    let schema = SchemaRecord::new(&indexes, fts);
     write_record(
         &descriptor,
         &serde_json::to_vec(&schema).map_err(|error| json_error(&error))?,

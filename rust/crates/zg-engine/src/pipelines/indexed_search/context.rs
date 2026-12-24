@@ -1,22 +1,25 @@
 use super::storage::SearchStorage;
 use crate::pipelines::freshness::file_freshness_status;
 
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use crate::{
     EngineError,
     api::context::{
         ContextOptions, ContextResult,
-        options::{ContextRoute, ContextRouteMode},
+        options::{ContextRoute, ContextRouteMode, QueryImage},
         result::{
             ContentRange, ContextContentRole, ContextCoverage, ContextDiagnostics,
             ContextGroupResult, ContextItem, ContextItemKind, ContextQueryGroupMatch,
             ContextQueryGroupRole, ContextSelectionReason, ContextSource, ContextWorkspaceIndex,
-            EmptyReason, IndexDiagnostics, IndexQueryGroupDiagnostics, IndexRouteDiagnostics,
-            MatchedBy,
+            EmptyReason, IndexDiagnostics, IndexQueryGroupDiagnostics, IndexResultGroup,
+            IndexRouteDiagnostics, MatchedBy,
         },
     },
-    domain::{Content, EntityMetadata, Range, Workspace},
+    domain::{
+        CollectionKind, Content, ContentIndex, ContentKind, EntityMetadata, ImageContent,
+        IndexDescriptor, Range, Workspace,
+    },
 };
 
 use super::pipeline::{
@@ -28,18 +31,58 @@ const DEFAULT_CONTEXT_TOTAL_LIMIT: usize = 30;
 const DEFAULT_CONTEXT_PRIORITY_LIMIT: usize = 6;
 const CONTEXT_GROUP_RRF_K: f64 = 60.0;
 
+/// Information needed to select models and request consent, without reading image pixels.
+#[derive(Clone, Copy)]
+pub(crate) enum QueryInput {
+    Lexical,
+    TextVector,
+    ImageVector(u64),
+}
+
+impl QueryInput {
+    pub(crate) fn inspect(options: &ContextOptions) -> Result<Self, EngineError> {
+        if let Some(image) = &options.query_image {
+            options.validate_file_selection()?;
+            let size = match image {
+                QueryImage::Path { path } => crate::extraction::image::image_file_size(path)?,
+                QueryImage::Bytes { data, .. } => data.len() as u64,
+            };
+            if size == 0 || size > QueryImage::MAX_BYTES {
+                return Err(EngineError::invalid_argument(
+                    "query image must contain between 1 byte and 10 MiB",
+                ));
+            }
+            Ok(Self::ImageVector(size))
+        } else {
+            Ok(normalize_context_request(options)?.input())
+        }
+    }
+
+    pub(crate) fn uses_vectors(self) -> bool {
+        !matches!(self, Self::Lexical)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NormalizedContextRequest {
+    image: Option<ImageContent>,
     display_query: String,
     groups: Vec<NormalizedContextGroup>,
 }
 
 impl NormalizedContextRequest {
-    pub(crate) fn uses_vectors(&self) -> bool {
-        self.groups
-            .iter()
-            .flat_map(|group| &group.routes)
-            .any(|route| route.mode == ContextRouteMode::Vector)
+    pub(crate) fn input(&self) -> QueryInput {
+        if let Some(image) = &self.image {
+            QueryInput::ImageVector(image.data().len() as u64)
+        } else if self.uses_vectors() {
+            QueryInput::TextVector
+        } else {
+            QueryInput::Lexical
+        }
+    }
+
+    pub(super) fn uses_vectors(&self) -> bool {
+        self.groups.iter().any(NormalizedContextGroup::uses_vectors)
     }
 }
 
@@ -52,10 +95,22 @@ struct NormalizedContextGroup {
     route_group_ids: Vec<String>,
 }
 
+impl NormalizedContextGroup {
+    fn uses_vectors(&self) -> bool {
+        self.routes
+            .iter()
+            .any(|route| route.mode == ContextRouteMode::Vector)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn normalize_context_request(
     options: &ContextOptions,
 ) -> Result<NormalizedContextRequest, EngineError> {
+    options.validate_file_selection()?;
+    if let Some(input) = &options.query_image {
+        return normalize_image_request(input.clone());
+    }
     let primary_queries = options
         .query
         .iter()
@@ -111,21 +166,16 @@ pub(crate) fn normalize_context_request(
             }
         })
         .collect::<Vec<_>>();
-    groups.extend(
-        routes
-            .into_iter()
-            .enumerate()
-            .map(|(index, route)| {
-                let id = format!("Q{}", primary_queries.len() + index + 1);
-                NormalizedContextGroup {
-                    route_group_ids: vec![id.clone()],
-                    id,
-                    query: route.query.clone(),
-                    role: ContextQueryGroupRole::Supplemental,
-                    routes: vec![route],
-                }
-            }),
-    );
+    groups.extend(routes.into_iter().enumerate().map(|(index, route)| {
+        let id = format!("Q{}", primary_queries.len() + index + 1);
+        NormalizedContextGroup {
+            route_group_ids: vec![id.clone()],
+            id,
+            query: route.query.clone(),
+            role: ContextQueryGroupRole::Supplemental,
+            routes: vec![route],
+        }
+    }));
     let display_query = if primary_queries.is_empty() {
         groups
             .iter()
@@ -159,57 +209,168 @@ pub(crate) fn normalize_context_request(
     }
 
     Ok(NormalizedContextRequest {
+        image: None,
         display_query,
         groups,
     })
 }
 
+pub(crate) async fn prepare_search(
+    options: &ContextOptions,
+    prepared: Option<NormalizedContextRequest>,
+) -> Result<NormalizedContextRequest, EngineError> {
+    if let Some(request) = prepared {
+        return Ok(request);
+    }
+    let Some(image) = &options.query_image else {
+        return normalize_context_request(options);
+    };
+    options.validate_file_selection()?;
+    let image = image.clone();
+    crate::extraction::image::run_image_task(options.signal.clone(), move || {
+        normalize_image_request(image)
+    })
+    .await
+}
+
+fn normalize_image_request(input: QueryImage) -> Result<NormalizedContextRequest, EngineError> {
+    let (image, label) = match input {
+        QueryImage::Path { path } => (
+            crate::extraction::image::read_image(&path)?,
+            format!("image:{}", path.display()),
+        ),
+        QueryImage::Bytes { format, data } => (
+            crate::extraction::image::prepare_image(data, format)?,
+            format!("image:{}", format.as_str()),
+        ),
+    };
+    Ok(NormalizedContextRequest {
+        image: Some(image),
+        display_query: label.clone(),
+        groups: vec![NormalizedContextGroup {
+            route_group_ids: vec!["Q1".into()],
+            id: "Q1".to_owned(),
+            query: label.clone(),
+            role: ContextQueryGroupRole::Primary,
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Vector,
+                query: label,
+            }],
+        }],
+    })
+}
+
 pub(crate) async fn context_from_index(
-    root: &Path,
     workspace: &Workspace,
     storage: &dyn SearchStorage,
+    targets: &[ContentIndex],
+    populated_kinds: &BTreeSet<CollectionKind>,
     embedding_models: &[&dyn SearchEmbeddingRuntime],
     options: &ContextOptions,
     request: &NormalizedContextRequest,
 ) -> Result<ContextResult, EngineError> {
-    let groups = &request.groups;
-    let limit = context_group_limit(options.limit, groups.len());
-    let mut searches = Vec::with_capacity(groups.len());
-    for group in groups {
-        searches.push(
-            search_workspace_index(
-                workspace.source_root(),
-                SearchPlan {
-                    routes: group.routes.clone(),
-                    route_group_ids: group.route_group_ids.clone(),
-                    limit: Some(limit),
-                    trace: options.trace,
-                    prefer_symbol: options.prefer_symbol,
-                    retain_covered_hits: groups.len() > 1,
-                    filter: options.filter.clone(),
-                },
-                storage,
-                embedding_models,
-            )
-            .await?,
-        );
+    let limit = context_group_limit(options.limit, request.groups.len());
+    let mut bundles = Vec::new();
+    for pool in ranking_groups(targets) {
+        let kinds: Vec<_> = pool
+            .kinds
+            .iter()
+            .copied()
+            .filter(|kind| populated_kinds.contains(kind))
+            .collect();
+        let text = pool.kinds.contains(&CollectionKind::Text);
+        let model = embedding_models
+            .iter()
+            .copied()
+            .find(|model| model.info().model().reference() == pool.models[0]);
+        let mut searches = Vec::with_capacity(request.groups.len());
+        for group in &request.groups {
+            // FTS and symbol recall always run on the shared text/code collection.
+            let routes: Vec<_> = group
+                .routes
+                .iter()
+                .filter(|route| text || route.mode == ContextRouteMode::Vector)
+                .cloned()
+                .collect();
+            if routes.is_empty() {
+                searches.push(SearchPlanResult::default());
+                continue;
+            }
+            searches.push(
+                search_workspace_index(
+                    workspace.source_root(),
+                    SearchPlan {
+                        kinds: kinds.clone(),
+                        query_image: request.image.as_ref(),
+                        route_group_ids: group
+                            .routes
+                            .iter()
+                            .zip(&group.route_group_ids)
+                            .filter(|(route, _)| text || route.mode == ContextRouteMode::Vector)
+                            .map(|(_, id)| id.clone())
+                            .collect(),
+                        routes,
+                        fts: workspace.index().descriptor().map(IndexDescriptor::fts),
+                        limit: Some(limit),
+                        trace: options.trace,
+                        prefer_symbol: text && options.prefer_symbol,
+                        retain_covered_hits: request.groups.len() > 1,
+                        filter: options.filter.clone(),
+                    },
+                    storage,
+                    model,
+                )
+                .await?,
+            );
+        }
+        bundles.push((pool, searches));
     }
-
-    build_context_result(root, workspace, request, searches, limit)
+    build_context_result(workspace.source_root(), workspace, request, bundles, limit)
 }
 
-fn build_context_result(
-    root: &Path,
+/// The index descriptor guarantees a single embedding space per model reference.
+/// Unrelated spaces get independent ranks and limits, even for fused input queries.
+fn ranking_groups(targets: &[ContentIndex]) -> Vec<IndexResultGroup> {
+    let mut groups: Vec<IndexResultGroup> = Vec::new();
+    for target in targets {
+        let model = target.embedding.model().reference();
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.models.contains(&model))
+        {
+            group.kinds.push(target.kind);
+        } else {
+            groups.push(IndexResultGroup {
+                kinds: vec![target.kind],
+                models: vec![model],
+                item_start: 0,
+                item_count: 0,
+            });
+        }
+    }
+    groups
+}
+
+fn context_group_results(groups: &[NormalizedContextGroup]) -> Vec<ContextGroupResult> {
+    groups
+        .iter()
+        .map(|group| ContextGroupResult {
+            id: group.id.clone(),
+            query: group.query.clone(),
+            role: group.role,
+            result_groups: Vec::new(),
+            items: Vec::new(),
+        })
+        .collect()
+}
+
+fn search_group_items(
+    searches: &[SearchPlanResult],
+    groups: &[NormalizedContextGroup],
     workspace: &Workspace,
-    request: &NormalizedContextRequest,
-    mut searches: Vec<SearchPlanResult>,
-    group_limit: usize,
-) -> Result<ContextResult, EngineError> {
-    let groups = &request.groups;
-    // S05: Load the read-only media signer ONCE per search response (never per hit, never writes).
-    let media_signer =
-        crate::api::media::MediaHandleSigner::from_workspace_read_only(Some(workspace));
-    let group_items = searches
+    media_signer: Option<&crate::api::media::MediaHandleSigner>,
+) -> Result<Vec<Vec<ContextItem>>, EngineError> {
+    searches
         .iter()
         .zip(groups)
         .map(|(search, group)| {
@@ -221,37 +382,84 @@ fn build_context_result(
                         hit,
                         workspace.source_root(),
                         Some(workspace),
-                        media_signer.as_ref(),
+                        media_signer,
                         group,
                     )
                 })
-                .collect::<Result<Vec<_>, _>>()
+                .collect()
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let items = merge_group_items(
-        &group_items,
-        &searches,
-        groups,
-        workspace,
-        media_signer.as_ref(),
-        group_limit,
-    )?;
-    let timings = searches
-        .iter()
-        .flat_map(|search| search.timings.iter().cloned())
-        .collect();
-    let hits_returned = items.len();
-    let stage_traces = searches
-        .iter_mut()
-        .zip(groups)
-        .filter_map(|(search, group)| {
-            search.stage_trace.take().map(|mut trace| {
-                trace.group_id.clone_from(&group.id);
-                trace
-            })
-        })
-        .collect();
+        .collect()
+}
 
+fn build_context_result(
+    root: &Path,
+    workspace: &Workspace,
+    request: &NormalizedContextRequest,
+    bundles: Vec<(IndexResultGroup, Vec<SearchPlanResult>)>,
+    group_limit: usize,
+) -> Result<ContextResult, EngineError> {
+    let groups = &request.groups;
+    let mut group_results = context_group_results(groups);
+    let mut items = Vec::new();
+    let mut timings = Vec::new();
+    let mut routes = Vec::new();
+    let mut stage_traces = Vec::new();
+    // Load the read-only media signer once per search response.
+    let media_signer =
+        crate::api::media::MediaHandleSigner::from_workspace_read_only(Some(workspace));
+    let mut result_groups = Vec::with_capacity(bundles.len());
+    for (mut pool, searches) in bundles {
+        let group_items = search_group_items(&searches, groups, workspace, media_signer.as_ref())?;
+        let merged = merge_group_items(
+            &group_items,
+            &searches,
+            groups,
+            workspace,
+            media_signer.as_ref(),
+            group_limit,
+        )?;
+        pool.item_start = items.len();
+        pool.item_count = merged.len();
+        items.extend(merged);
+        for ((result, local), search) in group_results.iter_mut().zip(group_items).zip(searches) {
+            timings.extend(search.timings);
+            if let Some(mut trace) = search.stage_trace {
+                trace.group_id.clone_from(&result.id);
+                stage_traces.push(trace);
+            }
+            if !search.routes.is_empty() {
+                result.result_groups.push(IndexResultGroup {
+                    kinds: if search
+                        .routes
+                        .iter()
+                        .any(|r| r.mode == ContextRouteMode::Vector)
+                    {
+                        pool.kinds.clone()
+                    } else {
+                        vec![CollectionKind::Text]
+                    },
+                    item_start: result.items.len(),
+                    item_count: local.len(),
+                    ..pool.clone()
+                });
+                result.items.extend(local);
+                if result_groups.is_empty() {
+                    routes.extend(
+                        search
+                            .routes
+                            .into_iter()
+                            .map(|route| IndexRouteDiagnostics {
+                                id: route.id,
+                                mode: route.mode,
+                                query: route.query,
+                            }),
+                    );
+                }
+            }
+        }
+        result_groups.push(pool);
+    }
+    let hits_returned = items.len();
     Ok(ContextResult {
         freshness: None,
         background_refresh: None,
@@ -264,23 +472,18 @@ fn build_context_result(
             root: workspace.source_root().to_path_buf(),
             path: workspace.layout().storage_dir().to_path_buf(),
             scan: Some(workspace.shared_scan()),
+            images_enabled: workspace.index().descriptor().is_some_and(|descriptor| {
+                descriptor.embedding_model_for(ContentKind::Image).is_some()
+            }),
         }),
         items,
         stage_traces,
-        group_results: groups
-            .iter()
-            .zip(group_items)
-            .map(|(group, items)| ContextGroupResult {
-                id: group.id.clone(),
-                query: group.query.clone(),
-                role: group.role,
-                items,
-            })
-            .collect(),
+        group_results,
         diagnostics: ContextDiagnostics {
             empty_reason: (hits_returned == 0).then_some(EmptyReason::NoMatches),
             index: Some(IndexDiagnostics {
                 hits_returned,
+                result_groups,
                 query_groups: groups
                     .iter()
                     .map(|group| IndexQueryGroupDiagnostics {
@@ -289,15 +492,7 @@ fn build_context_result(
                         role: group.role,
                     })
                     .collect(),
-                routes: searches
-                    .into_iter()
-                    .flat_map(|search| search.routes)
-                    .map(|route| IndexRouteDiagnostics {
-                        id: route.id,
-                        mode: route.mode,
-                        query: route.query,
-                    })
-                    .collect(),
+                routes,
             }),
             rg: None,
             structure: None,
@@ -450,7 +645,7 @@ fn context_item_from_hit(
             .iter()
             .any(|ev| ev.fragment.embedding_truncated),
         content_role: Some(target.content_role),
-        status: file_freshness_status(workspace_root, &hit.file),
+        status: file_freshness_status(workspace_root, &hit.file, hit.entity.content().kind()),
         score: Some(hit.score),
         matched_by: hit.matched_by,
         metadata: hit.entity.metadata().cloned(),
@@ -571,7 +766,10 @@ fn select_and_rank_context_items(
                 &mut existing.retrieval_evidence,
                 &item.retrieval_evidence,
             );
-            super::word_evidence::merge_match_ranges(&mut existing.match_ranges, &item.match_ranges);
+            super::word_evidence::merge_match_ranges(
+                &mut existing.match_ranges,
+                &item.match_ranges,
+            );
             super::word_evidence::merge_excerpt_ranges(
                 &mut existing.excerpt_range,
                 item.excerpt_range.as_ref(),
@@ -810,14 +1008,12 @@ fn rank_as_f64(rank: usize) -> f64 {
     f64::from(u32::try_from(rank).unwrap_or(u32::MAX))
 }
 
-fn content_to_text(content: &Content) -> String {
+fn content_to_text(content: &Content<crate::domain::ImageSummary>) -> String {
     match content {
         Content::Text(text) | Content::Code(text) => text.clone(),
-        Content::Image(image) => format!(
-            "[image:{} bytes={}]",
-            image.format().as_str(),
-            image.data().len()
-        ),
+        Content::Image(image) => {
+            format!("[image:{} bytes={}]", image.format.as_str(), image.byte_len)
+        }
         Content::MediaRef(media) => media.proxy_text.clone().unwrap_or_else(|| {
             format!(
                 "[media:{} {}x{} bytes={}]",
@@ -843,7 +1039,7 @@ mod tests {
         },
     };
 
-    use super::{normalize_context_request, select_and_rank_context_items};
+    use super::{ContentKind, normalize_context_request, select_and_rank_context_items};
 
     #[test]
     fn pdf_context_returns_full_entity_and_maps_fragment_to_its_physical_page() {
@@ -858,31 +1054,20 @@ mod tests {
         let text = "# Recovery\n\n等待 starts here\ncontinuation on the next physical page";
         let split = text.find("continuation").expect("split");
         let content = Content::Text(text.into());
+        let part = |range, page, id| PdfSourcePart {
+            range,
+            block: PdfBlock {
+                page,
+                id,
+                page_width: 612.0,
+                page_height: 792.0,
+                bbox: None,
+            },
+        };
         let map = PdfSourceMap {
             markdown_start: 100,
             text_len: text.len(),
-            parts: vec![
-                PdfSourcePart {
-                    range: 0..split,
-                    block: PdfBlock {
-                        page: 2,
-                        id: 1,
-                        page_width: 612.0,
-                        page_height: 792.0,
-                        bbox: None,
-                    },
-                },
-                PdfSourcePart {
-                    range: split..text.len(),
-                    block: PdfBlock {
-                        page: 4,
-                        id: 2,
-                        page_width: 612.0,
-                        page_height: 792.0,
-                        bbox: None,
-                    },
-                },
-            ],
+            parts: vec![part(0..split, 2, 1), part(split..text.len(), 4, 2)],
         };
         let source_range = Range::Pdf(map.locate(0..map.text_len).expect("location").into());
         let file_id = FileId::new(1);
@@ -908,7 +1093,8 @@ mod tests {
             )
             .expect("entity")
             .with_source_map(Some(std::sync::Arc::new(map)))
-            .expect("source map"),
+            .expect("source map")
+            .search_projection(),
             file: FileRecord::new(
                 file_id,
                 SourcePath::new("manual.pdf").expect("path"),
@@ -980,7 +1166,8 @@ mod tests {
                 None,
                 vec![fragment.clone(), full.clone()],
             )
-            .expect("entity"),
+            .expect("entity")
+            .search_projection(),
             file: FileRecord::new(
                 file_id,
                 crate::domain::SourcePath::new("file.txt").expect("source path"),
@@ -1075,7 +1262,12 @@ mod tests {
                 .expect("entity ID");
             let fragment = EntityFragment::simple(
                 FragmentId::new(&id, 0),
-                extracted.fragments.last().expect("EOF fragment").range.clone(),
+                extracted
+                    .fragments
+                    .last()
+                    .expect("EOF fragment")
+                    .range
+                    .clone(),
             );
             let Range::Byte(bytes) = fragment.range else {
                 panic!("chunked source")
@@ -1089,7 +1281,8 @@ mod tests {
                     extracted.metadata,
                     vec![fragment.clone()],
                 )
-                .expect("entity"),
+                .expect("entity")
+                .search_projection(),
                 file: FileRecord::new(
                     file_id,
                     relative_path,
@@ -1181,7 +1374,8 @@ mod tests {
             stage_trace: None,
             hits: vec![SearchHit {
                 entity: Entity::new(id, source.id(), source_range, content, None, vec![fragment])
-                    .expect("entity"),
+                    .expect("entity")
+                    .search_projection(),
                 file: file.clone(),
                 evidence: Vec::new(),
                 nested_excerpt: None,
@@ -1222,6 +1416,7 @@ mod tests {
                 )
                 .expect("valid embedding metadata"),
                 false,
+                crate::domain::ImageIndexing::Auto,
             )
             .expect("index descriptor"),
         ));
@@ -1249,7 +1444,17 @@ mod tests {
                 &requested_root,
                 &workspace,
                 &request,
-                vec![search.clone()],
+                vec![(
+                    super::ranking_groups(
+                        &workspace
+                            .index()
+                            .descriptor()
+                            .expect("index")
+                            .content_indexes(),
+                    )
+                    .remove(0),
+                    vec![search.clone()],
+                )],
                 10,
             )
             .expect("context result");
@@ -1262,13 +1467,13 @@ mod tests {
             assert_eq!(result.items[0].status, ContextItemStatus::Fresh);
         }
         assert_eq!(
-            super::file_freshness_status(&original_root, &file),
+            super::file_freshness_status(&original_root, &file, ContentKind::Text),
             ContextItemStatus::PossiblyStale
         );
         std::fs::write(moved_root.join("src/file.txt"), "changed contents")
             .expect("change moved source");
         assert_eq!(
-            super::file_freshness_status(&moved_root, &file),
+            super::file_freshness_status(&moved_root, &file, ContentKind::Text),
             ContextItemStatus::PossiblyStale
         );
         let mut future_indexed = file;
@@ -1279,9 +1484,32 @@ mod tests {
             })
             .expect("future indexed file");
         assert_eq!(
-            super::file_freshness_status(&moved_root, &future_indexed),
+            super::file_freshness_status(&moved_root, &future_indexed, ContentKind::Text),
             ContextItemStatus::PossiblyStale,
             "an index clock ahead of file mtime does not prove the source is unchanged"
+        );
+    }
+
+    #[test]
+    fn image_freshness_uses_metadata_even_when_the_original_hash_still_matches() {
+        use crate::domain::{FileId, FileIndexStatus, FileRecord, FileSnapshot, SourcePath};
+        let root = tempfile::tempdir().expect("root");
+        let bytes = b"unchanged";
+        std::fs::write(root.path().join("picture.png"), bytes).expect("source");
+        let file = FileRecord::new(
+            FileId::new(1),
+            SourcePath::new("picture.png").expect("path"),
+            FileSnapshot {
+                size_bytes: bytes.len() as u64,
+                modified_epoch_ms: Some(1),
+                content_hash: Some(crate::utils::sha256_hex(bytes)),
+            },
+            FileIndexStatus::NotIndexed,
+        )
+        .expect("file");
+        assert_eq!(
+            super::file_freshness_status(root.path(), &file, ContentKind::Image),
+            ContextItemStatus::PossiblyStale
         );
     }
 
@@ -1304,7 +1532,7 @@ mod tests {
         )
         .expect("file");
         assert_eq!(
-            super::file_freshness_status(directory.path(), &file),
+            super::file_freshness_status(directory.path(), &file, ContentKind::Text),
             ContextItemStatus::Fresh,
             "missing index/mtime/hash proof is not evidence of an updated file"
         );
@@ -1314,17 +1542,17 @@ mod tests {
         })
         .expect("file snapshot");
         assert_eq!(
-            super::file_freshness_status(directory.path(), &file),
+            super::file_freshness_status(directory.path(), &file, ContentKind::Text),
             ContextItemStatus::Fresh
         );
         std::fs::write(&path, "edited contents").expect("same-size update");
         assert_eq!(
-            super::file_freshness_status(directory.path(), &file),
+            super::file_freshness_status(directory.path(), &file, ContentKind::Text),
             ContextItemStatus::PossiblyStale
         );
         std::fs::remove_file(&path).expect("remove source");
         assert_eq!(
-            super::file_freshness_status(directory.path(), &file),
+            super::file_freshness_status(directory.path(), &file, ContentKind::Text),
             ContextItemStatus::PossiblyStale
         );
     }

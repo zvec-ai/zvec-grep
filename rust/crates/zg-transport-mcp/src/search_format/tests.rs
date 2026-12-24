@@ -8,7 +8,7 @@ use rmcp::{
     ServiceExt,
     model::{CallToolRequestParams, ContentBlock},
 };
-use zg_cli::{
+use zg_app::{
     ColorMode, OutputOptions, PreviewMode, write_context_status, write_context_with_options,
 };
 use zg_engine::{
@@ -463,7 +463,10 @@ impl IndexOperationProvider for FixedSearch {
         panic!("preview must not submit an index operation");
     }
 
-    async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _options: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("preview must not drop an index");
     }
 
@@ -599,7 +602,10 @@ fn t30_freshness_stays_fresh_when_word_extraction_warnings_exist() {
         formatted.contains("extraction_warnings:"),
         "extraction warnings must be rendered in an independent block: {formatted}"
     );
-    assert!(formatted.contains("layout_engine_unavailable"), "{formatted}");
+    assert!(
+        formatted.contains("layout_engine_unavailable"),
+        "{formatted}"
+    );
     assert!(formatted.contains("unsupported macro"), "{formatted}");
 }
 
@@ -726,7 +732,9 @@ fn mcp_docx_location_object_matches_schema_and_silences_disabled_pagination() {
         })
     );
     assert!(
-        structured["items"][1]["location"].get("approx_page").is_none(),
+        structured["items"][1]["location"]
+            .get("approx_page")
+            .is_none(),
         "approx_page must be omitted when document lacks <w:lastRenderedPageBreak/>"
     );
     assert_eq!(

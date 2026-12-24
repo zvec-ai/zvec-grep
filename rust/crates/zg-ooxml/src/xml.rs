@@ -489,7 +489,11 @@ impl XmlContext {
         for scope in self.scopes.iter().rev() {
             for (p, uri) in scope.ns_decls.iter().rev() {
                 if p == prefix {
-                    return if uri.is_empty() { None } else { Some(uri.as_str()) };
+                    return if uri.is_empty() {
+                        None
+                    } else {
+                        Some(uri.as_str())
+                    };
                 }
             }
         }
@@ -569,10 +573,14 @@ impl XmlContext {
             attr_val(&attrs, OoxmlNs::MarkupCompat, "MustUnderstand", false)
         {
             for prefix in must_understand.split_whitespace() {
-                let uri = self.lookup_prefix(prefix).ok_or_else(|| OoxmlError::XmlError {
-                    part: part.to_owned(),
-                    detail: format!("mc:MustUnderstand references undeclared prefix '{prefix}'"),
-                })?;
+                let uri = self
+                    .lookup_prefix(prefix)
+                    .ok_or_else(|| OoxmlError::XmlError {
+                        part: part.to_owned(),
+                        detail: format!(
+                            "mc:MustUnderstand references undeclared prefix '{prefix}'"
+                        ),
+                    })?;
                 if !is_supported_namespace_uri(uri) {
                     return Err(OoxmlError::XmlError {
                         part: part.to_owned(),
@@ -587,20 +595,21 @@ impl XmlContext {
         if let Some(ignorable) = attr_val(&attrs, OoxmlNs::MarkupCompat, "Ignorable", false) {
             for prefix in ignorable.split_whitespace() {
                 if let Some(uri) = self.lookup_prefix(prefix)
-                    && !is_supported_namespace_uri(uri) {
-                        ignorable_uris.insert(uri.to_owned());
-                    }
+                    && !is_supported_namespace_uri(uri)
+                {
+                    ignorable_uris.insert(uri.to_owned());
+                }
             }
         }
 
-        if let Some(proc_content) =
-            attr_val(&attrs, OoxmlNs::MarkupCompat, "ProcessContent", false)
+        if let Some(proc_content) = attr_val(&attrs, OoxmlNs::MarkupCompat, "ProcessContent", false)
         {
             for token in proc_content.split_whitespace() {
                 if let Some((prefix, local)) = token.split_once(':')
-                    && let Some(uri) = self.lookup_prefix(prefix) {
-                        process_content.insert((uri.to_owned(), local.to_owned()));
-                    }
+                    && let Some(uri) = self.lookup_prefix(prefix)
+                {
+                    process_content.insert((uri.to_owned(), local.to_owned()));
+                }
             }
         }
 
@@ -688,8 +697,10 @@ impl XmlContext {
                 .is_some_and(|s| s.ignorable_uris.contains(uri));
             if is_ignorable {
                 let should_process_children = self.scopes.last().is_some_and(|s| {
-                    s.process_content.contains(&(uri.to_owned(), local.to_owned()))
-                        || s.process_content.contains(&(uri.to_owned(), "*".to_owned()))
+                    s.process_content
+                        .contains(&(uri.to_owned(), local.to_owned()))
+                        || s.process_content
+                            .contains(&(uri.to_owned(), "*".to_owned()))
                 });
                 if should_process_children {
                     if let Some(top) = self.scopes.last_mut() {
@@ -721,13 +732,15 @@ impl XmlContext {
         let cur_depth = self.scopes.len();
         let was_skipping = self.skip_until_depth.is_some();
         if let Some(skip_d) = self.skip_until_depth
-            && cur_depth <= skip_d {
-                self.skip_until_depth = None;
-            }
+            && cur_depth <= skip_d
+        {
+            self.skip_until_depth = None;
+        }
         if let Some(frame) = self.alt_frames.last()
-            && frame.depth == cur_depth {
-                self.alt_frames.pop();
-            }
+            && frame.depth == cur_depth
+        {
+            self.alt_frames.pop();
+        }
         let popped = self.scopes.pop();
         !was_skipping && popped.is_some_and(|s| !s.unwrapped_ignored)
     }

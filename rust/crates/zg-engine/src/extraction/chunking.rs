@@ -1,6 +1,7 @@
 use crate::domain::{ByteRange, Range};
 use crate::extraction::ExtractedFragment;
 use crate::utils::{byte_offset_at_utf16_ceil, byte_offset_at_utf16_floor, utf16_len};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Select exact source ranges, retaining delimiters and surrounding whitespace.
 /// Whitespace-only ranges remain in the entity without creating embedding inputs.
@@ -46,4 +47,112 @@ pub(super) fn text_fragments(
         start += next;
     }
     fragments
+}
+
+/// Start with the longest suffix within the budget, then skip a partial
+/// leading word. The preceding entity already contains that word.
+pub(super) fn overlap_start(text: &str, range: std::ops::Range<usize>, max_chars: usize) -> usize {
+    let window = &text[range.clone()];
+    let mut units = 0;
+    for (offset, character) in window.char_indices().rev() {
+        units += character.len_utf16();
+        if units > max_chars {
+            let cut = offset + character.len_utf8();
+            if let Some(word) = crossing_word(window, cut) {
+                let rest = &window[word.end..];
+                if !rest.trim_start().is_empty() {
+                    return range.end - rest.trim_start().len();
+                }
+                if !rest.is_empty() {
+                    // Keep separators so literal searches can join the windows.
+                    return range.start + word.end;
+                }
+                // A single unbroken token spans the entire overlap. Retain
+                // the bridge for fragment alignment across hard size cuts.
+            }
+            return range.start + cut;
+        }
+    }
+    range.start
+}
+
+/// Find a Unicode word straddling a proposed byte offset, without treating
+/// every pair of adjacent letters (e.g. Han characters) as one word.
+fn crossing_word(text: &str, cut: usize) -> Option<std::ops::Range<usize>> {
+    let (left, right) = text.split_at(cut);
+    if left.is_empty()
+        || right.is_empty()
+        || left.ends_with(char::is_whitespace)
+        || right.starts_with(char::is_whitespace)
+    {
+        return None;
+    }
+    let base = left.trim_end_matches(|c: char| !c.is_whitespace()).len();
+    text[base..]
+        .unicode_word_indices()
+        .take_while(|(start, _)| base + start < cut)
+        .find_map(|(start, word)| {
+            let start = base + start;
+            let end = start + word.len();
+            (end > cut).then_some(start..end)
+        })
+}
+
+pub(super) fn text_cut(text: &str, max_chars: usize) -> usize {
+    find_cut(text, max_chars, false)
+}
+
+pub(super) fn section_cut(text: &str, max_chars: usize) -> usize {
+    find_cut(text, max_chars, true)
+}
+
+/// Return a UTF-8 byte boundary within the UTF-16 budget. Near the limit,
+/// prefer the end of a paragraph, then a line, then punctuation or a word.
+fn find_cut(text: &str, max_chars: usize, cjk_punctuation: bool) -> usize {
+    if text.len() <= max_chars {
+        return text.len();
+    }
+    let min_position = max_chars.saturating_mul(7) / 10;
+    let mut best_end = None;
+    let mut best_score = 0;
+    let mut position = 0;
+    let mut blank_line = true;
+    for (offset, character) in text.char_indices() {
+        if position + character.len_utf16() > max_chars {
+            // A single supplementary character must still advance a tiny budget.
+            if offset == 0 {
+                return character.len_utf8();
+            }
+            let cut = best_end.unwrap_or(offset);
+            // Bound lookahead for long unbroken lines. A word too large for
+            // any window still needs a hard cut to guarantee progress.
+            let probe = text.floor_char_boundary(text.len().min(offset.saturating_mul(2)));
+            if let Some(word) = crossing_word(&text[..probe], cut)
+                && word.start > 0
+                && !text[..word.start].trim().is_empty()
+                && utf16_len(&text[word.clone()]) <= max_chars
+            {
+                return word.start;
+            }
+            return cut;
+        }
+        let score = match character {
+            '\n' if blank_line => 6,
+            '\n' => 5,
+            '.' | '!' | '?' => 4,
+            '。' | '！' | '？' if cjk_punctuation => 4,
+            ',' | ';' | ':' => 3,
+            '，' | '；' | '：' | '、' if cjk_punctuation => 3,
+            ' ' | '\t' => 2,
+            '-' | '/' | '\\' => 1,
+            _ => 0,
+        };
+        if position >= min_position && score > 0 && score >= best_score {
+            best_score = score;
+            best_end = Some(offset + character.len_utf8());
+        }
+        blank_line = character == '\n' || (blank_line && character.is_whitespace());
+        position += character.len_utf16();
+    }
+    text.len()
 }

@@ -178,12 +178,12 @@ fn render_latex_to_png(
         });
     }
 
-    let decoded = image::ImageReader::with_format(
-        std::io::Cursor::new(&png_bytes),
-        image::ImageFormat::Png,
-    )
-    .decode()
-    .map_err(|err| FormulaRenderFailure::RenderError(format!("invalid PNG output: {err}")))?;
+    let decoded =
+        image::ImageReader::with_format(std::io::Cursor::new(&png_bytes), image::ImageFormat::Png)
+            .decode()
+            .map_err(|err| {
+                FormulaRenderFailure::RenderError(format!("invalid PNG output: {err}"))
+            })?;
     let (width, height) = (decoded.width(), decoded.height());
 
     if width == 0 || height == 0 {
@@ -198,9 +198,7 @@ fn render_latex_to_png(
     }
     // Reject blank / all-white outputs (D06 quality gate).
     let rgb = decoded.to_rgb8();
-    let has_ink = rgb
-        .pixels()
-        .any(|p| p[0] < 248 || p[1] < 248 || p[2] < 248);
+    let has_ink = rgb.pixels().any(|p| p[0] < 248 || p[1] < 248 || p[2] < 248);
     if !has_ink {
         return Err(FormulaRenderFailure::BlankOutput);
     }

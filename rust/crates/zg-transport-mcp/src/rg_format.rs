@@ -59,18 +59,19 @@ pub(crate) fn format(reply: &ContextResult) -> String {
             .to_owned(),
         );
     }
+    let revision = reply
+        .diagnostics
+        .rg
+        .as_ref()
+        .is_some_and(|rg| rg.revision.is_some());
     for file in files {
-        lines.push(
-            zg_cli::output_path(&file[0].relative_path)
-                .display()
-                .to_string(),
-        );
+        lines.push(zg_app::rg_path_heading(&file[0].relative_path, revision));
         lines.extend(source(&file).into_iter().map(|text| format!("  {text}")));
     }
     if reply.coverage == ContextCoverage::RgTruncated {
         lines.push("\nMore matches were omitted by the explicit output bound. Remove or increase the trailing `head` bound to see them.".to_owned());
     }
-    lines.extend(zg_cli::rg_warnings(reply).map(|warning| format!("Warning: {warning}")));
+    lines.extend(zg_app::rg_warnings(reply).map(|warning| format!("Warning: {warning}")));
     lines.join("\n")
 }
 
@@ -108,7 +109,7 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
                 {
                     unnumbered.push(format!(
                         "  [pages: {}]",
-                        zg_cli::format_word_pages(
+                        zg_app::format_word_pages(
                             verified_pages,
                             coarse_evidence_pages,
                             *completeness,
@@ -122,7 +123,7 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
         }
         if matches!(item.range, ContentRange::Word { .. }) {
             let active_range = item.excerpt_range.as_ref().unwrap_or(&item.range);
-            unnumbered.push(zg_cli::format_word_header_bracket(item, active_range));
+            unnumbered.push(zg_app::format_word_header_bracket(item, active_range));
             if let Some(ContentRange::Word {
                 verified_pages: matched_pages,
                 coarse_evidence_pages: evidence_pages,
@@ -171,7 +172,7 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
                 {
                     unnumbered.push(format!(
                         "  [pages: {}]",
-                        zg_cli::format_word_pages(
+                        zg_app::format_word_pages(
                             verified_pages,
                             coarse_evidence_pages,
                             *completeness,
@@ -325,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_warnings_are_visible_with_and_without_matches() {
+    fn search_warnings_are_visible_with_and_without_matches() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../../compat/mcp/rg-presentation.json"))
                 .expect("fixtures");
@@ -333,6 +334,8 @@ mod tests {
             serde_json::from_value(fixture["cases"][0]["result"].clone()).expect("result");
         result.coverage = ContextCoverage::RgExhaustive;
         result.diagnostics.rg = Some(zg_engine::api::context::result::RgDiagnostics {
+            revision: None,
+            skipped_non_utf8_paths: std::num::NonZeroUsize::new(2),
             unindexed_files: vec!["manual.pdf".into()],
             index_warnings: vec![
                 "Cannot read extraction index: permission denied; searching raw files instead."
@@ -362,6 +365,7 @@ mod tests {
                 "{output}"
             );
             assert!(output.contains("zg --index"), "{output}");
+            assert!(output.contains("Warning: skipped 2 Git paths"), "{output}");
             assert!(
                 output.contains("Warning: Cannot read extraction index: permission denied"),
                 "{output}"
@@ -544,8 +548,14 @@ mod tests {
         );
         assert!(rendered.contains("matched_pages: 2,9"), "{rendered}");
         assert!(rendered.contains("kind: text/word"), "{rendered}");
-        assert!(rendered.contains("[pages: 2]"), "window 1 page label missing: {rendered}");
-        assert!(rendered.contains("[pages: 9]"), "window 2 page label missing: {rendered}");
+        assert!(
+            rendered.contains("[pages: 2]"),
+            "window 1 page label missing: {rendered}"
+        );
+        assert!(
+            rendered.contains("[pages: 9]"),
+            "window 2 page label missing: {rendered}"
+        );
         assert!(rendered.contains("first hit p2"), "{rendered}");
         assert!(rendered.contains("second hit p9"), "{rendered}");
         assert!(rendered.contains("…"), "{rendered}");

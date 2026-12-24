@@ -318,8 +318,7 @@ impl ParagraphState {
         }
         for (mut r, seq) in next.footnote_refs {
             r.para_byte_offset += offset;
-            self.footnote_refs
-                .push((r, seq.saturating_add(seq_offset)));
+            self.footnote_refs.push((r, seq.saturating_add(seq_offset)));
         }
         for (mut r, seq) in next.endnote_refs {
             r.para_byte_offset += offset;
@@ -510,7 +509,9 @@ impl<'a, 'b> StoryParser<'a, 'b> {
             match ev {
                 Event::Start(ref e) | Event::Empty(ref e) => {
                     let is_empty = matches!(ev, Event::Empty(_));
-                    self.on_start_or_empty(&reader, &mut ctx, ns, e, is_empty, pos_before, pos_after)?;
+                    self.on_start_or_empty(
+                        &reader, &mut ctx, ns, e, is_empty, pos_before, pos_after,
+                    )?;
                 }
                 Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
                     self.on_text_event(&ctx, &ev)?;
@@ -593,7 +594,11 @@ impl<'a, 'b> StoryParser<'a, 'b> {
         };
 
         let action = ctx.on_element(reader, e, is_empty, self.part, self.budget)?;
-        let cur_depth = if is_empty { ctx.depth() + 1 } else { ctx.depth() };
+        let cur_depth = if is_empty {
+            ctx.depth() + 1
+        } else {
+            ctx.depth()
+        };
         if action != McAction::Process || self.skip_subtree_depth.is_some() {
             return Ok(());
         }
@@ -643,7 +648,8 @@ impl<'a, 'b> StoryParser<'a, 'b> {
             return Ok(());
         }
 
-        if ns == OoxmlNs::Word && self.cur_para.is_none()
+        if ns == OoxmlNs::Word
+            && self.cur_para.is_none()
             && self.handle_table_start(local, is_empty, cur_depth, &attrs)?
         {
             return Ok(());
@@ -680,7 +686,8 @@ impl<'a, 'b> StoryParser<'a, 'b> {
         }
 
         if self.cur_para.is_some() {
-            if ns == OoxmlNs::Word && self.cur_run.is_none()
+            if ns == OoxmlNs::Word
+                && self.cur_run.is_none()
                 && self.handle_paragraph_child_start(local, is_empty, cur_depth, &attrs)
             {
                 return Ok(());
@@ -709,8 +716,8 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                 && !is_in_field_instruction(&self.fields)
                 && !is_in_dynamic_toc(&self.fields, &self.sdts, self.simple_field_toc_depth)
             {
-                let (active_xmlns, mc_snapshot) = parent_capture_env
-                    .unwrap_or_else(|| (ctx.active_xmlns(), ctx.mc_snapshot()));
+                let (active_xmlns, mc_snapshot) =
+                    parent_capture_env.unwrap_or_else(|| (ctx.active_xmlns(), ctx.mc_snapshot()));
                 self.capture = Some(RawCapture {
                     kind: if local == "oMathPara" {
                         CaptureKind::DisplayMathPara
@@ -1210,14 +1217,7 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                            fields: &[FieldFrame],
                            sdts: &[SdtFrame],
                            simple_field_toc_depth: Option<usize>| {
-            is_run_visible(
-                cur_para,
-                run,
-                styles,
-                fields,
-                sdts,
-                simple_field_toc_depth,
-            )
+            is_run_visible(cur_para, run, styles, fields, sdts, simple_field_toc_depth)
         };
 
         match local {
@@ -1643,7 +1643,12 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                 if let Some(pm) = done_t.pending_merge_para.take()
                     && let Some(cell) = done_t.cur_cell.as_mut()
                 {
-                    emit_paragraph_into(pm, &mut cell.blocks, &mut self.para_ordinal, self.story_ctx)?;
+                    emit_paragraph_into(
+                        pm,
+                        &mut cell.blocks,
+                        &mut self.para_ordinal,
+                        self.story_ctx,
+                    )?;
                 }
                 let mut resolved = finalize_table(
                     done_t.table_id,
@@ -1654,7 +1659,9 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                 )?;
                 resolved.body_table_index = done_t.body_table_index;
                 resolved.cached_page = done_t.cached_page;
-                if let Some(parent_cell) = self.tables.last_mut().and_then(|pt| pt.cur_cell.as_mut()) {
+                if let Some(parent_cell) =
+                    self.tables.last_mut().and_then(|pt| pt.cur_cell.as_mut())
+                {
                     parent_cell.blocks.push(WordBlock::Table(resolved));
                 } else {
                     self.root_blocks.push(WordBlock::Table(resolved));
@@ -1742,6 +1749,14 @@ fn handle_raw_capture(
     cur_para: Option<&mut ParagraphState>,
     enclosing_hyperlink_url: Option<&str>,
 ) -> Result<()> {
+    let paragraph_vanish = |para: Option<&ParagraphState>| {
+        para.map_or(story_ctx.styles.doc_default_vanish, |p| {
+            story_ctx
+                .styles
+                .resolve_paragraph_style(p.style_id.as_deref())
+                .vanish
+        })
+    };
     match done.kind {
         CaptureKind::TextBoxContent => {
             if pos_before_end_tag >= done.start_byte && pos_before_end_tag <= xml.len() {
@@ -1768,10 +1783,7 @@ fn handle_raw_capture(
             if pos_after_end_tag >= done.start_byte && pos_after_end_tag <= xml.len() {
                 let raw_slice = &xml[done.start_byte..pos_after_end_tag];
                 let standalone = make_standalone_omml(raw_slice, &done.active_xmlns);
-                let para_vanish = cur_para.as_deref().map_or(
-                    story_ctx.styles.doc_default_vanish,
-                    |p| story_ctx.styles.resolve_paragraph_style(p.style_id.as_deref()).vanish,
-                );
+                let para_vanish = paragraph_vanish(cur_para.as_deref());
                 let parsed = parse_omml_fragment_with_context(
                     &standalone,
                     part,
@@ -1809,10 +1821,7 @@ fn handle_raw_capture(
             if pos_after_end_tag >= done.start_byte && pos_after_end_tag <= xml.len() {
                 let raw_slice = &xml[done.start_byte..pos_after_end_tag];
                 let standalone = make_standalone_omml(raw_slice, &done.active_xmlns);
-                let para_vanish = cur_para.as_deref().map_or(
-                    story_ctx.styles.doc_default_vanish,
-                    |p| story_ctx.styles.resolve_paragraph_style(p.style_id.as_deref()).vanish,
-                );
+                let para_vanish = paragraph_vanish(cur_para.as_deref());
                 let parsed = parse_omml_fragment_with_context(
                     &standalone,
                     part,
@@ -2022,11 +2031,10 @@ fn emit_paragraph_into(
         match np.num_id {
             Some(id) if id > 0 => {
                 let ilvl = np.ilvl.unwrap_or(0);
-                let marker = story_ctx.numbering_tracker.next_marker(
-                    story_ctx.numbering_defs,
-                    id,
-                    ilvl,
-                );
+                let marker =
+                    story_ctx
+                        .numbering_tracker
+                        .next_marker(story_ctx.numbering_defs, id, ilvl);
                 (marker.filter(|m| !m.is_empty()), Some(ilvl))
             }
             _ => (None, None),
@@ -2214,7 +2222,9 @@ fn looks_like_formula_label(s: &str, has_seq_field: bool) -> bool {
         return true;
     }
     if let Some(rest) = strip_equation_prefix(t) {
-        let rest = rest.trim_start_matches([':', '：', '-', '–', '—', ' ']).trim();
+        let rest = rest
+            .trim_start_matches([':', '：', '-', '–', '—', ' '])
+            .trim();
         let core = strip_matching_brackets(rest).map_or(rest, str::trim);
         if is_equation_number_core(core) {
             return true;

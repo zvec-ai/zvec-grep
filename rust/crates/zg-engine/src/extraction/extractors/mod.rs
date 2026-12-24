@@ -8,6 +8,7 @@ mod plain_text;
 pub(super) mod word;
 
 pub(super) use image::extract as extract_image;
+pub(crate) use markdown::MAX_SECTION_ENTITY_CHARS;
 pub(crate) use pdf::extract as extract_pdf;
 pub(crate) use word::extract as extract_word;
 

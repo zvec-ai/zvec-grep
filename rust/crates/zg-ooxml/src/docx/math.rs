@@ -362,7 +362,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
             if num.is_empty() || den.is_empty() {
-                set_unsupported(unsupported, "OMML fraction <m:f> missing numerator or denominator");
+                set_unsupported(
+                    unsupported,
+                    "OMML fraction <m:f> missing numerator or denominator",
+                );
             }
             match frac_type {
                 None | Some("bar") => out.push(MathNode::Frac {
@@ -416,7 +419,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
             if base.is_empty() || sup.is_empty() {
-                set_unsupported(unsupported, "OMML superscript <m:sSup> missing base or exponent");
+                set_unsupported(
+                    unsupported,
+                    "OMML superscript <m:sSup> missing base or exponent",
+                );
             }
             out.push(MathNode::Sup { base, sup });
         }
@@ -428,7 +434,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
             if base.is_empty() || sub.is_empty() {
-                set_unsupported(unsupported, "OMML subscript <m:sSub> missing base or subscript");
+                set_unsupported(
+                    unsupported,
+                    "OMML subscript <m:sSub> missing base or subscript",
+                );
             }
             out.push(MathNode::Sub { base, sub });
         }
@@ -458,7 +467,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
             if base.is_empty() || (sub.is_empty() && sup.is_empty()) {
-                set_unsupported(unsupported, "OMML pre-script <m:sPre> missing base or scripts");
+                set_unsupported(
+                    unsupported,
+                    "OMML pre-script <m:sPre> missing base or scripts",
+                );
             }
             out.push(MathNode::PreSubSup { sub, sup, base });
         }
@@ -491,10 +503,16 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             let end = omml_prop_val(f, "dPr", "endChr").unwrap_or(")").to_owned();
             let sep = omml_prop_val(f, "dPr", "sepChr").unwrap_or("|").to_owned();
             if latex_delim(&beg).is_none() {
-                set_unsupported(unsupported, format!("unsupported OMML opening delimiter '{beg}'"));
+                set_unsupported(
+                    unsupported,
+                    format!("unsupported OMML opening delimiter '{beg}'"),
+                );
             }
             if latex_delim(&end).is_none() {
-                set_unsupported(unsupported, format!("unsupported OMML closing delimiter '{end}'"));
+                set_unsupported(
+                    unsupported,
+                    format!("unsupported OMML closing delimiter '{end}'"),
+                );
             }
             let items: Vec<Vec<MathNode>> = f
                 .children
@@ -503,7 +521,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                 .map(|e| convert_omml_children(&e.children, unsupported))
                 .collect();
             if items.len() > 1 && latex_delim(&sep).is_none() {
-                set_unsupported(unsupported, format!("unsupported OMML separator delimiter '{sep}'"));
+                set_unsupported(
+                    unsupported,
+                    format!("unsupported OMML separator delimiter '{sep}'"),
+                );
             }
             if items.is_empty() {
                 set_unsupported(unsupported, "OMML delimiter <m:d> has no operand");
@@ -524,7 +545,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             );
             let chr = omml_prop_val(f, "naryPr", "chr").unwrap_or("∫").to_owned();
             if latex_nary(&chr).is_none() {
-                set_unsupported(unsupported, format!("unsupported OMML n-ary operator '{chr}'"));
+                set_unsupported(
+                    unsupported,
+                    format!("unsupported OMML n-ary operator '{chr}'"),
+                );
             }
             let lim_loc = match omml_prop_val(f, "naryPr", "limLoc") {
                 None => NaryLimLoc::Default,
@@ -538,10 +562,8 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                     NaryLimLoc::Default
                 }
             };
-            let hide_lower =
-                omml_prop_on_off(f, "naryPr", "subHide", unsupported).unwrap_or(false);
-            let hide_upper =
-                omml_prop_on_off(f, "naryPr", "supHide", unsupported).unwrap_or(false);
+            let hide_lower = omml_prop_on_off(f, "naryPr", "subHide", unsupported).unwrap_or(false);
+            let hide_upper = omml_prop_on_off(f, "naryPr", "supHide", unsupported).unwrap_or(false);
             let sub = if hide_lower {
                 Vec::new()
             } else {
@@ -578,7 +600,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
             if name.is_empty() || base.is_empty() {
-                set_unsupported(unsupported, "OMML function <m:func> missing name or argument");
+                set_unsupported(
+                    unsupported,
+                    "OMML function <m:func> missing name or argument",
+                );
             }
             out.push(MathNode::Func { name, base });
         }
@@ -625,7 +650,10 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
                 .map(|c| convert_omml_children(&c.children, unsupported))
                 .unwrap_or_default();
             if base.is_empty() || lim.is_empty() {
-                set_unsupported(unsupported, format!("OMML <m:{}> missing base or limit", f.tag));
+                set_unsupported(
+                    unsupported,
+                    format!("OMML <m:{}> missing base or limit", f.tag),
+                );
             }
             out.push(MathNode::Lim { is_upp, base, lim });
         }
@@ -668,8 +696,8 @@ fn convert_omml_frame(f: &OmmlFrame, out: &mut Vec<MathNode>, unsupported: &mut 
             }
         }
         "rPr" | "fPr" | "sSupPr" | "sSubPr" | "sSubSupPr" | "sPrePr" | "radPr" | "dPr"
-        | "naryPr" | "funcPr" | "accPr" | "barPr" | "limLowPr" | "limUppPr" | "mPr"
-        | "eqArrPr" | "oMathParaPr" | "ctrlPr" | "argPr" | "boxPr" | "phantPr" => {}
+        | "naryPr" | "funcPr" | "accPr" | "barPr" | "limLowPr" | "limUppPr" | "mPr" | "eqArrPr"
+        | "oMathParaPr" | "ctrlPr" | "argPr" | "boxPr" | "phantPr" => {}
         other => {
             set_unsupported(unsupported, format!("unsupported OMML element <{other}>"));
             out.extend(convert_omml_children(&f.children, unsupported));
@@ -776,7 +804,11 @@ pub fn parse_omml_fragment_with_context(
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let is_empty = matches!(ev, Event::Empty(_));
                 let action = ctx.on_element(&reader, e, is_empty, part, budget)?;
-                let cur_depth = if is_empty { ctx.depth() + 1 } else { ctx.depth() };
+                let cur_depth = if is_empty {
+                    ctx.depth() + 1
+                } else {
+                    ctx.depth()
+                };
                 if action != McAction::Process || skip_subtree_depth.is_some() {
                     continue;
                 }
@@ -854,7 +886,9 @@ pub fn parse_omml_fragment_with_context(
                     attrs.insert("val".to_owned(), v.to_owned());
                 }
                 if let Some(v) = attr_val(&xml_attrs, OoxmlNs::Word, "val", true) {
-                    attrs.entry("val".to_owned()).or_insert_with(|| v.to_owned());
+                    attrs
+                        .entry("val".to_owned())
+                        .or_insert_with(|| v.to_owned());
                 }
                 let is_run = (ns == OoxmlNs::Math || ns == OoxmlNs::Word) && local == "r";
                 let tag = if ns == OoxmlNs::Math || ns == OoxmlNs::Word {
@@ -920,7 +954,9 @@ pub fn parse_omml_fragment_with_context(
                     vis.word_rpr_depth = None;
                     continue;
                 }
-                if stack.last().is_some_and(|top| top.xml_depth == ending_depth)
+                if stack
+                    .last()
+                    .is_some_and(|top| top.xml_depth == ending_depth)
                     && let Some(done) = stack.pop()
                 {
                     if let Some(vis) = done.run_vis {
@@ -1262,8 +1298,24 @@ fn render_latex_seq(nodes: &[MathNode], out: &mut String) {
                 let trimmed = fn_name.trim();
                 if matches!(
                     trimmed,
-                    "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "log" | "ln" | "exp" | "lim"
-                        | "max" | "min" | "arg" | "det" | "dim" | "gcd" | "sup" | "inf"
+                    "sin"
+                        | "cos"
+                        | "tan"
+                        | "cot"
+                        | "sec"
+                        | "csc"
+                        | "log"
+                        | "ln"
+                        | "exp"
+                        | "lim"
+                        | "max"
+                        | "min"
+                        | "arg"
+                        | "det"
+                        | "dim"
+                        | "gcd"
+                        | "sup"
+                        | "inf"
                 ) {
                     out.push('\\');
                     out.push_str(trimmed);

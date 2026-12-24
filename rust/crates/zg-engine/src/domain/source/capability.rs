@@ -13,8 +13,8 @@ use super::FileFormat;
 /// (`mixed.dOcX`, etc.) is 100% consistent across scanner, watcher, `--rg`, and `-t word` (D21).
 #[cfg(test)]
 pub(crate) const PHASE1_DOCX_EXTENSIONS: &[&str] = &[
-    "docx", "docX", "doCx", "doCX", "dOcx", "dOcX", "dOCx", "dOCX", "Docx", "DocX", "DoCx",
-    "DoCX", "DOcx", "DOcX", "DOCx", "DOCX",
+    "docx", "docX", "doCx", "doCX", "dOcx", "dOcX", "dOCx", "dOCX", "Docx", "DocX", "DoCx", "DoCX",
+    "DOcx", "DOcX", "DOCx", "DOCX",
 ];
 
 /// Default maximum raw file size for Word `.docx` files (64 MiB override per v2.2 §2.2).
@@ -80,16 +80,25 @@ mod tests {
                 "catalog must include {ext}"
             );
             let sample = format!("report.{ext}");
-            assert!(is_phase1_supported_docx_path(Path::new(&sample)), "{sample}");
+            assert!(
+                is_phase1_supported_docx_path(Path::new(&sample)),
+                "{sample}"
+            );
             let formats = FileFormat::from_file_name(OsStr::new(&sample));
-            assert!(formats.contains(&FileFormat::Word), "{sample} -> {formats:?}");
+            assert!(
+                formats.contains(&FileFormat::Word),
+                "{sample} -> {formats:?}"
+            );
             assert!(is_supported_word_source(Path::new(&sample), &formats));
         }
         // Case-insensitive mixed spellings like `mixed.dOcX` MUST be admitted consistently (D21).
         assert!(is_phase1_supported_docx_path(Path::new("mixed.dOcX")));
         let mixed_formats = FileFormat::from_file_name(OsStr::new("mixed.dOcX"));
         assert!(mixed_formats.contains(&FileFormat::Word));
-        assert!(is_supported_word_source(Path::new("mixed.dOcX"), &mixed_formats));
+        assert!(is_supported_word_source(
+            Path::new("mixed.dOcX"),
+            &mixed_formats
+        ));
 
         for rejected in [
             "~$report.docx",

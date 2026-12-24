@@ -14,9 +14,12 @@ mod workspace;
 pub use content::Content;
 pub use content::ContentKind;
 pub use content::ImageContent;
+pub(crate) use content::ImageSummary;
 
 // Entities.
 pub(crate) use entity::Entity;
+/// Standalone images resolve through the file record. Only embedding inputs carry bytes.
+pub(crate) type IndexedEntity = Entity<ImageSummary>;
 pub(crate) use entity::EntityFragment;
 pub(crate) use entity::EntityId;
 pub(crate) use entity::EntitySourceMap;
@@ -27,9 +30,11 @@ pub(crate) use entity::content_has_value;
 pub use glob::GlobRule;
 
 // Indexes.
+pub(crate) use index::ContentIndex;
 pub(crate) use index::IndexDescriptor;
 pub(crate) use index::IndexLayout;
 pub(crate) use index::IndexState;
+pub use index::{CollectionKind, ImageIndexing};
 pub use index::{FtsConfig, FtsConfigUpdate};
 
 // Metadata.
@@ -79,14 +84,13 @@ pub use source::PdfRect;
 pub(crate) use source::Range;
 pub(crate) use source::SourcePath;
 pub(crate) use source::TextRange;
-pub(crate) use source::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 pub use source::{
     FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaKind, MediaLocation,
     MediaOccurrence, MediaProjectionStatus, MediaRenderStatus, PageLocateAggregate,
-    WordDocumentPaginationStatus,
-    WordFieldOrigin, WordLocateOutcome, WordMediaKind, WordPageCompleteness,
-    WordPageLocatorMethod, WordPageUnavailableReason,
+    WordDocumentPaginationStatus, WordFieldOrigin, WordLocateOutcome, WordMediaKind,
+    WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason,
 };
+pub(crate) use source::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 pub(crate) use source::{
     WordRange, WordSourceMap, WordSourcePart, is_office_temp_lock_name,
     is_phase1_supported_docx_path, is_supported_word_source, requires_extracted_search_path,

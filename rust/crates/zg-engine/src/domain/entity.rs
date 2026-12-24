@@ -25,24 +25,24 @@ impl From<Arc<WordSourceMap>> for EntitySourceMap {
 
 /// A logical search unit.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Entity {
+pub(crate) struct Entity<I = super::ImageContent> {
     id: EntityId,
     file_id: FileId,
     /// Range within the original source.
     source_range: Range,
-    content: Content,
+    content: Content<I>,
     /// Provenance belongs to the extracted text, not to its physical location.
     source_map: Option<EntitySourceMap>,
     metadata: Option<EntityMetadata>,
     fragments: Vec<EntityFragment>,
 }
 
-impl Entity {
+impl<I> Entity<I> {
     pub(crate) fn new(
         id: EntityId,
         file_id: FileId,
         source_range: Range,
-        content: Content,
+        content: Content<I>,
         metadata: Option<EntityMetadata>,
         fragments: Vec<EntityFragment>,
     ) -> EngineResult<Self> {
@@ -174,7 +174,7 @@ impl Entity {
         self.source_range.clone()
     }
 
-    pub(crate) fn content(&self) -> &Content {
+    pub(crate) fn content(&self) -> &Content<I> {
         &self.content
     }
 
@@ -197,6 +197,26 @@ impl Entity {
         }
         self.fragments = fragments;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Entity {
+    pub(crate) fn search_projection(&self) -> Entity<super::ImageSummary> {
+        Entity {
+            id: self.id.clone(),
+            file_id: self.file_id,
+            source_range: self.source_range.clone(),
+            content: match &self.content {
+                Content::Text(text) => Content::Text(text.clone()),
+                Content::Code(code) => Content::Code(code.clone()),
+                Content::Image(image) => Content::Image(image.into()),
+                Content::MediaRef(media) => Content::MediaRef(media.clone()),
+            },
+            source_map: self.source_map.clone(),
+            metadata: self.metadata.clone(),
+            fragments: self.fragments.clone(),
+        }
     }
 }
 
@@ -318,7 +338,7 @@ impl FragmentId {
     }
 }
 
-fn validate_fragment_range(content: &Content, range: Range) -> EngineResult<()> {
+fn validate_fragment_range<I>(content: &Content<I>, range: Range) -> EngineResult<()> {
     match (range, content) {
         (Range::Full, _) => Ok(()),
         (Range::Byte(range), Content::Text(text) | Content::Code(text)) => {
@@ -341,12 +361,11 @@ fn validate_fragment_range(content: &Content, range: Range) -> EngineResult<()> 
     }
 }
 
-/// Whether content names something a search can return: text with no
-/// non-whitespace character and images with no bytes are not indexable.
-pub(crate) fn content_has_value(content: &Content) -> bool {
+/// Both image constructors already reject empty images.
+pub(crate) fn content_has_value<I>(content: &Content<I>) -> bool {
     match content {
         Content::Text(text) | Content::Code(text) => !text.trim().is_empty(),
-        Content::Image(image) => !image.data().is_empty(),
+        Content::Image(_) => true,
         Content::MediaRef(media) => !media.blob_sha256.is_empty() && media.byte_size > 0,
     }
 }

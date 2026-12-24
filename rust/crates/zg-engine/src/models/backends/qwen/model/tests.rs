@@ -213,6 +213,51 @@ async fn multimodal_request_preserves_content_and_rejects_unsupported_inputs() {
 }
 
 #[tokio::test]
+async fn image_heavy_batches_keep_input_order_and_provider_limits() {
+    #[derive(Default)]
+    struct ImageHttp(Mutex<Vec<usize>>);
+
+    #[async_trait]
+    impl QwenHttpClient for ImageHttp {
+        async fn post(&self, request: QwenHttpRequest) -> Result<QwenHttpResponse, ModelError> {
+            let mut calls = self.0.lock().expect("calls");
+            let batch = request.body["input"]["contents"].as_array().expect("batch");
+            let offset = calls.iter().sum::<usize>();
+            calls.push(batch.len());
+            let embeddings: Vec<_> = (0..batch.len())
+                .rev()
+                .map(|index| json!({"index": index, "embedding": [offset + index + 1]}))
+                .collect();
+            Ok(QwenHttpResponse {
+                status: 200,
+                retry_after: None,
+                body: serde_json::to_vec(&json!({"output": {"embeddings": embeddings}}))
+                    .expect("JSON"),
+            })
+        }
+    }
+    let http = Arc::new(ImageHttp::default());
+    let model = QwenEmbeddingModel::with_http(
+        config("multimodal", "qwen3-vl-embedding", 1),
+        options(),
+        http.clone(),
+    )
+    .expect("model");
+    let image = Content::Image(ImageContent::new(vec![1], FileFormat::Png).expect("image"));
+    let mut inputs = vec![vec![Content::Text("query".to_owned())]];
+    inputs.extend(vec![vec![image]; 11]);
+    let output = model
+        .embed(&inputs, EmbeddingOptions::default())
+        .await
+        .expect("embeddings");
+    assert_eq!(*http.0.lock().expect("calls"), [6, 5, 1]);
+    assert_eq!(
+        output.vectors,
+        (1_u8..=12).map(|n| vec![f32::from(n)]).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn invalid_json_and_provider_errors_match_main() {
     let invalid_json = Arc::new(MockHttp {
         response: Mutex::new(Some(QwenHttpResponse {
@@ -543,7 +588,7 @@ async fn t09_multimodal_splits_batches_by_image_count_and_serialized_byte_budget
     cfg.max_image_bytes = Some(4096);
     let model = QwenEmbeddingModel::with_http(cfg, options(), http.clone()).expect("model");
 
-    // 12 images + 2 texts -> must split into 2 HTTP requests (each <= 10 images) with Data URI & enable_fusion=false!
+    // 12 images + 2 texts -> must split into 3 HTTP requests (each <= 5 images) with Data URI & enable_fusion=false!
     let mut inputs = Vec::new();
     inputs.push(vec![Content::Text("intro".to_owned())]);
     for i in 0..12u8 {
@@ -560,7 +605,11 @@ async fn t09_multimodal_splits_batches_by_image_count_and_serialized_byte_budget
     assert_eq!(result.vectors.len(), 14);
     {
         let reqs = http.requests.lock().expect("lock");
-        assert_eq!(reqs.len(), 2, "T09: 12 images must split into 2 sub-batches");
+        assert_eq!(
+            reqs.len(),
+            3,
+            "T09: 12 images must split into 3 sub-batches"
+        );
         for req in reqs.iter() {
             assert_eq!(req["parameters"]["enable_fusion"], false);
             let contents = req["input"]["contents"].as_array().expect("contents");

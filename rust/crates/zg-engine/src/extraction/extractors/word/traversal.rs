@@ -49,13 +49,7 @@ pub(super) fn collect_canonical_leaves(doc: &WordDocument) -> Vec<CanonicalLeaf<
                     for row in &t.rows {
                         for cell in &row.cells {
                             if cell.merged_master.is_none() {
-                                visit(
-                                    &cell.blocks,
-                                    is_floating,
-                                    is_main_flow,
-                                    next_block_id,
-                                    out,
-                                );
+                                visit(&cell.blocks, is_floating, is_main_flow, next_block_id, out);
                             }
                         }
                     }

@@ -160,7 +160,11 @@ impl StyleSheet {
                 Event::Start(ref e) | Event::Empty(ref e) => {
                     let is_empty = matches!(ev, Event::Empty(_));
                     let action = ctx.on_element(&reader, e, is_empty, part, budget)?;
-                    let cur_depth = if is_empty { ctx.depth() + 1 } else { ctx.depth() };
+                    let cur_depth = if is_empty {
+                        ctx.depth() + 1
+                    } else {
+                        ctx.depth()
+                    };
                     if action != McAction::Process {
                         continue;
                     }
@@ -173,7 +177,10 @@ impl StyleSheet {
                     }
                     let local_name = e.local_name();
                     let local = local_name.as_ref();
-                    if matches!(local, "pPrChange" | "rPrChange" | "tblPrChange" | "trPrChange" | "tcPrChange") {
+                    if matches!(
+                        local,
+                        "pPrChange" | "rPrChange" | "tblPrChange" | "trPrChange" | "tcPrChange"
+                    ) {
                         if !is_empty {
                             ignore_change_depth = Some(cur_depth);
                         }
@@ -212,16 +219,18 @@ impl StyleSheet {
                             }
                         }
                         "name" if cur_style.is_some() => {
-                            if let (Some(st), Some(val)) =
-                                (cur_style.as_mut(), attr_val(&attrs, OoxmlNs::Word, "val", true))
-                            {
+                            if let (Some(st), Some(val)) = (
+                                cur_style.as_mut(),
+                                attr_val(&attrs, OoxmlNs::Word, "val", true),
+                            ) {
                                 st.name = Some(val.to_owned());
                             }
                         }
                         "basedOn" if cur_style.is_some() => {
-                            if let (Some(st), Some(val)) =
-                                (cur_style.as_mut(), attr_val(&attrs, OoxmlNs::Word, "val", true))
-                            {
+                            if let (Some(st), Some(val)) = (
+                                cur_style.as_mut(),
+                                attr_val(&attrs, OoxmlNs::Word, "val", true),
+                            ) {
                                 st.based_on = Some(val.to_owned());
                             }
                         }
@@ -250,16 +259,17 @@ impl StyleSheet {
                         }
                         "outlineLvl" => {
                             if let Some(val) = attr_val(&attrs, OoxmlNs::Word, "val", true)
-                                && let Ok(lvl) = val.trim().parse::<u8>() {
-                                    let clamped = lvl.min(9);
-                                    if in_style_para_pr {
-                                        if let Some(st) = cur_style.as_mut() {
-                                            st.outline_lvl = Some(clamped);
-                                        }
-                                    } else if in_default_para_pr {
-                                        sheet.doc_default_outline_lvl = Some(clamped);
+                                && let Ok(lvl) = val.trim().parse::<u8>()
+                            {
+                                let clamped = lvl.min(9);
+                                if in_style_para_pr {
+                                    if let Some(st) = cur_style.as_mut() {
+                                        st.outline_lvl = Some(clamped);
                                     }
+                                } else if in_default_para_pr {
+                                    sheet.doc_default_outline_lvl = Some(clamped);
                                 }
+                            }
                         }
                         "vanish" => {
                             let val = parse_on_off_attr(&attrs, OoxmlNs::Word, "val");
@@ -411,12 +421,13 @@ impl StyleSheet {
 
         // Also detect raw style ID fallback when `styles.xml` omits the built-in style definition.
         if chain.is_empty()
-            && let Some(raw_id) = start_id {
-                if is_toc_name(raw_id) {
-                    eff.is_toc = true;
-                }
-                eff.builtin_heading_level = parse_builtin_heading_name(raw_id);
+            && let Some(raw_id) = start_id
+        {
+            if is_toc_name(raw_id) {
+                eff.is_toc = true;
             }
+            eff.builtin_heading_level = parse_builtin_heading_name(raw_id);
+        }
 
         eff
     }
@@ -514,7 +525,10 @@ fn is_toc_name(name: &str) -> bool {
     if let Some(rest) = lower.strip_prefix("toc") {
         let rest = rest.trim();
         return rest.is_empty()
-            || matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "heading");
+            || matches!(
+                rest,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "heading"
+            );
     }
     false
 }

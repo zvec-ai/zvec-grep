@@ -2,9 +2,9 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use zg_cli::{
+use zg_app::{
     ColorMode, CompactRenderOverrides, MediaDeliveryPlan, OutputOptions, PreviewMode,
-    write_context_status, write_context_with_options_media_plan_and_overrides,
+    write_context_status, write_mcp_context_with_media,
 };
 use zg_engine::api::context::{
     ContextResult,
@@ -89,10 +89,7 @@ impl McpLocation {
     #[must_use]
     pub fn from_item(item: &ContextItem, range: &ContentRange) -> Self {
         match range {
-            ContentRange::Word {
-                verified_pages,
-                ..
-            } => {
+            ContentRange::Word { verified_pages, .. } => {
                 let word = match &item.metadata {
                     Some(EntityMetadata::Word(w)) => Some(w),
                     _ => None,
@@ -122,7 +119,7 @@ impl McpLocation {
                 label: if pages.is_empty() {
                     "pdf".to_owned()
                 } else {
-                    format!("p.{}", zg_cli::format_page_numbers_compact(pages))
+                    format!("p.{}", zg_app::format_page_numbers_compact(pages))
                 },
                 pages: pages.clone(),
             },
@@ -176,7 +173,10 @@ pub struct McpRgStructuredContent {
     pub items: Vec<McpSearchHitLocation>,
 }
 
-fn collect_hit_locations(reply: &ContextResult, use_excerpt_range: bool) -> Vec<McpSearchHitLocation> {
+fn collect_hit_locations(
+    reply: &ContextResult,
+    use_excerpt_range: bool,
+) -> Vec<McpSearchHitLocation> {
     let mut out = Vec::new();
     let multi_group = reply.group_results.len() > 1;
     if reply.group_results.is_empty() {
@@ -188,7 +188,7 @@ fn collect_hit_locations(reply: &ContextResult, use_excerpt_range: bool) -> Vec<
             };
             out.push(McpSearchHitLocation {
                 rank: item.rank,
-                path: zg_cli::output_path(&item.relative_path)
+                path: zg_app::output_path(&item.relative_path)
                     .display()
                     .to_string(),
                 entity_id: item.entity_id.clone(),
@@ -206,7 +206,7 @@ fn collect_hit_locations(reply: &ContextResult, use_excerpt_range: bool) -> Vec<
                 };
                 out.push(McpSearchHitLocation {
                     rank: item.rank,
-                    path: zg_cli::output_path(&item.relative_path)
+                    path: zg_app::output_path(&item.relative_path)
                         .display()
                         .to_string(),
                     entity_id: item.entity_id.clone(),
@@ -264,7 +264,7 @@ fn collect_extraction_warnings(reply: &ContextResult) -> Vec<String> {
     };
     let mut seen = std::collections::BTreeSet::new();
     for item in items {
-        let path = zg_cli::output_path(&item.relative_path)
+        let path = zg_app::output_path(&item.relative_path)
             .display()
             .to_string();
         if let ContentRange::Word {
@@ -273,11 +273,11 @@ fn collect_extraction_warnings(reply: &ContextResult) -> Vec<String> {
             ..
         } = &item.range
             && *completeness != WordPageCompleteness::Complete
-            && zg_cli::has_actionable_page_unavailable_reasons(unavailable_reasons)
+            && zg_app::has_actionable_page_unavailable_reasons(unavailable_reasons)
         {
             let msg = format!(
                 "{path}: page numbers unavailable/incomplete ({})",
-                zg_cli::format_unavailable_reasons(unavailable_reasons)
+                zg_app::format_unavailable_reasons(unavailable_reasons)
             );
             if seen.insert(msg.clone()) {
                 warnings.push(msg);
@@ -285,7 +285,10 @@ fn collect_extraction_warnings(reply: &ContextResult) -> Vec<String> {
         }
         for media in &item.media {
             if let MediaRenderStatus::Failed { reason } = &media.render_status {
-                let msg = format!("{path} [{}]: media render failed ({reason})", media.occurrence_id);
+                let msg = format!(
+                    "{path} [{}]: media render failed ({reason})",
+                    media.occurrence_id
+                );
                 if seen.insert(msg.clone()) {
                     warnings.push(msg);
                 }
@@ -351,15 +354,8 @@ pub(crate) fn format_search_result_with_overrides(
         color: ColorMode::Never,
         ..OutputOptions::default()
     };
-    write_context_with_options_media_plan_and_overrides(
-        &mut bytes,
-        reply,
-        output_opts,
-        false,
-        media_plan,
-        overrides,
-    )
-    .expect("writing search output to a byte buffer cannot fail");
+    write_mcp_context_with_media(&mut bytes, reply, output_opts, media_plan, overrides)
+        .expect("writing search output to a byte buffer cannot fail");
     String::from_utf8(bytes).expect("search output is UTF-8")
 }
 

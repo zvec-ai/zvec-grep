@@ -21,11 +21,12 @@ use zg_engine::{
     EngineError, ErrorSite, WorkspaceWatch, ZvecGrep,
     api::{
         context::{ContextOptions, ContextResult, options::RefreshPolicy},
+        definitions::{DefinitionOptions, DefinitionResult},
         index::{
             IndexOptions, IndexResult,
-            options::{ScanRulesUpdate, WorkspaceChange as IndexChange},
+            options::{ScanRules, ScanRulesUpdate, WorkspaceChange as IndexChange},
         },
-        info::{InfoOptions, InfoResult, result::IndexStatusSnapshot},
+        info::{DropResult, InfoOptions, InfoResult, result::IndexStatusSnapshot},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
 };
@@ -35,7 +36,7 @@ use zg_host_native::{
 
 use crate::job_scheduler::{
     IndexExecutor, IndexJobScheduler, IndexJobSnapshot, JobReason, JobState, SchedulerConfig,
-    SchedulerError, SchedulerSnapshot,
+    SchedulerError, SchedulerSnapshot, has_selection_update,
 };
 mod lifecycle;
 use lifecycle::{RuntimeActivity, RuntimeLifecycle};
@@ -45,7 +46,7 @@ use zg_transport_mcp::{
 };
 
 mod freshness;
-use freshness::{Freshness, SearchFreshness};
+use freshness::{Freshness, SearchFreshness, WatchSelection};
 
 #[derive(Clone)]
 pub(crate) struct WorkspaceRuntimeManager {
@@ -142,6 +143,13 @@ impl WorkspaceRuntime {
     }
 }
 
+enum RefreshMode {
+    Wait,
+    Background,
+    // The detached worker waits for admission but can use the caller's consent only once.
+    BackgroundRepair,
+}
+
 struct WatcherHandle {
     configured_job: Option<uuid::Uuid>,
     barrier: mpsc::Sender<oneshot::Sender<()>>,
@@ -151,16 +159,31 @@ struct WatcherHandle {
 }
 
 impl WatcherHandle {
-    async fn wait_for_pending_batches(&self) -> Result<(), EngineError> {
-        let (sender, receiver) = oneshot::channel();
-        self.barrier
-            .send(sender)
-            .await
-            .map_err(|_| EngineError::resource_closed("workspace watcher has stopped"))?;
-        receiver
-            .await
-            .map_err(|_| EngineError::resource_closed("workspace watcher barrier was interrupted"))
+    async fn close(self) -> Result<(), WorkspaceRuntimeError> {
+        self.cancellation.cancel();
+        let close_result = self.session.close().await;
+        let join_result = self.task.await;
+        close_result?;
+        join_result.map_err(|error| {
+            WorkspaceRuntimeError::Watcher(HostError::internal(format!(
+                "workspace watcher orchestration failed: {error}"
+            )))
+        })?;
+        Ok(())
     }
+}
+
+async fn wait_for_pending_batches(
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+) -> Result<(), EngineError> {
+    let (sender, receiver) = oneshot::channel();
+    barrier
+        .send(sender)
+        .await
+        .map_err(|_| EngineError::resource_closed("workspace watcher has stopped"))?;
+    receiver
+        .await
+        .map_err(|_| EngineError::resource_closed("workspace watcher barrier was interrupted"))
 }
 
 #[derive(Clone, Debug)]
@@ -239,7 +262,7 @@ impl IndexExecutor for ZvecGrepIndexExecutor {
         }
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         self.engine.drop_index(options).await
     }
 }
@@ -267,6 +290,18 @@ impl RuntimeWatcherFactory for EngineWatcherFactory {
             .await
             .map_err(|error| HostError::storage_failure("engine-file-selection", error.to_string()))
     }
+}
+
+/// Use the same effective refresh policy for consent and execution.
+pub(crate) fn normalize_query_refresh(request: &mut ContextOptions) -> RefreshPolicy {
+    let policy = request.refresh.unwrap_or(if request.auto_update {
+        RefreshPolicy::Background
+    } else {
+        RefreshPolicy::Off
+    });
+    request.auto_update = false;
+    request.refresh = Some(policy);
+    policy
 }
 
 impl WorkspaceRuntimeManager {
@@ -345,10 +380,11 @@ impl WorkspaceRuntimeManager {
             // A submitted background job outlives the request that created it.
             options.signal = None;
         }
+        options = zg_engine::workspace_location::prepare_index_request(options).await?;
         let canonical_root = canonical_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
         let runtime = self.runtime(canonical_root, &options)?;
-        let reconfigure = options.reset_paths || options.scan != ScanRulesUpdate::default();
+        let reconfigure = has_selection_update(&options);
         let template = index_template(&options);
         runtime.require_reconciliation();
         let target_revision = runtime.dirty_revision.load(Ordering::Acquire);
@@ -430,19 +466,68 @@ impl WorkspaceRuntimeManager {
     }
 
     /// Returns whether refresh work was scheduled or is already in flight.
-    async fn refresh_index(
+    async fn refresh_index_for_scan(
         &self,
         mut options: IndexOptions,
         wait: bool,
+        scan: Option<WatchSelection>,
     ) -> Result<bool, EngineError> {
         let root = canonical_root(options.root.as_deref())
             .map_err(WorkspaceRuntimeError::into_engine_error)?;
-        let runtime = self.runtime(root.clone(), &options)?;
-        let reporter = options.on_progress.take();
+        let runtime = self.runtime(root, &options)?;
+        options.expected_index_dir = lock(&runtime.index_template).expected_index_dir.clone();
+        zg_engine::workspace_location::prepare_index(&mut options)?;
+        if let Some(scan) = scan {
+            runtime.observe_scan_for_refresh(scan);
+        }
         if !wait {
             // A submitted background job outlives the request that created it.
             options.signal = None;
+            options.on_progress = None;
+            let mut state = lock(&runtime.freshness);
+            if state.background_scan_repair {
+                return Ok(true);
+            }
+            if state.pending_scan.is_some() && runtime.watcher_active.load(Ordering::Acquire) {
+                state.background_scan_repair = true;
+                drop(state);
+                let manager = self.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let result = manager
+                            .refresh_runtime(&runtime, &mut options, RefreshMode::BackgroundRepair)
+                            .await;
+                        let mut state = lock(&runtime.freshness);
+                        if let Err(error) = result {
+                            warn!(%error, root = %runtime.canonical_root.display(), "background watcher repair failed");
+                        } else if state.pending_scan.is_some() {
+                            continue;
+                        }
+                        state.background_scan_repair = false;
+                        break;
+                    }
+                });
+                return Ok(true);
+            }
         }
+        let mode = if wait {
+            RefreshMode::Wait
+        } else {
+            RefreshMode::Background
+        };
+        Box::pin(self.refresh_runtime(&runtime, &mut options, mode)).await
+    }
+
+    // Keep admission, draining, and completion in one sequence.
+    async fn refresh_runtime(
+        &self,
+        runtime: &RuntimeActivity,
+        options: &mut IndexOptions,
+        mode: RefreshMode,
+    ) -> Result<bool, EngineError> {
+        let root = &runtime.canonical_root;
+        let wait = !matches!(mode, RefreshMode::Background);
+        let reporter = options.on_progress.take();
         let mut scheduled = false;
         loop {
             let refresh = if wait {
@@ -454,17 +539,17 @@ impl WorkspaceRuntimeManager {
                 refresh
             };
             if !wait
-                && let Some(job) = self.job_for_root(&root)
+                && let Some(job) = self.job_for_root(root)
                 && matches!(job.state, JobState::Queued | JobState::Running)
             {
                 return Ok(true);
             }
-            self.ensure_watching(Arc::clone(&runtime))
+            self.ensure_watching(Arc::clone(runtime))
                 .await
                 .map_err(WorkspaceRuntimeError::into_engine_error)?;
-            self.flush_watcher(&runtime).await?;
+            self.flush_watcher(runtime).await?;
             if !wait
-                && let Some(job) = self.job_for_root(&root)
+                && let Some(job) = self.job_for_root(root)
                 && matches!(job.state, JobState::Queued | JobState::Running)
             {
                 return Ok(true);
@@ -472,7 +557,7 @@ impl WorkspaceRuntimeManager {
             // Apply proofs ourselves as well: completion callbacks can be scheduled
             // after scheduler waiters, and must not cause a duplicate reconciliation.
             if !runtime.settle_completed_jobs(&self.inner.scheduler)
-                || self.inner.scheduler.has_active_root(&root)
+                || self.inner.scheduler.has_active_root(root)
             {
                 if !wait {
                     return Ok(true);
@@ -482,7 +567,7 @@ impl WorkspaceRuntimeManager {
                 drop(refresh);
                 self.inner
                     .scheduler
-                    .wait_for_root_idle_with_progress(&root, reporter.clone())
+                    .wait_for_root_idle_with_progress(root, reporter.clone())
                     .await;
                 runtime
                     .settle_jobs(&self.inner.scheduler, reporter.clone())
@@ -499,6 +584,10 @@ impl WorkspaceRuntimeManager {
             let submitted = runtime
                 .submit_tracked(&self.inner.scheduler, options.clone(), JobReason::Watch)
                 .map_err(|error| WorkspaceRuntimeError::from(error).into_engine_error())?;
+            if matches!(mode, RefreshMode::BackgroundRepair) {
+                // Later recovery epochs belong to the watcher, even across worker retries.
+                *options = index_template(options);
+            }
             scheduled = true;
             {
                 let manager = self.clone();
@@ -554,7 +643,7 @@ impl WorkspaceRuntimeManager {
             .flush_pending()
             .await
             .map_err(map_host_error)?;
-        handle.wait_for_pending_batches().await
+        wait_for_pending_batches(&handle.barrier).await
     }
 
     /// Explicit inspection always reads disk. The runtime keeps the observation for cheap
@@ -581,12 +670,13 @@ impl WorkspaceRuntimeManager {
                 include_counts: false,
             })
             .await?;
-        let runtime = self.runtime(
+        let runtime = self.runtime_with_storage(
             metadata.root.clone(),
             &IndexOptions {
                 root: Some(metadata.root.clone()),
                 ..IndexOptions::default()
             },
+            Some(metadata.home.as_path()),
         )?;
         let _inspection = runtime.status_inspection.lock().await;
         let epoch = lock(&runtime.index_status).invalidate();
@@ -644,10 +734,11 @@ impl WorkspaceRuntimeManager {
     pub(crate) async fn drop_index(
         &self,
         mut options: InfoOptions,
-    ) -> Result<bool, WorkspaceRuntimeError> {
-        let canonical_root = canonical_root(options.root.as_deref())?;
+    ) -> Result<DropResult, WorkspaceRuntimeError> {
+        let canonical_root =
+            zg_engine::workspace_location::resolve_drop_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
-        let _activity = self.existing_activity(Some(&canonical_root))?;
+        let _activity = self.activity_for_root(&canonical_root)?;
         self.invalidate_status(&canonical_root);
         self.stop_watching(&canonical_root).await?;
         self.inner.scheduler.cancel_root(&canonical_root);
@@ -704,14 +795,72 @@ impl WorkspaceRuntimeManager {
         canonical_root: PathBuf,
         options: &IndexOptions,
     ) -> Result<RuntimeActivity, EngineError> {
+        self.runtime_with_storage(canonical_root, options, None)
+    }
+
+    fn runtime_with_storage(
+        &self,
+        canonical_root: PathBuf,
+        options: &IndexOptions,
+        inspected_storage: Option<&Path>,
+    ) -> Result<RuntimeActivity, EngineError> {
         let mut runtimes = lock(&self.inner.runtimes);
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(EngineError::resource_closed(
                 "workspace runtimes have been closed",
             ));
         }
+        let mut storage = match (options.expected_index_dir.as_deref(), inspected_storage) {
+            (Some(target), _) | (None, Some(target)) => target.to_path_buf(),
+            (None, None) => zg_engine::workspace_location::resolve(&canonical_root)?,
+        };
+        if let Some(old) = runtimes.get(&canonical_root) {
+            let previous = lock(&old.index_template).expected_index_dir.clone();
+            if previous
+                .as_ref()
+                .is_some_and(|previous| previous != &storage)
+                && options.expected_index_dir.is_none()
+                && inspected_storage.is_some()
+            {
+                match zg_engine::workspace_location::resolve(&canonical_root) {
+                    Ok(current) => storage = current,
+                    Err(error) => {
+                        if !zg_engine::workspace_location::is_unindexed_global_home(
+                            &canonical_root,
+                        )? {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            if previous
+                .as_ref()
+                .is_some_and(|previous| previous != &storage)
+            {
+                // An in-flight initial external build has not published its config.json
+                // mapping yet, so status callers without an explicit target see default storage.
+                let pending_unregistered = options.expected_index_dir.is_none()
+                    && self.inner.scheduler.has_active_root(&canonical_root)
+                    && !zg_engine::workspace_location::is_registered(&canonical_root)?;
+                if !pending_unregistered {
+                    if !old.can_relocate() || self.inner.scheduler.has_active_root(&canonical_root)
+                    {
+                        return Err(EngineError::resource_busy(
+                            "Workspace location changed while its runtime is active",
+                        ));
+                    }
+                    old.retire();
+                    let old = runtimes.remove(&canonical_root).expect("existing runtime");
+                    self.inner.scheduler.forget_root(&canonical_root);
+                    tokio::spawn(async move {
+                        let _ = Self::close_watcher(&old).await;
+                    });
+                }
+            }
+        }
         let runtime = runtimes.entry(canonical_root.clone()).or_insert_with(|| {
-            let template = index_template(options);
+            let mut template = index_template(options);
+            template.expected_index_dir = Some(storage);
             Arc::new(WorkspaceRuntime {
                 lifecycle: Mutex::new(RuntimeLifecycle::default()),
                 canonical_root,
@@ -739,6 +888,10 @@ impl WorkspaceRuntimeManager {
         root: Option<&Path>,
     ) -> Result<Option<RuntimeActivity>, EngineError> {
         let root = canonical_root(root).map_err(WorkspaceRuntimeError::into_engine_error)?;
+        self.activity_for_root(&root)
+    }
+
+    fn activity_for_root(&self, root: &Path) -> Result<Option<RuntimeActivity>, EngineError> {
         let runtimes = lock(&self.inner.runtimes);
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(EngineError::resource_closed(
@@ -748,9 +901,36 @@ impl WorkspaceRuntimeManager {
         // Queries may name a subdirectory or a symlink to an active workspace.
         Ok(runtimes
             .iter()
-            .filter(|(candidate, _)| root.starts_with(candidate))
+            .filter(|(candidate, runtime)| {
+                root.starts_with(candidate)
+                    && lock(&runtime.index_template)
+                        .expected_index_dir
+                        .as_ref()
+                        .is_none_or(|expected| {
+                            zg_engine::workspace_location::resolve(candidate)
+                                .as_ref()
+                                .ok()
+                                == Some(expected)
+                        })
+            })
             .max_by_key(|(candidate, _)| candidate.components().count())
             .and_then(|(_, runtime)| RuntimeActivity::begin(runtime, true)))
+    }
+
+    async fn wait_for_search_jobs(&self, request: &ContextOptions) -> Result<(), EngineError> {
+        let requested_root = canonical_root(request.root.as_deref())
+            .map_err(WorkspaceRuntimeError::into_engine_error)?;
+        let root = lock(&self.inner.runtimes)
+            .keys()
+            .filter(|root| requested_root.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .cloned()
+            .unwrap_or(requested_root);
+        self.inner
+            .scheduler
+            .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
+            .await;
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -765,36 +945,27 @@ impl WorkspaceRuntimeManager {
         }
         if request.rg {
             return Ok(DaemonContextReply {
-                result: engine.context(request).await?,
+                result: Box::pin(engine.context(request)).await?,
                 watcher_reconciled: false,
             });
         }
         let activity = self.existing_activity(request.root.as_deref())?;
-        let policy = if request.query.is_none()
-            && request.queries.is_empty()
-            && request.routes.is_empty()
-        {
-            // Preserve existing lock-admission tests that exercise wait handling without routes.
-            request.refresh.unwrap_or(if request.auto_update {
-                RefreshPolicy::Background
-            } else {
-                RefreshPolicy::Off
-            })
-        } else {
-            zg_engine::authorization::resolve_search_refresh_policy(
+        if request.is_pure_fts() {
+            let policy = zg_engine::authorization::resolve_search_refresh_policy(
                 &request,
                 RefreshPolicy::Background,
-            )?
-        };
-        request.auto_update = false;
-        request.refresh = Some(policy);
+            )?;
+            request.refresh = Some(policy);
+        }
+        let policy = normalize_query_refresh(&mut request);
         let options = IndexOptions {
             root: request.root.clone(),
             on_progress: request.on_progress.clone(),
             signal: request.signal.clone(),
+            configured_endpoints_only: request.configured_endpoints_only,
             allow_remote: request.allow_remote,
             allow_remote_media: request.allow_remote_media,
-            authorized_remote: request.authorized_remote.clone(),
+            authorized_remote: request.refresh_authorizations().to_vec(),
             embedding_concurrency: request.embedding_concurrency,
             lock_timeout_ms: request.lock_timeout_ms,
             runtime_device: request.device,
@@ -805,13 +976,17 @@ impl WorkspaceRuntimeManager {
             // Query first so our own refresh cannot lock out the current-index read.
             // A successful query also proves that this operation is not creating an index.
             let before = SearchFreshness::capture(activity.as_ref());
-            let mut reply = engine.context(request).await?;
+            let mut reply = Box::pin(engine.context(request)).await?;
             let mut options = options;
             options.root = Some(reply.root.clone());
             reply.background_refresh = Some(if policy == RefreshPolicy::Off {
                 "off".to_owned()
             } else {
-                match self.refresh_index(options, false).await {
+                let scan = reply
+                    .workspace_index
+                    .as_ref()
+                    .and_then(WatchSelection::from_read);
+                match self.refresh_index_for_scan(options, false, scan).await {
                     Ok(true) => "scheduled".to_owned(),
                     Ok(false) => "idle".to_owned(),
                     Err(error) => {
@@ -824,20 +999,11 @@ impl WorkspaceRuntimeManager {
             let after = SearchFreshness::after_read(result_activity.as_ref(), &reply);
             return Ok(self.finalize_search_reply(reply, before, after));
         }
-        let requested_root = canonical_root(request.root.as_deref())
-            .map_err(WorkspaceRuntimeError::into_engine_error)?;
-        let root = lock(&self.inner.runtimes)
-            .keys()
-            .filter(|root| requested_root.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .cloned()
-            .unwrap_or(requested_root);
-        let refresh_activity = wait_for_search_refresh(&request, async {
-            let info = wait_for_search_admission(&request, async {
-                self.inner
-                    .scheduler
-                    .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
-                    .await;
+        let prepared = request.prepare_for_refresh().await?;
+        let request = prepared.options();
+        let refresh_activity = wait_for_search_refresh(request, async {
+            let info = wait_for_search_admission(request, async {
+                self.wait_for_search_jobs(request).await?;
                 // Metadata admission also waits on writers outside this daemon.
                 engine
                     .info(InfoOptions {
@@ -855,17 +1021,22 @@ impl WorkspaceRuntimeManager {
                 // Preserve the engine's missing-index error without silently creating one.
                 return Ok(None);
             }
+            prepared.validate_refresh_targets(&info)?;
             let activity = self.runtime(info.root.clone(), &options)?;
             let mut options = options;
             options.root = Some(info.root);
-            self.refresh_index(options, true).await?;
+            let scan = info.workspace_index.map(|index| WatchSelection {
+                scan: Arc::new(index.scan),
+                images_enabled: index.image_embedding.is_some(),
+            });
+            self.refresh_index_for_scan(options, true, scan).await?;
             Ok(Some(activity))
         })
         .await?;
         // Resident Wait reconciles delivered watcher events. OS notifications
         // still in flight belong to a later refresh, not a second disk scan.
         let before = SearchFreshness::capture(refresh_activity.as_ref());
-        let mut reply = engine.context_after_refresh(request).await?;
+        let mut reply = Box::pin(engine.prepared_context_after_refresh(prepared)).await?;
         let after = SearchFreshness::after_read(refresh_activity.as_ref(), &reply);
         reply.background_refresh = Some("idle".to_owned());
         Ok(self.finalize_search_reply(reply, before, after))
@@ -964,14 +1135,10 @@ impl WorkspaceRuntimeManager {
         }
         let pending = lock(&runtime.pending_watcher_configuration).clone();
         let configured_job = pending.as_ref().map(|(id, _)| *id);
-        if let Some(handle) = watcher.as_ref()
-            && !handle.task.is_finished()
-            && (configured_job.is_none() || handle.configured_job == configured_job)
-        {
+        if !runtime.begin_watch_registration(watcher.as_ref(), configured_job) {
             lock(&runtime.pending_watcher_configuration).take();
             return Ok(());
         }
-        runtime.require_reconciliation();
         let cancellation = self.inner.shutdown.child_token();
         let watch = self
             .inner
@@ -989,38 +1156,46 @@ impl WorkspaceRuntimeManager {
             session.close().await?;
             return Ok(());
         }
+        let (barrier, barriers) = mpsc::channel(1);
+        let weak_runtime = Arc::downgrade(&runtime);
+        let mut batches = Box::pin(watch_loop(
+            Arc::downgrade(&self.inner),
+            weak_runtime.clone(),
+            Arc::clone(&session),
+            cancellation.clone(),
+            barriers,
+        ));
         // Prepare the new policy before retiring the current session. A failed
         // initialization leaves the previous watcher running.
-        if let Some(previous) = watcher.take() {
-            previous.cancellation.cancel();
-            if let Err(error) = previous.session.close().await {
-                warn!(%error, "previous watcher close failed during replacement");
+        let replacing = runtime.watcher_active.load(Ordering::Acquire);
+        if replacing
+            && let Err(error) =
+                initialize_replacement(session.as_ref(), &barrier, &mut batches).await
+        {
+            cancellation.cancel();
+            drop(batches);
+            if let Err(close_error) = session.close().await {
+                warn!(%close_error, "replacement watcher close failed");
             }
-            if let Err(error) = previous.task.await {
-                warn!(%error, "previous watcher task failed during replacement");
-            }
+            return Err(error);
         }
         if let Some((_, template)) = pending {
             *lock(&runtime.index_template) = template;
             lock(&runtime.pending_watcher_configuration).take();
         }
-        lock(&runtime.freshness).watch = Some(watch);
-        runtime.watcher_active.store(true, Ordering::Release);
-        let weak_inner = Arc::downgrade(&self.inner);
-        let weak_runtime = Arc::downgrade(&runtime);
-        let task_session = Arc::clone(&session);
+        runtime.install_watch(watch, watcher.as_ref());
         let task_cancellation = cancellation.clone();
-        let (barrier, barriers) = mpsc::channel(1);
         let task = tokio::spawn(async move {
-            watch_loop(
-                weak_inner,
-                weak_runtime,
-                task_session,
-                task_cancellation,
-                barriers,
-            )
-            .await;
+            batches.await;
+            if let Some(runtime) = weak_runtime.upgrade() {
+                // A retiring loop must not invalidate the successor's proof.
+                let mut state = lock(&runtime.freshness);
+                if !task_cancellation.is_cancelled() {
+                    runtime.watcher_stopped(&mut state);
+                }
+            }
         });
+        let previous = watcher.take();
         let handle = watcher.insert(WatcherHandle {
             configured_job,
             barrier,
@@ -1028,10 +1203,19 @@ impl WorkspaceRuntimeManager {
             session,
             task,
         });
-        // Cover the interval between indexing and installing a watcher, including
-        // first activation. A barrier ensures the daemon has queued the reconciliation.
-        handle.session.flush().await?;
-        handle.wait_for_pending_batches().await?;
+        if let Some(previous) = previous
+            && let Err(error) = previous.close().await
+        {
+            warn!(%error, "previous watcher close failed during replacement");
+        }
+        // On first activation the native session is the only source of background
+        // recovery. Keep its retry loop running even if the first flush fails.
+        if !replacing
+            && let Err(error) = reconcile_watcher(handle.session.as_ref(), &handle.barrier).await
+        {
+            lock(&runtime.freshness).watch = None;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1044,21 +1228,12 @@ impl WorkspaceRuntimeManager {
     }
 
     async fn close_watcher(runtime: &WorkspaceRuntime) -> Result<(), WorkspaceRuntimeError> {
-        let handle = runtime.watcher.lock().await.take();
-        let Some(handle) = handle else {
+        let mut watcher = runtime.watcher.lock().await;
+        let Some(handle) = watcher.take() else {
             return Ok(());
         };
-        handle.cancellation.cancel();
-        let close_result = handle.session.close().await;
-        let join_result = handle.task.await;
-        runtime.watcher_active.store(false, Ordering::Release);
-        close_result?;
-        join_result.map_err(|error| {
-            WorkspaceRuntimeError::Watcher(HostError::internal(format!(
-                "workspace watcher orchestration failed: {error}"
-            )))
-        })?;
-        Ok(())
+        runtime.watcher_stopped(&mut lock(&runtime.freshness));
+        handle.close().await
     }
 }
 
@@ -1067,6 +1242,32 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
     fn supports_background_indexing(&self) -> bool {
         true
     }
+
+    async fn query_authorizations(
+        &self,
+        mut request: ContextOptions,
+    ) -> Result<Vec<zg_engine::authorization::QueryAuthorization>, EngineError> {
+        if request.is_pure_fts() {
+            zg_engine::authorization::resolve_search_refresh_policy(
+                &request,
+                RefreshPolicy::Background,
+            )?;
+            return Ok(Vec::new());
+        }
+        if !request.rg && normalize_query_refresh(&mut request) == RefreshPolicy::Wait {
+            let start = tokio::time::Instant::now();
+            wait_for_search_refresh(
+                &request,
+                wait_for_search_admission(&request, self.wait_for_search_jobs(&request)),
+            )
+            .await?;
+            // The scheduler and writers in other processes share one admission budget.
+            let remaining = search_admission_timeout(&request).saturating_sub(start.elapsed());
+            request.lock_timeout_ms = Some(remaining.as_millis().try_into().unwrap_or(u64::MAX));
+        }
+        zg_engine::authorization::preflight_query(request).await
+    }
+
     async fn submit_index(
         &self,
         options: IndexOptions,
@@ -1096,6 +1297,18 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
         WorkspaceRuntimeManager::info(self, engine, options).await
     }
 
+    async fn find_definition(
+        &self,
+        engine: &ZvecGrep,
+        mut request: DefinitionOptions,
+    ) -> Result<DefinitionResult, EngineError> {
+        if request.signal.is_none() {
+            request.signal = Some(self.inner.shutdown.child_token());
+        }
+        let _activity = self.existing_activity(request.root.as_deref())?;
+        engine.find_definition(request).await
+    }
+
     async fn relationships(
         &self,
         engine: &ZvecGrep,
@@ -1117,7 +1330,7 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
         Ok(self.search_with_watcher(engine, request).await?.result)
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         WorkspaceRuntimeManager::drop_index(self, options)
             .await
             .map_err(WorkspaceRuntimeError::into_engine_error)
@@ -1249,13 +1462,16 @@ async fn wait_for_search_refresh<T>(
     }
 }
 
+fn search_admission_timeout(request: &ContextOptions) -> std::time::Duration {
+    std::time::Duration::from_millis(request.lock_timeout_ms.unwrap_or(30_000))
+}
+
 async fn wait_for_search_admission<T>(
     request: &ContextOptions,
     work: impl std::future::Future<Output = Result<T, EngineError>>,
 ) -> Result<T, EngineError> {
-    let timeout = std::time::Duration::from_millis(request.lock_timeout_ms.unwrap_or(30_000));
     let deadline = tokio::time::Instant::now()
-        .checked_add(timeout)
+        .checked_add(search_admission_timeout(request))
         .ok_or_else(|| EngineError::invalid_argument("workspace lock timeout is too large"))?;
     tokio::time::timeout_at(deadline, work)
         .await
@@ -1279,6 +1495,45 @@ impl Drop for RuntimeManagerInner {
     }
 }
 
+async fn reconcile_watcher(
+    session: &dyn WorkspaceWatchSessionPort,
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+) -> Result<(), WorkspaceRuntimeError> {
+    // Cover the interval between indexing and installing a watcher, including
+    // first activation. A barrier ensures the daemon has queued the reconciliation.
+    session.flush().await?;
+    wait_for_pending_batches(barrier).await?;
+    Ok(())
+}
+
+async fn initialize_replacement(
+    session: &dyn WorkspaceWatchSessionPort,
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+    batches: impl Future<Output = ()>,
+) -> Result<(), WorkspaceRuntimeError> {
+    let check_registration = || {
+        // Native registration may be retrying after creation or after a gap during flush.
+        if !session.registration_intact() {
+            return Err(HostError::storage_failure(
+                "workspace watcher",
+                "replacement watcher could not register the workspace",
+            )
+            .into());
+        }
+        Ok(())
+    };
+    check_registration()?;
+    // Drain the bounded stream during flush, but keep it scoped to this
+    // request until the replacement is ready to take over.
+    tokio::select! {
+        () = batches => Err(EngineError::resource_closed("workspace watcher stopped during registration").into()),
+        result = reconcile_watcher(session, barrier) => {
+            result?;
+            check_registration()
+        }
+    }
+}
+
 async fn watch_loop(
     weak_inner: Weak<RuntimeManagerInner>,
     weak_runtime: Weak<WorkspaceRuntime>,
@@ -1287,11 +1542,14 @@ async fn watch_loop(
     mut barriers: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
     let control = TaskControl::new(cancellation);
+    let mut initialized = false;
     loop {
         let changes = tokio::select! {
             biased;
+            () = control.cancellation.cancelled() => break,
             batch = session.next_changes(&control) => batch,
             Some(acknowledge) = barriers.recv() => {
+                initialized = true;
                 let _ = acknowledge.send(());
                 continue;
             }
@@ -1351,18 +1609,15 @@ async fn watch_loop(
                 return;
             };
             runtime.complete_job(&completed);
-            if completed.job.state != JobState::Succeeded {
+            // Batches before the first barrier belong to registration itself.
+            // A failed flush can emit a rescan; it must not retry itself in a loop.
+            if completed.job.state != JobState::Succeeded || !initialized {
                 return;
             }
             if let Err(error) = manager.ensure_watching(Arc::clone(&runtime)).await {
                 warn!(%error, "watch successor could not activate pending configuration");
             }
         });
-    }
-    if let Some(runtime) = weak_runtime.upgrade() {
-        runtime.require_reconciliation();
-        runtime.watcher_active.store(false, Ordering::Release);
-        lock(&runtime.freshness).watch = None;
     }
 }
 
@@ -1388,12 +1643,18 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     let mut template = options.clone();
     // Saved workspace settings are authoritative for subsequent watch jobs.
     // Configuration patches and one-operation controls must never be replayed.
+    template.index_dir = None;
     template.signal = None;
     template.lock_timeout_ms = None;
     template.on_progress = None;
     template.allow_remote = false;
     template.allow_remote_media = false;
+    // Watchers run unattended and can be activated by an MCP request after
+    // a status check has already created the workspace runtime.
+    template.configured_endpoints_only = true;
     template.authorized_remote.clear();
+    template.save_workspace_grant = false;
+    template.expected_key_destination = None;
     template.runtime_api_key = None;
     template.runtime_device = None;
     template.runtime_model_cache = None;
@@ -1410,6 +1671,9 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.fts = None;
     template.auto_code_filter = None;
     template.embedding = None;
+    template.text_embedding = None;
+    template.image_embedding = None;
+    template.image_indexing = None;
     template.embedding_default = None;
     template
 }
@@ -1499,7 +1763,7 @@ mod tests {
             IndexOptions, IndexResult,
             options::{ScanRules, WorkspaceChange as IndexChange},
         },
-        api::info::InfoOptions,
+        api::info::{DropResult, InfoOptions},
     };
     use zg_host_native::{
         AllowAllPaths, HostError, RootSpec, TaskControl, WatchRequest, WorkspaceChange,
@@ -1510,12 +1774,25 @@ mod tests {
 
     use super::WorkspaceRuntimeManager;
 
+    impl WorkspaceRuntimeManager {
+        async fn refresh_index(
+            &self,
+            options: IndexOptions,
+            wait: bool,
+        ) -> Result<bool, EngineError> {
+            self.refresh_index_for_scan(options, wait, None).await
+        }
+    }
+
     #[test]
     fn watch_template_does_not_replay_model_configuration() {
         use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
 
         let template = super::index_template(&IndexOptions {
             auto_code_filter: Some(false),
+            text_embedding: Some("default".into()),
+            image_embedding: Some("qwen/qwen3-vl-embedding".into()),
+            image_indexing: Some(zg_engine::api::index::options::ImageIndexing::Enabled),
             api_key: Some("one-operation-key".into()),
             endpoint: Some("https://example.test/embeddings".into()),
             device: Some(Device::Cpu),
@@ -1537,6 +1814,7 @@ mod tests {
             }),
             ..IndexOptions::default()
         });
+        assert!(template.configured_endpoints_only);
         assert!(template.runtime_api_key.is_none());
         assert!(template.runtime_device.is_none());
         assert!(template.runtime_model_cache.is_none());
@@ -1544,6 +1822,9 @@ mod tests {
         assert!(template.api_key.is_none());
         assert!(template.endpoint.is_none());
         assert!(template.embedding.is_none());
+        assert!(template.text_embedding.is_none());
+        assert!(template.image_embedding.is_none());
+        assert!(template.image_indexing.is_none());
         assert!(template.embedding_default.is_none());
         assert!(template.auto_code_filter.is_none());
         assert!(template.device.is_none());
@@ -1578,9 +1859,9 @@ mod tests {
             Ok(IndexResult::default())
         }
 
-        async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
+        async fn drop_index(&self, _options: InfoOptions) -> Result<DropResult, EngineError> {
             self.drops.fetch_add(1, Ordering::AcqRel);
-            Ok(true)
+            Ok(true.into())
         }
     }
 
@@ -1602,6 +1883,7 @@ mod tests {
             };
             let session = self.watch(&request, control).await?;
             Ok(super::WorkspaceWatch {
+                images_enabled: false,
                 session,
                 scan: ScanRules::default(),
             })
@@ -1915,6 +2197,7 @@ mod tests {
                 &engine,
                 ContextOptions {
                     root: Some(workspace.path().to_path_buf()),
+                    query: Some("orchard".into()),
                     refresh: Some(RefreshPolicy::Wait),
                     lock_timeout_ms: Some(25),
                     ..Default::default()
@@ -1962,7 +2245,18 @@ mod tests {
         .await
         .expect("background must return without a permit")
         .expect("scheduled");
-        jobs.recv().await.expect("refresh should start");
+        let refresh = jobs.recv().await.expect("refresh should start");
+        assert_eq!(
+            refresh.expected_index_dir,
+            Some(
+                workspace
+                    .path()
+                    .canonicalize()
+                    .expect("root")
+                    .join(".zvec-grep")
+            )
+        );
+        drop(refresh);
         assert_eq!(manager.snapshot().jobs.running, 1);
         executor.release.add_permits(1);
         manager
@@ -2015,6 +2309,7 @@ mod tests {
         let signal = tokio_util::sync::CancellationToken::new();
         let request = ContextOptions {
             root: Some(root.clone()),
+            query: Some("orchard".into()),
             refresh: Some(RefreshPolicy::Wait),
             signal: Some(signal.clone()),
             on_progress: Some(reporter),
@@ -2052,6 +2347,7 @@ mod tests {
                 &ZvecGrep::new(),
                 ContextOptions {
                     root: Some(root.clone()),
+                    query: Some("orchard".into()),
                     refresh: Some(RefreshPolicy::Wait),
                     lock_timeout_ms: Some(10),
                     ..ContextOptions::default()
@@ -2428,7 +2724,7 @@ mod tests {
             .await
             .expect("drop should complete");
 
-        assert!(removed);
+        assert!(removed.removed);
         assert_eq!(watchers.closes.load(Ordering::Acquire), 1);
         assert_eq!(executor.drops.load(Ordering::Acquire), 1);
         assert_eq!(manager.snapshot().active_runtimes, 0);
@@ -2525,7 +2821,10 @@ mod tests {
                     allow_remote: true,
                     allow_remote_media: true,
                     embedding_concurrency: Some(8),
+                    save_workspace_grant: true,
                     authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
+                        images: false,
+                        index_dir: None,
                         root: root.clone(),
                         workspace_roots: vec![root.clone()],
                         model: "qwen/text-embedding-v4".into(),
@@ -2573,15 +2872,13 @@ mod tests {
             assert!(watched.fts.is_none());
             assert_eq!(watched.embedding_concurrency, None);
             assert_eq!(watched.scan, ScanRulesUpdate::default());
-            assert_eq!(
-                watched.graph_indexing, None,
-                "the graph switch is a saved setting, never a replayed request"
-            );
+            assert_eq!(watched.graph_indexing, None);
             assert!(!watched.rebuild);
             assert!(!watched.reset_paths);
             assert!(!watched.allow_remote);
             assert!(!watched.allow_remote_media);
             assert!(watched.authorized_remote.is_empty());
+            assert!(!watched.save_workspace_grant);
             assert_eq!(
                 watched.changes,
                 vec![IndexChange::Upsert("changed.rs".into())]
@@ -2879,12 +3176,10 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn s02_r3_real_daemon_watcher_blocks_unauthorized_docx_image_and_formula_with_zero_image_uploads()
-    {
+     {
         use axum::{Json, Router, extract::State, routing::post};
         use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
-        use zg_engine::authorization::{
-            AuthorizationDataScope, grant, grant_with_scopes,
-        };
+        use zg_engine::authorization::{AuthorizationDataScope, grant_with_scopes};
 
         struct MockQwenCounters {
             text_inputs: AtomicUsize,
@@ -2915,12 +3210,8 @@ mod tests {
             State(counters): State<Arc<MockQwenCounters>>,
             Json(body): Json<serde_json::Value>,
         ) -> Json<serde_json::Value> {
-            let dim = usize::try_from(
-                body["parameters"]["dimension"]
-                    .as_u64()
-                    .unwrap_or(1024),
-            )
-            .unwrap_or(1024);
+            let dim = usize::try_from(body["parameters"]["dimension"].as_u64().unwrap_or(1024))
+                .unwrap_or(1024);
             let contents = body["input"]["contents"]
                 .as_array()
                 .cloned()
@@ -2942,6 +3233,24 @@ mod tests {
                 .collect();
             Json(serde_json::json!({ "output": { "embeddings": embeddings } }))
         }
+
+        // Watchers only use locally configured endpoints and credentials.
+        // Isolate the mock service from the user's config and other tests.
+        const CHILD: &str = "ZG_TEST_DOCX_WATCHER_HOME";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = tempdir().expect("home");
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "workspace_runtime::tests::s02_r3_real_daemon_watcher_blocks_unauthorized_docx_image_and_formula_with_zero_image_uploads", "--nocapture"])
+                .env(CHILD, home.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("ZVEC_GREP_HOME", home.path())
+                .env("ZVEC_GREP_API_KEY", "test-api-key")
+                .env_remove("ZVEC_GREP_ENDPOINT")
+                .status().expect("isolated watcher test");
+            assert!(status.success());
+            return;
+        };
 
         let counters = Arc::new(MockQwenCounters {
             text_inputs: AtomicUsize::new(0),
@@ -2977,8 +3286,22 @@ mod tests {
         std::fs::write(root.join("pure.docx"), &pure_docx).expect("write pure docx");
 
         let model_ref = "qwen/qwen3-vl-embedding";
+        let config = PathBuf::from(home).join(".zvec-grep");
+        std::fs::create_dir_all(&config).expect("config directory");
+        std::fs::write(
+            config.join("config.json"),
+            serde_json::json!({"version": 1, "models": { (model_ref): {"endpoint": endpoint} }})
+                .to_string(),
+        )
+        .expect("configure mock endpoint");
         // Persist a TEXT-ONLY workspace grant (NO `document_media`!).
-        grant(&root, Some(model_ref), Some(&endpoint)).expect("text-only grant");
+        grant_with_scopes(
+            &root,
+            Some(model_ref),
+            Some(&endpoint),
+            &[AuthorizationDataScope::TextCode],
+        )
+        .expect("text-only grant");
 
         let engine = Arc::new(zg_engine::ZvecGrep::new());
         let outcomes = Arc::new(Mutex::new(Vec::new()));
@@ -2992,11 +3315,8 @@ mod tests {
             watches: Mutex::new(Vec::new()),
             closes: Arc::new(AtomicUsize::new(0)),
         });
-        let manager = WorkspaceRuntimeManager::new(
-            executor,
-            watchers.clone(),
-            SchedulerConfig::default(),
-        );
+        let manager =
+            WorkspaceRuntimeManager::new(executor, watchers.clone(), SchedulerConfig::default());
 
         // Step 1: Initial manual index succeeds (even with one-time `allow_remote_media: true`,
         // which `index_template` MUST strip before the watcher starts!).
@@ -3162,6 +3482,142 @@ mod tests {
 
         manager.shutdown_all().await.expect("shutdown");
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn home_status_inspection_succeeds_with_centralized_storage() {
+        const CHILD: &str = "ZG_TEST_DAEMON_CENTRALIZED_HOME";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = tempdir().expect("home");
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            command
+                .args([
+                    "--exact",
+                    "workspace_runtime::tests::home_status_inspection_succeeds_with_centralized_storage",
+                    "--nocapture",
+                ])
+                .env(CHILD, home.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path());
+            for key in [
+                "ZVEC_GREP_MODE",
+                "ZVEC_GREP_EMBEDDING",
+                "ZVEC_GREP_DEVICE",
+                "ZVEC_GREP_API_KEY",
+                "ZVEC_GREP_ENDPOINT",
+                "ZVEC_GREP_MODEL_CACHE",
+            ] {
+                command.env_remove(key);
+            }
+            let output = command.output().expect("isolated daemon test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let home = PathBuf::from(home).canonicalize().expect("canonical home");
+        let project = home.join("projects/app");
+        let unrelated = home.join("work/unindexed");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::create_dir_all(&unrelated).expect("unrelated");
+        let storage = home.join(".zvec-grep/indexes/app");
+        let engine = Arc::new(zg_engine::ZvecGrep::new());
+        engine
+            .index(IndexOptions {
+                root: Some(project.clone()),
+                index_dir: Some(storage.clone()),
+                ..IndexOptions::default()
+            })
+            .await
+            .expect("centralized external index");
+
+        let manager = WorkspaceRuntimeManager::native(Arc::clone(&engine));
+        for dir in [&home, &unrelated] {
+            let info = manager
+                .info(
+                    &engine,
+                    InfoOptions {
+                        root: Some(dir.clone()),
+                        include_status: true,
+                        include_counts: false,
+                    },
+                )
+                .await
+                .expect("server status inspection under centralized HOME");
+            assert_eq!(
+                info.index_status(),
+                zg_engine::api::info::result::IndexStatus::Uninitialized
+            );
+        }
+
+        assert_stale_inspected_storage_rechecks_live_runtime(&manager, &home, &project, &storage);
+
+        manager.shutdown_all().await.expect("shutdown");
+        engine.close();
+    }
+
+    fn assert_stale_inspected_storage_rechecks_live_runtime(
+        manager: &WorkspaceRuntimeManager,
+        home: &Path,
+        project: &Path,
+        storage: &Path,
+    ) {
+        // A stale pre-registration metadata snapshot must reuse the live external runtime.
+        let live = manager
+            .runtime(
+                project.to_path_buf(),
+                &IndexOptions {
+                    root: Some(project.to_path_buf()),
+                    expected_index_dir: Some(storage.to_path_buf()),
+                    ..IndexOptions::default()
+                },
+            )
+            .expect("live external runtime");
+        let reused = manager
+            .runtime_with_storage(
+                project.to_path_buf(),
+                &IndexOptions {
+                    root: Some(project.to_path_buf()),
+                    ..IndexOptions::default()
+                },
+                Some(project.join(".zvec-grep").as_path()),
+            )
+            .expect("stale inspected snapshot rechecks current registration");
+        assert!(Arc::ptr_eq(&live, &reused));
+        assert_eq!(
+            super::lock(&reused.index_template)
+                .expected_index_dir
+                .as_deref(),
+            Some(storage)
+        );
+        drop(reused);
+        drop(live);
+
+        // When resolution fails for an unavailable registered external dir, propagate the error
+        // without retiring the live runtime based on a stale snapshot.
+        let offline = home.join(".zvec-grep/indexes/app-offline");
+        std::fs::rename(storage, &offline).expect("temporarily move external storage offline");
+        let err = manager
+            .runtime_with_storage(
+                project.to_path_buf(),
+                &IndexOptions {
+                    root: Some(project.to_path_buf()),
+                    ..IndexOptions::default()
+                },
+                Some(project.join(".zvec-grep").as_path()),
+            )
+            .err()
+            .expect("unavailable registered storage must not silently retire live runtime");
+        assert_eq!(err.code(), zg_engine::EngineError::NOT_FOUND);
+        assert!(
+            super::lock(&manager.inner.runtimes).contains_key(project),
+            "live runtime must remain registered when resolve fails"
+        );
+        std::fs::rename(&offline, storage).expect("restore external storage");
     }
 
     mod freshness;

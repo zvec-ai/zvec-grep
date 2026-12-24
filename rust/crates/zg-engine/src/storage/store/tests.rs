@@ -224,7 +224,7 @@ fn directory_and_filename_filters_match_both_retrieval_collections() {
                 .search_fts("orchard", 20, Some(&filter))
                 .expect("FTS"),
             storage
-                .search_vector("fixture/fixture-model", &[1.0, 0.0, 0.0], 20, Some(&filter))
+                .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 20, Some(&filter))
                 .expect("vector"),
         ] {
             let mut actual = hits.into_iter().map(|hit| hit.file_id).collect::<Vec<_>>();
@@ -241,7 +241,7 @@ fn directory_and_filename_filters_match_both_retrieval_collections() {
     };
     assert!(
         storage
-            .search_vector("fixture/fixture-model", &[1.0, 0.0, 0.0], 20, Some(&filter))
+            .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 20, Some(&filter))
             .expect("no stale vectors")
             .is_empty()
     );
@@ -249,7 +249,7 @@ fn directory_and_filename_filters_match_both_retrieval_collections() {
     let reader = open(directory.path(), true);
     assert!(
         reader
-            .search_vector("fixture/fixture-model", &[1.0, 0.0, 0.0], 20, Some(&filter))
+            .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 20, Some(&filter))
             .expect("reopened filter")
             .is_empty()
     );
@@ -514,7 +514,7 @@ fn stored_model_info_preserves_metadata_and_only_checks_index_fields() {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.to_owned(),
-        embeddings: vec![original.clone()],
+        indexes: vec![ContentIndex::text(original.clone())],
     })
     .expect("create index")
     .close()
@@ -524,15 +524,15 @@ fn stored_model_info_preserves_metadata_and_only_checks_index_fields() {
     let record: serde_json::Value = serde_json::from_slice(&persisted).expect("descriptor JSON");
     assert_eq!(
         record,
-        serde_json::json!({"path_encoding": "components", "embeddings": [original], "fts": crate::domain::FtsConfig::default()})
+        serde_json::json!({"path_encoding": "components", "indexes": [{"kind":"text","embedding": original}], "fts": crate::domain::FtsConfig::default()})
     );
     assert_eq!(
         read_json::<SchemaRecord>(&descriptor)
             .expect("read model info")
             .validate()
             .expect("valid model info")
-            .embeddings,
-        vec![original.clone()]
+            .indexes,
+        vec![ContentIndex::text(original.clone())]
     );
 
     let current = EmbeddingModelInfo::new(
@@ -554,7 +554,7 @@ fn stored_model_info_preserves_metadata_and_only_checks_index_fields() {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.to_owned(),
-        embeddings: vec![current.clone()],
+        indexes: vec![ContentIndex::text(current.clone())],
     })
     .expect("runtime metadata changes do not invalidate an index")
     .close()
@@ -577,7 +577,7 @@ fn stored_model_info_preserves_metadata_and_only_checks_index_fields() {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: home.to_owned(),
-            embeddings: vec![changed],
+            indexes: vec![ContentIndex::text(changed)],
         })
         .err()
         .expect("index fields must match");
@@ -601,14 +601,14 @@ fn rejects_corrupt_embedding_limits_before_opening_native_storage() {
     let path = directory.path();
     for field in ["maxBatchSize", "maxInputTokens", "maxImageBytes"] {
         let mut record = serde_json::to_value(SchemaRecord::new(
-            &[schema()],
+            &[ContentIndex::text(schema())],
             crate::domain::FtsConfig::default(),
         ))
         .expect("descriptor JSON");
         if field == "maxBatchSize" {
-            record["embeddings"][0]["model"][field] = serde_json::json!(0);
+            record["indexes"][0]["embedding"]["model"][field] = serde_json::json!(0);
         } else {
-            record["embeddings"][0][field] = serde_json::json!(0);
+            record["indexes"][0]["embedding"][field] = serde_json::json!(0);
         }
         fs::write(
             path.join("schema.json"),
@@ -624,7 +624,7 @@ fn rejects_corrupt_embedding_limits_before_opening_native_storage() {
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: directory.path().to_owned(),
-                embeddings: vec![schema()],
+                indexes: vec![ContentIndex::text(schema())],
             },
         ] {
             let error = IndexStore::open(options).err().expect("corrupt metadata");
@@ -650,7 +650,7 @@ fn initializes_schema_only_in_empty_storage() {
 
 #[test]
 fn rejects_existing_collections_without_schema_before_opening_them() {
-    for collection in ["files", "directories", "entities", "fragments_existing"] {
+    for collection in ["files", "directories", "entities", "text"] {
         let directory = tempfile::tempdir().expect("fixture directory");
         let path = directory.path();
         let collection_path = path.join(collection);
@@ -666,7 +666,7 @@ fn rejects_existing_collections_without_schema_before_opening_them() {
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: directory.path().to_owned(),
-                embeddings: vec![schema()],
+                indexes: vec![ContentIndex::text(schema())],
             },
         ] {
             let error = IndexStore::open(options)
@@ -695,7 +695,7 @@ fn open(path: &Path, read_only: bool) -> IndexStore {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: path.to_owned(),
-            embeddings: vec![schema()],
+            indexes: vec![ContentIndex::text(schema())],
         }
     };
     IndexStore::open(options).expect("open real zvec storage")
@@ -708,7 +708,7 @@ fn storage_requires_its_recorded_fts_configuration() {
         IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
             storage_path: root.path().to_owned(),
             graph_enabled: false,
-            embeddings: vec![schema()],
+            indexes: vec![ContentIndex::text(schema())],
             fts,
         })
     };
@@ -746,7 +746,7 @@ fn open_graph(path: &Path) -> IndexStore {
         fts: crate::domain::FtsConfig::default(),
         storage_path: path.to_owned(),
         graph_enabled: true,
-        embeddings: vec![schema()],
+        indexes: vec![ContentIndex::text(schema())],
     })
     .expect("open real zvec storage with a graph")
 }
@@ -796,6 +796,7 @@ fn fixture(
                 is_exported: false,
                 is_declaration: false,
                 is_conditional: false,
+                has_rust_path_override: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
@@ -863,7 +864,7 @@ fn persists_filters_and_replaces_complete_files() {
         );
     }
     let hits = storage
-        .search_vector("fixture/fixture-model", &[1.0, 0.0, 0.0], 10, Some(&filter))
+        .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, Some(&filter))
         .expect("filtered ANN");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].file_id, first.id());
@@ -872,7 +873,7 @@ fn persists_filters_and_replaces_complete_files() {
     assert_eq!(stored.file.snapshot(), first.snapshot());
     assert!(stored.file.index_status().is_indexed());
     let ranked = storage
-        .search_vector("fixture/fixture-model", &[1.0, 0.0, 0.0], 10, None)
+        .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, None)
         .expect("ranked ANN");
     assert_eq!(ranked.len(), 2);
     let loaded = storage
@@ -911,17 +912,15 @@ fn persists_filters_and_replaces_complete_files() {
         );
         assert!(
             storage
-                .search_vector(
-                    "fixture/fixture-model",
-                    &[1.0, 0.0, 0.0],
-                    10,
-                    Some(&rejected)
-                )
+                .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, Some(&rejected))
                 .expect("ANN exclusion")
                 .is_empty()
         );
     }
-    assert_eq!(loaded.entities[entry.entity.id()].entity, entry.entity);
+    assert_eq!(
+        loaded.entities[entry.entity.id()].entity,
+        entry.entity.search_projection()
+    );
     let empty = StorageSearchFilter {
         file_ids: Some(Vec::new()),
         ..StorageSearchFilter::default()
@@ -934,7 +933,7 @@ fn persists_filters_and_replaces_complete_files() {
     );
     assert!(
         storage
-            .search_vector("fixture/fixture-model", &[1.0, 0.0, 0.0], 10, Some(&empty))
+            .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, Some(&empty))
             .expect("empty filter")
             .is_empty()
     );
@@ -950,7 +949,7 @@ fn persists_filters_and_replaces_complete_files() {
     );
     assert!(
         storage
-            .search_vector("fixture/fixture-model", &entry.vector, 10, Some(&filter))
+            .search_vector(CollectionKind::Text, &entry.vector, 10, Some(&filter))
             .expect("old vector removed")
             .is_empty()
     );
@@ -980,7 +979,7 @@ fn persists_filters_and_replaces_complete_files() {
     );
     assert_eq!(
         reader
-            .search_vector("fixture/fixture-model", &[1.0, 0.0, 0.0], 10, None)
+            .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, None)
             .expect("reopened ANN")
             .len(),
         1
@@ -1134,7 +1133,7 @@ fn rejects_invalid_writes_without_poisoning_storage() {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: home.to_owned(),
-            embeddings: vec![incompatible],
+            indexes: vec![ContentIndex::text(incompatible)],
         })
         .is_err()
     );
@@ -1313,12 +1312,7 @@ fn writes_fragments_across_native_batch_boundaries() {
         entries.len()
     );
     let hits = storage
-        .search_vector(
-            "fixture/fixture-model",
-            &prototype.vector,
-            10,
-            Some(&filter),
-        )
+        .search_vector(CollectionKind::Text, &prototype.vector, 10, Some(&filter))
         .expect("last batch ANN");
     assert_eq!(hits.len(), 1);
     let loaded = storage
@@ -1339,12 +1333,7 @@ fn writes_fragments_across_native_batch_boundaries() {
     );
     assert!(
         storage
-            .search_vector(
-                "fixture/fixture-model",
-                &prototype.vector,
-                10,
-                Some(&filter)
-            )
+            .search_vector(CollectionKind::Text, &prototype.vector, 10, Some(&filter))
             .expect("no stale vector")
             .is_empty()
     );
@@ -1428,7 +1417,7 @@ fn directory_collection_preserves_membership_after_reopen_and_replacement() {
     reader.close().expect("close reader");
 }
 
-fn multi_model_schema() -> Vec<EmbeddingModelInfo> {
+fn multi_model_schema() -> Vec<ContentIndex> {
     let text = schema();
     let mut vision = schema();
     {
@@ -1441,7 +1430,13 @@ fn multi_model_schema() -> Vec<EmbeddingModelInfo> {
         metadata["dimension"] = serde_json::json!(2);
         vision = serde_json::from_value(metadata).expect("valid model metadata");
     }
-    vec![text, vision]
+    vec![
+        ContentIndex::text(text),
+        ContentIndex {
+            kind: CollectionKind::Image,
+            embedding: vision,
+        },
+    ]
 }
 
 fn open_multi_model(path: &Path) -> IndexStore {
@@ -1449,7 +1444,7 @@ fn open_multi_model(path: &Path) -> IndexStore {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: path.to_owned(),
-        embeddings: multi_model_schema(),
+        indexes: multi_model_schema(),
     })
     .expect("multi-model storage")
 }
@@ -1473,12 +1468,12 @@ fn multi_model_file(storage: &IndexStore) -> (FileRecord, Vec<FixtureEntity>) {
     (file, vec![text, image])
 }
 
-fn vector_index_completeness(storage: &IndexStore, model: &str) -> f32 {
+fn vector_index_completeness(storage: &IndexStore, kind: CollectionKind) -> f32 {
     storage
         .read(|state| {
             let stats = state
                 .fragments
-                .collection(model)?
+                .collection(kind)?
                 .stats()
                 .expect("native index statistics");
             assert_eq!(stats.indexes.len(), 1);
@@ -1534,7 +1529,7 @@ fn partial_optimization_is_retried_on_the_same_store_and_after_reopening() {
         writer.close().expect("flush without optimizing");
 
         let writer = open(home.path(), false);
-        assert!(vector_index_completeness(&writer, "fixture/fixture-model") < 1.0);
+        assert!(vector_index_completeness(&writer, CollectionKind::Text) < 1.0);
         let error = writer
             .finalize_writes_with(|state| {
                 optimize_collections([
@@ -1550,7 +1545,7 @@ fn partial_optimization_is_retried_on_the_same_store_and_after_reopening() {
             })
             .expect_err("one collection failed");
         assert!(error.message().contains("injected"));
-        assert!(vector_index_completeness(&writer, "fixture/fixture-model") >= 1.0);
+        assert!(vector_index_completeness(&writer, CollectionKind::Text) >= 1.0);
 
         let writer = if reopen {
             writer.close().expect("close after partial failure");
@@ -1597,7 +1592,7 @@ fn finalization_builds_every_model_index_in_reopened_flush_only_storage() {
 
     let writer = open_multi_model(home.path());
     for entry in &entries {
-        assert!(vector_index_completeness(&writer, &entry.model) < 1.0);
+        assert!(vector_index_completeness(&writer, entry.entity.content().collection()) < 1.0);
     }
     writer.finalize_writes().expect("finish existing indexes");
     writer.finalize_writes().expect("unchanged finalization");
@@ -1605,14 +1600,14 @@ fn finalization_builds_every_model_index_in_reopened_flush_only_storage() {
 
     let reader = open(home.path(), true);
     for entry in &entries {
-        assert!(vector_index_completeness(&reader, &entry.model) >= 1.0);
+        assert!(vector_index_completeness(&reader, entry.entity.content().collection()) >= 1.0);
         let hits = reader
-            .search_vector(&entry.model, &entry.vector, 10, None)
+            .search_vector(entry.entity.content().collection(), &entry.vector, 10, None)
             .expect("optimized model retrieval");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].document_id, entry.entity.fragments()[0].id.as_str());
     }
-    assert_eq!(reader.search_fts("name", 10, None).expect("FTS").len(), 2);
+    assert_eq!(reader.search_fts("name", 10, None).expect("FTS").len(), 1);
     reader.close().expect("close reader");
 }
 
@@ -1638,7 +1633,7 @@ fn finalization_preserves_replacements_and_deletions_after_reopen() {
     writer.close().expect("close writer");
 
     let reader = open(home.path(), true);
-    assert!(vector_index_completeness(&reader, "fixture/fixture-model") >= 1.0);
+    assert!(vector_index_completeness(&reader, CollectionKind::Text) >= 1.0);
     for removed in ["orchard", "vineyard"] {
         assert!(
             reader
@@ -1653,7 +1648,7 @@ fn finalization_preserves_replacements_and_deletions_after_reopen() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].file_id, first.id());
     let vectors = reader
-        .search_vector("fixture/fixture-model", &[0.0, 0.0, 1.0], 10, None)
+        .search_vector(CollectionKind::Text, &[0.0, 0.0, 1.0], 10, None)
         .expect("replacement vector");
     assert_eq!(vectors.len(), 1);
     assert_eq!(vectors[0].document_id, hits[0].document_id);
@@ -1661,7 +1656,7 @@ fn finalization_preserves_replacements_and_deletions_after_reopen() {
 }
 
 #[test]
-fn model_tables_partition_fragments_and_failed_files_clear_every_partition() {
+fn collection_kinds_partition_fragments_and_failed_files_clear_every_partition() {
     let home = tempfile::tempdir().expect("workspace");
     let writer = open_multi_model(home.path());
     let (file, entries) = multi_model_file(&writer);
@@ -1678,28 +1673,21 @@ fn model_tables_partition_fragments_and_failed_files_clear_every_partition() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     collections.sort();
-    let mut expected = vec![
-        "directories".to_owned(),
-        "files".to_owned(),
-        "entities".to_owned(),
-        "fragments_438e".to_owned(),
-        "fragments_d020".to_owned(),
-    ];
-    expected.sort();
     assert_eq!(
-        collections, expected,
-        "three canonical collections and one per model, without a graph directory"
+        collections,
+        ["directories", "entities", "files", "image", "text"],
+        "three canonical collections and two retrieval collections"
     );
 
     let reader = open(home.path(), true);
     for (model, vector, id) in [
         (
-            "fixture/fixture-model",
+            CollectionKind::Text,
             vec![1.0, 0.0, 0.0],
             entries[0].entity.fragments()[0].id.as_str(),
         ),
         (
-            "fixture/vision",
+            CollectionKind::Image,
             vec![0.0, 1.0],
             entries[1].entity.fragments()[0].id.as_str(),
         ),
@@ -1711,21 +1699,30 @@ fn model_tables_partition_fragments_and_failed_files_clear_every_partition() {
         assert_eq!(hits[0].document_id, id);
         let loaded = reader.load_search_hits(&hits).expect("canonical fragment");
         assert_eq!(loaded.fragments[id].id.as_str(), id);
+        if model == CollectionKind::Image {
+            assert_eq!(
+                loaded.entities[&hits[0].entity_id].entity.content(),
+                entries[1].entity.search_projection().content()
+            );
+        }
     }
     assert!(
         reader
-            .search_vector("fixture/unknown", &[1.0, 0.0], 10, None)
+            .search_vector(CollectionKind::Text, &[1.0, 0.0], 10, None)
             .is_err()
     );
     assert!(
         reader
-            .search_vector("fixture/vision", &[1.0, 0.0, 0.0], 10, None)
+            .search_vector(CollectionKind::Image, &[1.0, 0.0, 0.0], 10, None)
             .is_err()
     );
-    // Indexed owner metadata is searchable in both disjoint partitions.
-    let hits = reader.search_fts("name", 10, None).expect("all-table FTS");
-    assert_eq!(hits.len(), 2);
-    assert_ne!(hits[0].document_id, hits[1].document_id);
+    // Image metadata must never enter the shared text corpus.
+    let hits = reader.search_fts("name", 10, None).expect("text FTS");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].document_id,
+        entries[0].entity.fragments()[0].id.as_str()
+    );
     reader.close().expect("close reader");
 
     let writer = open_multi_model(home.path());
@@ -1745,7 +1742,7 @@ fn model_tables_partition_fragments_and_failed_files_clear_every_partition() {
     for entry in &entries {
         assert!(
             writer
-                .search_vector(&entry.model, &entry.vector, 10, None)
+                .search_vector(entry.entity.content().collection(), &entry.vector, 10, None)
                 .expect("no vector remnants")
                 .is_empty()
         );
@@ -1761,30 +1758,19 @@ fn model_tables_partition_fragments_and_failed_files_clear_every_partition() {
 }
 
 #[test]
-fn colliding_model_collection_names_are_rejected_before_opening_storage() {
+fn duplicate_collection_kinds_are_rejected_before_opening_storage() {
     let home = tempfile::tempdir().expect("workspace");
-    let embeddings = ["model-188", "model-215"]
-        .into_iter()
-        .map(|name| {
-            let mut metadata = serde_json::to_value(schema()).expect("model metadata");
-            metadata["model"]["name"] = serde_json::json!(name);
-            serde_json::from_value(metadata).expect("valid model metadata")
-        })
-        .collect::<Vec<_>>();
+    let indexes = vec![ContentIndex::text(schema()), ContentIndex::text(schema())];
     let error = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.path().to_owned(),
-        embeddings: embeddings.clone(),
+        indexes: indexes.clone(),
     })
     .err()
     .expect("colliding collection names");
     assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
-    assert!(
-        error
-            .message()
-            .contains("share index collection fragments_ccb7")
-    );
+    assert!(error.message().contains("duplicate text collection"));
     assert_eq!(
         fs::read_dir(home.path())
             .expect("untouched storage")
@@ -1795,7 +1781,7 @@ fn colliding_model_collection_names_are_rejected_before_opening_storage() {
     fs::write(
         home.path().join("schema.json"),
         serde_json::to_vec(&SchemaRecord::new(
-            &embeddings,
+            &indexes,
             crate::domain::FtsConfig::default(),
         ))
         .expect("descriptor JSON"),
@@ -1808,12 +1794,8 @@ fn colliding_model_collection_names_are_rejected_before_opening_storage() {
     .err()
     .expect("stored collection names also require validation");
     assert_eq!(error.code(), EngineError::STORAGE_FAILURE);
-    assert!(
-        error
-            .message()
-            .contains("share index collection fragments_ccb7")
-    );
-    assert!(!home.path().join("fragments_ccb7").exists());
+    assert!(error.message().contains("duplicate text collection"));
+    assert!(!home.path().join("text").exists());
 }
 
 #[test]
@@ -1828,18 +1810,21 @@ fn model_set_changes_require_rebuild_and_order_does_not() {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.path().to_owned(),
-        embeddings: reversed,
+        indexes: reversed,
     })
     .expect("same models in different order")
     .close()
     .expect("close");
-    for embeddings in [vec![schema()], vec![schema(), schema()]] {
+    for indexes in [
+        vec![ContentIndex::text(schema())],
+        vec![ContentIndex::text(schema()), ContentIndex::text(schema())],
+    ] {
         assert!(
             IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: home.path().to_owned(),
-                embeddings,
+                indexes,
             })
             .is_err()
         );
@@ -1913,7 +1898,10 @@ fn relocated_storage_preserves_identity_and_updates_only_the_snapshot() {
         .expect("directory query");
     assert_eq!(hits.len(), 1);
     let stored = writer.load_search_hits(&hits).expect("entity");
-    assert_eq!(stored.entities[entry.entity.id()].entity, entry.entity);
+    assert_eq!(
+        stored.entities[entry.entity.id()].entity,
+        entry.entity.search_projection()
+    );
     let mut refreshed = stored.entities[entry.entity.id()].file.clone();
     refreshed
         .set_snapshot(FileSnapshot {
@@ -1926,7 +1914,10 @@ fn relocated_storage_preserves_identity_and_updates_only_the_snapshot() {
         .expect("refresh timestamp");
     let updated = writer.load_search_hits(&hits).expect("preserved entity");
     assert_eq!(updated.entities[entry.entity.id()].file, refreshed);
-    assert_eq!(updated.entities[entry.entity.id()].entity, entry.entity);
+    assert_eq!(
+        updated.entities[entry.entity.id()].entity,
+        entry.entity.search_projection()
+    );
     assert_eq!(
         writer.list_file_attributes().expect("attributes")[0].modified_epoch_ms,
         Some(123_456)
@@ -1980,7 +1971,7 @@ fn native_path_schema_requires_rebuild_without_mutating_collections() {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: root.path().to_owned(),
-            embeddings: vec![schema()],
+            indexes: vec![ContentIndex::text(schema())],
         },
     ] {
         let error = IndexStore::open(options)
@@ -2011,7 +2002,7 @@ fn missing_or_malformed_collections_are_not_recreated() {
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: root.path().to_owned(),
-                embeddings: vec![schema()],
+                indexes: vec![ContentIndex::text(schema())],
             },
         ] {
             let error = IndexStore::open(options)
@@ -2058,7 +2049,7 @@ fn critical_storage_symlinks_are_rejected_before_opening_the_target() {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: index,
-            embeddings: vec![schema()],
+            indexes: vec![ContentIndex::text(schema())],
         })
         .err()
         .expect("reject storage alias");
@@ -2111,6 +2102,7 @@ fn index_code_file(
             is_exported: true,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -2473,7 +2465,7 @@ fn resolver_returns_an_empty_sweep_when_the_workspace_has_no_graph() {
         fts: crate::domain::FtsConfig::default(),
         storage_path: home.path().to_owned(),
         graph_enabled: false,
-        embeddings: vec![schema()],
+        indexes: vec![ContentIndex::text(schema())],
     })
     .expect("open graph-free storage");
     let sweep = resolve_pending(&storage, None, None)

@@ -24,10 +24,10 @@ use zg_ooxml::{WordBlock, WordFormulaBlock, WordMediaAnchor, WordParagraph};
 
 use crate::EngineError;
 use crate::domain::{
-    Content, EntityMetadata, EntitySourceMap, LocalPageLocation, MediaEntityRef,
-    MediaOccurrence, MediaRenderStatus, Range, WordAttachedMedia, WordEntityHyperlink,
-    WordFieldOrigin, WordLocationPart, WordMediaKind, WordMetadata, WordNoteCitation, WordRange,
-    WordSourceMap, WordSourcePart, WordTableCellMeta, WordTableMeta, WordUnitKind,
+    Content, EntityMetadata, EntitySourceMap, LocalPageLocation, MediaEntityRef, MediaOccurrence,
+    MediaRenderStatus, Range, WordAttachedMedia, WordEntityHyperlink, WordFieldOrigin,
+    WordLocationPart, WordMediaKind, WordMetadata, WordNoteCitation, WordRange, WordSourceMap,
+    WordSourcePart, WordTableCellMeta, WordTableMeta, WordUnitKind,
 };
 use crate::extraction::chunking::text_fragments;
 use crate::extraction::sectioning::{Heading, split_sections};
@@ -43,9 +43,9 @@ pub(crate) use paginator::{
     WordPaginationResult, WordPaginatorPort, align_document_with_page_texts,
     align_document_with_page_texts_and_media_proof,
 };
-pub(crate) use service::{WordExtractionPort, WordExtractionService, WordPreparedSource};
 #[cfg(test)]
 pub(crate) use service::WordPrepareOutcome;
+pub(crate) use service::{WordExtractionPort, WordExtractionService, WordPreparedSource};
 
 const DEFAULT_WORD_CHUNK_CHARS: usize = 3_600;
 const DEFAULT_WORD_CHUNK_OVERLAP_CHARS: usize = 540;
@@ -219,11 +219,12 @@ pub(crate) fn extract(
                 }
                 claimed_occs[occ_idx] = true;
                 let pos_occ = &mut assembled.occurrences[occ_idx];
-                let local_off = off.saturating_sub(trimmed_span.start).min(section_text.len());
+                let local_off = off
+                    .saturating_sub(trimmed_span.start)
+                    .min(section_text.len());
                 let ctx_span =
                     focused_context_span_indexed(&section_text, &section_para_spans, local_off);
-                if !ctx_span.is_empty()
-                    && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
+                if !ctx_span.is_empty() && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
                 {
                     pos_occ.occurrence.context_span_refs.push(ctx_span);
                 }
@@ -267,7 +268,9 @@ pub(crate) fn extract(
             let section_note_citations: Vec<WordNoteCitation> = assembled
                 .note_citations
                 .iter()
-                .filter(|c| c.byte_offset >= trimmed_span.start && c.byte_offset <= trimmed_span.end)
+                .filter(|c| {
+                    c.byte_offset >= trimmed_span.start && c.byte_offset <= trimmed_span.end
+                })
                 .map(|c| {
                     note_citing_section
                         .entry((c.is_endnote, c.note_id))
@@ -382,8 +385,7 @@ pub(crate) fn extract(
                     &note_para_spans,
                     local_off.unwrap_or(0),
                 );
-                if !ctx_span.is_empty()
-                    && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
+                if !ctx_span.is_empty() && !pos_occ.occurrence.context_span_refs.contains(&ctx_span)
                 {
                     pos_occ.occurrence.context_span_refs.push(ctx_span);
                 }
@@ -574,11 +576,13 @@ fn emit_text_media_proxy(
         WordMediaKind::Formula => WordFieldOrigin::FormulaLinear,
         WordMediaKind::Image => WordFieldOrigin::AltText,
     };
-    let word_loc = occ.location.as_word().cloned().unwrap_or(
-        LocalPageLocation::Unavailable {
+    let word_loc = occ
+        .location
+        .as_word()
+        .cloned()
+        .unwrap_or(LocalPageLocation::Unavailable {
             reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
-        },
-    );
+        });
     let part = WordSourcePart {
         range: 0..proxy_text.len(),
         block_id: *unit_ordinal + 1,
@@ -677,11 +681,13 @@ fn to_attached_media(
         caption: occ.caption.clone(),
         formula_linear: occ.formula_linear.clone(),
         formula_label: occ.formula_label.clone(),
-        location: occ.location.as_word().cloned().unwrap_or(
-            LocalPageLocation::Unavailable {
+        location: occ
+            .location
+            .as_word()
+            .cloned()
+            .unwrap_or(LocalPageLocation::Unavailable {
                 reason: crate::domain::WordPageUnavailableReason::LocalAlignmentFailed,
-            },
-        ),
+            }),
         render_status: occ.render_status.clone(),
         projection_status: occ.projection_status.clone(),
         anchor_byte_offset,
@@ -718,7 +724,12 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
             seen_blob_shas: &mut seen_blob_shas,
             block_cursor: &mut block_cursor,
         };
-        visit_top_blocks(&source.document.blocks, false, WordFieldOrigin::Body, &mut ctx);
+        visit_top_blocks(
+            &source.document.blocks,
+            false,
+            WordFieldOrigin::Body,
+            &mut ctx,
+        );
     }
 
     // Assemble each footnote and endnote into its own buffer (consuming block IDs in exact
@@ -859,14 +870,7 @@ fn visit_top_blocks(
                 let loc = ctx.source.pagination.location_for_block(bid);
 
                 let nearby_caption = detect_adjacent_caption(blocks, idx);
-                let emit_info = emit_paragraph(
-                    p,
-                    bid,
-                    &loc,
-                    in_subcontainer,
-                    default_origin,
-                    ctx,
-                );
+                let emit_info = emit_paragraph(p, bid, &loc, in_subcontainer, default_origin, ctx);
 
                 // Register visible non-hidden embedded image occurrences at their EXACT
                 // adjusted paragraph byte offset (D16).
@@ -875,12 +879,7 @@ fn visit_top_blocks(
                         continue;
                     }
                     let anchor_offset = emit_info.anchor_offset(anchor.para_byte_offset);
-                    register_image_anchor(
-                        anchor,
-                        anchor_offset,
-                        nearby_caption.as_deref(),
-                        ctx,
-                    );
+                    register_image_anchor(anchor, anchor_offset, nearby_caption.as_deref(), ctx);
                 }
             }
             WordBlock::Table(table) => {
@@ -1583,7 +1582,8 @@ fn collect_cell_segments(
                             .para_byte_offset
                             .saturating_sub(leading_trim)
                             .min(trimmed.len());
-                    out.media.push((anchor.clone(), rel, nearby_caption.clone()));
+                    out.media
+                        .push((anchor.clone(), rel, nearby_caption.clone()));
                 }
             }
             WordBlock::Table(nested) => {
@@ -1615,7 +1615,8 @@ fn collect_cell_segments(
                                 text: "; ".to_owned(),
                                 block_id: 0,
                                 location: LocalPageLocation::Unavailable {
-                                    reason: crate::domain::WordPageUnavailableReason::NoTextEvidence,
+                                    reason:
+                                        crate::domain::WordPageUnavailableReason::NoTextEvidence,
                                 },
                                 is_space: true,
                             });
@@ -1691,7 +1692,10 @@ fn register_image_anchor(
     nearby_caption: Option<&str>,
     ctx: &mut AssembleCtx<'_, '_>,
 ) {
-    let location = ctx.source.pagination.location_for_media(&anchor.occurrence_id);
+    let location = ctx
+        .source
+        .pagination
+        .location_for_media(&anchor.occurrence_id);
     let (blob_sha256, mime, width, height, byte_size, render_status) =
         match ctx.source.normalized_images.get(&anchor.part_path) {
             Some(Ok(img)) => {
@@ -1732,7 +1736,9 @@ fn register_image_anchor(
     if (anchor.decorative
         || matches!(
             ctx.source.normalized_images.get(&anchor.part_path),
-            Some(Err(zg_ooxml::media::ImageSkipReason::DecorativeSpacer { .. }))
+            Some(Err(
+                zg_ooxml::media::ImageSkipReason::DecorativeSpacer { .. }
+            ))
         ))
         && anchor.alt_text.is_none()
         && anchor.title.is_none()
@@ -1772,7 +1778,10 @@ fn register_formula_occurrence(
     doc_byte_offset: Option<usize>,
     ctx: &mut AssembleCtx<'_, '_>,
 ) {
-    let location = ctx.source.pagination.location_for_media(&formula.occurrence_id);
+    let location = ctx
+        .source
+        .pagination
+        .location_for_media(&formula.occurrence_id);
     let (blob_sha256, mime, width, height, byte_size, render_status) =
         match ctx.source.rendered_formulas.get(&formula.occurrence_id) {
             Some(Ok(png)) => {
@@ -2035,7 +2044,9 @@ fn resolve_entity_location(
     });
     let first_non_heading = non_heading_origins.next();
     let all_table_cells = first_non_heading == Some(WordFieldOrigin::TableCell)
-        && non_heading_origins.clone().all(|o| o == WordFieldOrigin::TableCell);
+        && non_heading_origins
+            .clone()
+            .all(|o| o == WordFieldOrigin::TableCell);
     let all_textbox = first_non_heading == Some(WordFieldOrigin::TextBox)
         && non_heading_origins.all(|o| o == WordFieldOrigin::TextBox);
 
@@ -2064,7 +2075,12 @@ fn resolve_entity_location(
     let body_para_range = para_locs
         .iter()
         .filter(|pl| pl.doc_span.end > span.start && pl.doc_span.start < span.end)
-        .filter_map(|pl| Some((pl.body_para_start?, pl.body_para_end.or(pl.body_para_start)?)))
+        .filter_map(|pl| {
+            Some((
+                pl.body_para_start?,
+                pl.body_para_end.or(pl.body_para_start)?,
+            ))
+        })
         .fold(None, |acc: Option<(u32, u32)>, (s, e)| match acc {
             Some((lo, hi)) => Some((lo.min(s), hi.max(e))),
             None => Some((s, e)),
@@ -2360,8 +2376,8 @@ fn make_byte_fragment(
     if end <= start {
         return None;
     }
-    let br = crate::domain::ByteRange::new(u64::try_from(start).ok()?, u64::try_from(end).ok()?)
-        .ok()?;
+    let br =
+        crate::domain::ByteRange::new(u64::try_from(start).ok()?, u64::try_from(end).ok()?).ok()?;
     Some(ExtractedFragment {
         range: Range::Byte(br),
         field_origin: None,
@@ -2371,7 +2387,9 @@ fn make_byte_fragment(
 
 fn single_verified_page_at(source_map: &WordSourceMap, byte_offset: usize) -> Option<u32> {
     // D27: `source_map.parts` are strictly sorted by range -> O(log K) lookup instead of linear scan!
-    let idx = source_map.parts.partition_point(|p| p.range.end <= byte_offset);
+    let idx = source_map
+        .parts
+        .partition_point(|p| p.range.end <= byte_offset);
     let part = source_map.parts.get(idx)?;
     if part.range.start <= byte_offset && byte_offset < part.range.end {
         match &part.location {
@@ -2558,7 +2576,9 @@ fn chunk_table_segment(
             table_span,
             content_max,
             0,
-            cross_entity_header.then_some(()).and(bounded_header_prefix.as_deref()),
+            cross_entity_header
+                .then_some(())
+                .and(bounded_header_prefix.as_deref()),
             out,
         );
         return;
@@ -2670,8 +2690,7 @@ fn emit_single_table_row(
     out: &mut Vec<ExtractedFragment>,
 ) {
     if utf16_len(&section_text[row_start..row_end]) <= content_max {
-        if let Some(frag) =
-            make_byte_fragment(row_start, row_end, vector_prefix.map(str::to_owned))
+        if let Some(frag) = make_byte_fragment(row_start, row_end, vector_prefix.map(str::to_owned))
         {
             out.push(frag);
         }
@@ -2771,14 +2790,7 @@ fn emit_oversized_table_cell(
     }
 
     if cell_paras.len() <= 1 {
-        push_fallback_text_fragments(
-            section_text,
-            cell_span,
-            content_max,
-            0,
-            vector_prefix,
-            out,
-        );
+        push_fallback_text_fragments(section_text, cell_span, content_max, 0, vector_prefix, out);
         return;
     }
 
@@ -2851,7 +2863,9 @@ fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError>
     // models cannot blow up Word retrieval chunks past the designed target size!
     let max_chars = options
         .max_chunk_chars
-        .map_or(DEFAULT_WORD_CHUNK_CHARS, |m| m.min(DEFAULT_WORD_CHUNK_CHARS));
+        .map_or(DEFAULT_WORD_CHUNK_CHARS, |m| {
+            m.min(DEFAULT_WORD_CHUNK_CHARS)
+        });
     if max_chars == 0 {
         return Err(EngineError::invalid_argument(
             "Word extractor requires a positive integer chunk size",

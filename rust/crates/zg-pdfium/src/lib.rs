@@ -1,6 +1,7 @@
 //! Safe raster allocation and packaged-library loading for `LiteParse`'s `PDFium`.
 
-use liteparse_pdfium::{Bitmap, Page, PdfiumError};
+pub use liteparse_pdfium::PdfiumError;
+use liteparse_pdfium::{Bitmap, Page};
 mod runtime;
 pub use runtime::acquire;
 

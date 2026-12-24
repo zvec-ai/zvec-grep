@@ -1,4 +1,4 @@
-//! Search projections: one zvec collection per embedding model, with FTS and FP16 vectors.
+//! Text and code share BM25 and FP16 vectors. The image collection stores only vector projections.
 
 use std::{
     borrow::Cow,
@@ -24,28 +24,29 @@ use super::{
 use crate::{
     EngineError, EngineResult,
     domain::{
-        CodeMetadata, DirectoryId, Entity, EntityFragment, EntityId, EntityMetadata, FileId,
-        FileRecord, FragmentId, FtsConfig, IndexField, IndexLayout, SourcePath,
-        model::{EmbeddingMetric, EmbeddingModelInfo},
+        CodeMetadata, CollectionKind, ContentIndex, DirectoryId, Entity, EntityFragment, EntityId,
+        EntityMetadata, FileId, FileRecord, FragmentId, FtsConfig, IndexField, IndexLayout,
+        SourcePath, model::EmbeddingMetric,
     },
-    utils::sha256_hex_parts,
+    utils::{replace_nul_with_space, sha256_hex_parts},
 };
 
 const MAX_TOP_K: usize = 100_000;
 
 pub(super) struct Fragments {
-    indexes: BTreeMap<String, Collection>,
+    indexes: BTreeMap<CollectionKind, Collection>,
 }
 
 impl Fragments {
     pub(super) fn open(
         layout: IndexLayout<'_>,
-        embeddings: &[EmbeddingModelInfo],
+        routes: &[ContentIndex],
         fts: &FtsConfig,
         read_only: bool,
     ) -> EngineResult<Self> {
         let mut indexes = BTreeMap::new();
-        for embedding in embeddings {
+        for route in routes {
+            let embedding = &route.embedding;
             let dimension = u32::try_from(embedding.dimension())
                 .ok()
                 .filter(|value| (1..=20_000).contains(value))
@@ -60,15 +61,12 @@ impl Fragments {
                 EmbeddingMetric::Euclidean => MetricType::L2,
             };
             let collection = open_collection(
-                &layout.fragments_dir(embedding),
-                &fragments_schema(dimension, metric, fts)?,
+                &layout.content_dir(route.kind),
+                &fragments_schema(route.kind, dimension, metric, fts)?,
                 read_only,
             )?;
-            if indexes
-                .insert(embedding.model().reference(), collection)
-                .is_some()
-            {
-                return Err(EngineError::invalid_argument("duplicate embedding model"));
+            if indexes.insert(route.kind, collection).is_some() {
+                return Err(EngineError::invalid_argument("duplicate collection kind"));
             }
         }
         Ok(Self { indexes })
@@ -80,7 +78,7 @@ impl Fragments {
         entities: &[Entity],
         entries: &[IndexedFragment],
         directories: &[DirectoryId],
-    ) -> EngineResult<BTreeMap<String, Vec<Doc>>> {
+    ) -> EngineResult<BTreeMap<CollectionKind, Vec<Doc>>> {
         let owners = entities
             .iter()
             .map(|entity| {
@@ -101,7 +99,7 @@ impl Fragments {
             .flat_map(Entity::fragments)
             .map(|fragment| (&fragment.id, fragment))
             .collect::<HashMap<_, _>>();
-        let mut projections: BTreeMap<String, Vec<Doc>> = BTreeMap::new();
+        let mut projections: BTreeMap<CollectionKind, Vec<Doc>> = BTreeMap::new();
         for entry in entries {
             let (owner, fields) = owners.get(&entry.entity_id).ok_or_else(|| {
                 EngineError::invalid_argument("search projection references a missing entity")
@@ -110,25 +108,28 @@ impl Fragments {
                 EngineError::invalid_argument("search projection references a missing fragment")
             })?;
             let mut doc = fragment_doc(owner, fragment, file, directories, fields)?;
-            native(
-                doc.add_string("text", &index_text(&entry.fts_text)),
-                "encode searchable text",
-            )?;
+            let kind = owner.content().collection();
+            if kind == CollectionKind::Text {
+                native(
+                    doc.add_string("text", &replace_nul_with_space(&entry.fts_text)),
+                    "encode searchable text",
+                )?;
+            }
             native(
                 doc.add_vector_f16("embedding", &encode_embedding(&entry.vector)),
                 "encode embedding vector",
             )?;
-            projections
-                .entry(entry.model.clone())
-                .or_default()
-                .push(doc);
+            projections.entry(kind).or_default().push(doc);
         }
         Ok(projections)
     }
 
-    pub(super) fn write(&self, projections: &BTreeMap<String, Vec<Doc>>) -> EngineResult<()> {
-        for (model, docs) in projections {
-            write_docs(self.index(model)?, docs, "write model fragments")?;
+    pub(super) fn write(
+        &self,
+        projections: &BTreeMap<CollectionKind, Vec<Doc>>,
+    ) -> EngineResult<()> {
+        for (&kind, docs) in projections {
+            write_docs(self.index(kind)?, docs, "write collection fragments")?;
         }
         Ok(())
     }
@@ -225,7 +226,7 @@ impl Fragments {
         }
         let mut fts = native(Fts::new(), "create full-text request")?;
         native(
-            fts.set_match_string(&index_text(query)),
+            fts.set_match_string(&replace_nul_with_space(query)),
             "set full-text query",
         )?;
         let mut request = native(
@@ -237,22 +238,13 @@ impl Fragments {
             filter,
             &["document_id", "entity_id", "file_id"],
         )?;
-        let mut hits = Vec::new();
-        for index in self.indexes.values() {
-            for (rank, doc) in native(index.query(&request), "search full-text index")?
-                .into_iter()
-                .enumerate()
-            {
-                let mut hit = decode_search_hit(&doc, StorageSearchPath::Fts)?;
-                // BM25 is computed against each table's corpus; merge independent rankings.
-                if self.indexes.len() > 1 {
-                    let rank = u32::try_from(rank + 1)
-                        .map_err(|_| corrupt("FTS rank exceeds query limit"))?;
-                    hit.score = 1.0 / (60.0 + f64::from(rank));
-                }
-                hits.push(hit);
-            }
-        }
+        let mut hits = native(
+            self.index(CollectionKind::Text)?.query(&request),
+            "search full-text index",
+        )?
+        .into_iter()
+        .map(|doc| decode_search_hit(&doc, CollectionKind::Text, StorageSearchPath::Fts))
+        .collect::<EngineResult<Vec<_>>>()?;
         hits.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -262,7 +254,7 @@ impl Fragments {
         Ok(hits)
     }
 
-    /// Collect all matching entities across model tables, independent of fragment count.
+    /// Collect matching text entities, independent of fragment count.
     /// The existing hashed symbol-name projection preserves exact case and literals.
     pub(super) fn find_symbol_entity_ids(
         &self,
@@ -275,21 +267,18 @@ impl Fragments {
             filter.push_str(path_filter);
             filter.push(')');
         }
-        let mut ids = BTreeSet::new();
-        for index in self.indexes.values() {
-            ids.extend(collect_entity_ids(index, &filter, |_| Ok(()))?);
-        }
+        let ids = collect_entity_ids(self.index(CollectionKind::Text)?, &filter, |_| Ok(()))?;
         Ok(ids.into_iter().map(EntityId::from_string).collect())
     }
 
     pub(super) fn search_vector(
         &self,
-        model: &str,
+        kind: CollectionKind,
         vector: &[f32],
         limit: usize,
         filter: Option<&str>,
     ) -> EngineResult<Vec<StorageSearchHit>> {
-        let index = self.index(model)?;
+        let index = self.index(kind)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -304,19 +293,49 @@ impl Fragments {
         )?;
         native(index.query(&request), "search vector index")?
             .into_iter()
-            .map(|doc| decode_search_hit(&doc, StorageSearchPath::Vector))
+            .map(|doc| decode_search_hit(&doc, kind, StorageSearchPath::Vector))
             .collect()
     }
 
-    fn index(&self, model: &str) -> EngineResult<&Collection> {
-        self.indexes.get(model).ok_or_else(|| {
-            EngineError::invalid_argument(format!("unknown embedding model {model:?}"))
+    fn index(&self, kind: CollectionKind) -> EngineResult<&Collection> {
+        self.indexes.get(&kind).ok_or_else(|| {
+            EngineError::invalid_argument(format!("missing {} collection", kind.as_str()))
         })
     }
 
+    pub(super) fn filtered_kinds(
+        &self,
+        kinds: &[CollectionKind],
+        filter: Option<&str>,
+    ) -> EngineResult<BTreeSet<CollectionKind>> {
+        let mut populated = BTreeSet::new();
+        for &kind in kinds {
+            let collection = self.index(kind)?;
+            let has_match = if let Some(filter) = filter {
+                let mut query = native(SearchQuery::scalar(1), "create collection coverage query")?;
+                configure_query(&mut query, Some(filter), &["file_id"])?;
+                !native(
+                    collection.query(&query),
+                    "check filtered collection coverage",
+                )?
+                .is_empty()
+            } else {
+                let mut iter = native(
+                    collection.iter_with_options(Some(&["file_id"]), false),
+                    "check collection coverage",
+                )?;
+                native(iter.next().transpose(), "read collection coverage")?.is_some()
+            };
+            if has_match {
+                populated.insert(kind);
+            }
+        }
+        Ok(populated)
+    }
+
     #[cfg(test)]
-    pub(super) fn collection(&self, model: &str) -> EngineResult<&Collection> {
-        self.index(model)
+    pub(super) fn collection(&self, kind: CollectionKind) -> EngineResult<&Collection> {
+        self.index(kind)
     }
 }
 
@@ -346,21 +365,23 @@ fn retrieval_schema(name: &str) -> EngineResult<CollectionSchema> {
 }
 
 fn fragments_schema(
+    kind: CollectionKind,
     dimension: u32,
     metric: MetricType,
     fts: &FtsConfig,
 ) -> EngineResult<CollectionSchema> {
-    let mut schema = retrieval_schema("fragments")?;
-    let mut text = native(
-        FieldSchema::new("text", DataType::String, false, 0),
-        "define full-text field",
-    )?;
-    native(
-        text.set_index_params(&super::zvec::fts_params(fts)?),
-        "attach full-text index",
-    )?;
-    native(schema.add_field(&text), "add full-text field")?;
-
+    let mut schema = retrieval_schema(kind.as_str())?;
+    if kind == CollectionKind::Text {
+        let mut text = native(
+            FieldSchema::new("text", DataType::String, false, 0),
+            "define full-text field",
+        )?;
+        native(
+            text.set_index_params(&super::zvec::fts_params(fts)?),
+            "attach full-text index",
+        )?;
+        native(schema.add_field(&text), "add full-text field")?;
+    }
     let mut vector = native(
         FieldSchema::new("embedding", DataType::VectorFp16, false, dimension),
         "define vector field",
@@ -412,7 +433,11 @@ fn fragment_doc(
     Ok(doc)
 }
 
-fn decode_search_hit(doc: &Doc, path: StorageSearchPath) -> EngineResult<StorageSearchHit> {
+fn decode_search_hit(
+    doc: &Doc,
+    collection: CollectionKind,
+    path: StorageSearchPath,
+) -> EngineResult<StorageSearchHit> {
     let document_id = FragmentId::from_string(string_field(doc, "document_id")?);
     let entity_id = EntityId::from_string(string_field(doc, "entity_id")?);
     if doc_key(doc)? != document_id.as_str() {
@@ -421,6 +446,7 @@ fn decode_search_hit(doc: &Doc, path: StorageSearchPath) -> EngineResult<Storage
         ));
     }
     Ok(StorageSearchHit {
+        collection,
         document_id: document_id.as_str().to_owned(),
         entity_id,
         file_id: FileId::new(u32_field(doc, "file_id")?),
@@ -655,15 +681,6 @@ fn top_k(limit: usize) -> EngineResult<i32> {
     }
     i32::try_from(limit)
         .map_err(|_| EngineError::invalid_argument("storage query limit is too large"))
-}
-
-// C strings cannot contain NUL; indexed projections preserve token boundaries.
-fn index_text(text: &str) -> Cow<'_, str> {
-    if text.contains('\0') {
-        Cow::Owned(text.replace('\0', " "))
-    } else {
-        Cow::Borrowed(text)
-    }
 }
 
 fn reject_foreign_ids(

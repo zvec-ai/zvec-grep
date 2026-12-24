@@ -39,6 +39,11 @@ use crate::{
 #[derive(Clone)]
 pub(crate) struct SetupCall(pub(crate) CallToolRequestParams);
 
+fn has_published_manifest(root: &Path) -> bool {
+    zg_engine::workspace_location::resolve(root)
+        .is_ok_and(|storage| storage.join("manifest.json").is_file())
+}
+
 pub(crate) fn is_setup_state(request: &CallToolRequestParams) -> bool {
     request
         .request_state
@@ -127,7 +132,7 @@ impl SetupState {
             requested
                 .ancestors()
                 .find(|root| {
-                    !root.join(".zvec-grep/manifest.json").is_file()
+                    !has_published_manifest(root)
                         && provider.runtime_snapshot(root).is_some_and(|snapshot| {
                             matches!(
                                 snapshot.job_state,
@@ -140,7 +145,7 @@ impl SetupState {
         if requested
             .ancestors()
             .take_while(|path| *path != root)
-            .any(|path| path.join(".zvec-grep/manifest.json").is_file())
+            .any(has_published_manifest)
         {
             return None;
         }
@@ -158,7 +163,7 @@ impl SetupState {
                 Some(IndexOperationState::Queued | IndexOperationState::Running)
             ) {
                 return Some(structured_result(json!({
-                    "status": "indexing", "root": zg_cli::output_path(&root), "job_id": job_id,
+                    "status": "indexing", "root": zg_app::output_path(&root), "job_id": job_id,
                     "state": if snapshot.job_state == Some(IndexOperationState::Queued) { "queued" } else { "running" },
                     "progress": snapshot.progress,
                     "message": "The initial index is still building. No search was performed. Retry the original search after indexing completes."
@@ -167,7 +172,7 @@ impl SetupState {
             if let Some(error) = snapshot.error {
                 builds.remove(&root);
                 return Some(structured_result(
-                    json!({"status": "indexing_failed", "root": zg_cli::output_path(&root),
+                    json!({"status": "indexing_failed", "root": zg_app::output_path(&root),
                     "job_id": job_id, "error": error.report,
                     "message": "The index build failed. Retry the search to review model setup again."}),
                 ));
@@ -197,7 +202,7 @@ impl SetupState {
                 // Pure FTS queries run strictly offline and must never start interactive index setup (S01 / T25).
                 return Err(EngineError::not_found(format!(
                     "No index found in {}. Pure FTS queries run offline and do not start index setup. Run `zg --index --embedding <model>` or `zvec_grep_index` first, then retry. No index was created.",
-                    zg_cli::output_path(&info.root).display()
+                    zg_app::output_path(&info.root).display()
                 )));
             }
             if info.index_policy == WorkspaceIndexPolicy::Disabled {
@@ -206,9 +211,12 @@ impl SetupState {
             if matches!(info.compatibility, zg_engine::api::info::result::IndexCompatibility::Compatible { .. }) {
                 return Err(EngineError::storage_failure("Index storage is missing; rebuild it with `zg --index --rebuild`"));
             }
+            if let Some(error) = zg_app::missing_image_index_error(&request, &info.root) {
+                return Err(error);
+            }
             if !provider.supports_background_indexing() || !form_supported(context) {
                 return Err(EngineError::not_found(format!(
-                    "No index found in {}. This MCP connection cannot request interactive background indexing. Run `zg --index --embedding <model>` in the workspace, then retry the search. No index was created.", zg_cli::output_path(&info.root).display()
+                    "No index found in {}. This MCP connection cannot request interactive background indexing. Run `zg --index --embedding <model>` in the workspace, then retry the search. No index was created.", zg_app::output_path(&info.root).display()
                 )));
             }
             let setup = engine.index_setup(IndexSetupOptions {
@@ -315,6 +323,7 @@ impl SetupState {
                         })?;
                     let options = IndexOptions {
                         root: Some(model_form.root.clone()),
+                        configured_endpoints_only: true,
                         auto_code_filter,
                         embedding_default: setup.selection.clone(),
                         embedding: Some(EmbeddingModelSpec {
@@ -329,7 +338,11 @@ impl SetupState {
                         embedding_concurrency: request.embedding_concurrency,
                         ..Default::default()
                     };
-                    if let Some(target) = authorization::index_authorization(&options)? {
+                    if let Some(target) = consent::index_targets(&options, &context.ct)
+                        .await?
+                        .into_iter()
+                        .next()
+                    {
                         phase = Phase::Authorization {
                             options: Box::new(options),
                             target,
@@ -348,7 +361,8 @@ impl SetupState {
                         phase = Phase::Model(model_form);
                         continue;
                     }
-                    let options = Self::approve(engine, *options, target, &answer).await?;
+                    let options =
+                        Self::approve(engine, *options, target, &answer, &context.ct).await?;
                     return self.submit(provider, options, context).await;
                 }
             }
@@ -360,11 +374,12 @@ impl SetupState {
         mut options: IndexOptions,
         target: IndexAuthorization,
         answer: &Value,
+        signal: &tokio_util::sync::CancellationToken,
     ) -> Result<IndexOptions, EngineError> {
         match answer.get("decision").and_then(Value::as_str) {
             Some("allow_once") => options.authorized_remote.push(target.clone()),
             Some("allow_workspace") => {
-                if authorization::index_authorization(&options)?.as_ref() != Some(&target) {
+                if consent::index_targets(&options, signal).await? != [target.clone()] {
                     return Err(EngineError::permission_denied(
                         "Remote destination changed; retry model setup",
                     ));
@@ -377,7 +392,7 @@ impl SetupState {
                 ));
             }
         }
-        if authorization::index_authorization(&options)?.is_some() {
+        if !consent::index_targets(&options, signal).await?.is_empty() {
             return Err(EngineError::permission_denied(
                 "Remote destination changed; retry model setup",
             ));
@@ -465,7 +480,7 @@ impl SetupState {
         builds.insert(result.root.clone(), result.job_id.clone());
         Ok(structured_result(json!({
             "status": if result.state == IndexOperationState::Succeeded { "ready" } else { "indexing" },
-            "root": zg_cli::output_path(&result.root), "job_id": result.job_id, "reused": result.reused,
+            "root": zg_app::output_path(&result.root), "job_id": result.job_id, "reused": result.reused,
             "message": "Index creation was authorized and submitted. No search was performed. Retry the original search after indexing completes."
         })).into())
     }
@@ -561,7 +576,7 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
                 });
             let message = format!(
                 "No index found in {}. Select an embedding model to create a persistent index in the background.",
-                zg_cli::output_path(root).display()
+                zg_app::output_path(root).display()
             );
             let mut model =
                 choice_property("Embedding model", &choices, default.as_deref(), version);
@@ -598,29 +613,30 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
                 json!({"type": "object", "properties": properties, "required": ["model"]}),
             )
         }
-        Phase::Authorization { target, .. } => {
-            let scope_detail = if target
-                .data_scopes
-                .contains(&authorization::AuthorizationDataScope::DocumentMedia)
-            {
-                "Sends selected workspace files, including embedded document images and rendered formulas (document_media)."
-            } else {
-                "Sends selected workspace files."
-            };
-            (
-                format!(
-                    "Allow remote embedding? Workspace: {}. Model: {}. Destination: {}. {scope_detail} API charges may apply. Allow once covers this background build only; a later query requires its own authorization. Workspace approval also authorizes later matching queries and refreshes. No workspace content has been sent. Cancel to exit.",
-                    zg_cli::output_path(&target.root).display(),
-                    target.model,
-                    target.endpoint
-                ),
-                json!({"type": "object", "properties": {"decision": choice_property("Remote embedding authorization", &[
-                    json!({"const": "allow_once", "title": "Allow once"}),
-                    json!({"const": "allow_workspace", "title": "Allow for this workspace"}),
-                    json!({"const": "back", "title": "Back to model selection"})
-                ], None, version)}, "required": ["decision"]}),
-            )
-        }
+        Phase::Authorization { target, .. } => (
+            format!(
+                "Allow remote embedding for {}? {} at {} may receive selected workspace {}. API charges may apply. Allow once covers this background build only. {} Cancel to exit.",
+                zg_app::output_path(&target.root).display(),
+                target.model,
+                target.endpoint,
+                if target
+                    .data_scopes
+                    .contains(&authorization::AuthorizationDataScope::DocumentMedia)
+                {
+                    "text, embedded document images and rendered formulas (document_media)"
+                } else if target.images {
+                    "text and images"
+                } else {
+                    "text"
+                },
+                consent::WORKSPACE_SCOPE,
+            ),
+            json!({"type": "object", "properties": {"decision": choice_property("Remote embedding authorization", &[
+                json!({"const": "allow_once", "title": "Allow once"}),
+                json!({"const": "allow_workspace", "title": "Allow for this workspace"}),
+                json!({"const": "back", "title": "Back to model selection"})
+            ], None, version)}, "required": ["decision"]}),
+        ),
     }
 }
 

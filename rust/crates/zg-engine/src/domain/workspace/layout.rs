@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    EngineError, EngineResult,
+    EngineResult,
     utils::{directory_exists, file_exists},
 };
 
@@ -42,14 +42,18 @@ pub(crate) struct WorkspaceLayout {
 }
 
 impl WorkspaceLayout {
+    #[cfg(test)]
     #[allow(clippy::unnecessary_debug_formatting)] // Keep control characters in paths escaped.
     pub(crate) fn new(source_root: &Path) -> EngineResult<Self> {
         if !source_root.is_absolute() {
-            return Err(EngineError::invalid_argument(format!(
+            return Err(crate::EngineError::invalid_argument(format!(
                 "workspace source root {source_root:?} must be an absolute path",
             )));
         }
-        let storage_dir = source_root.join(".zvec-grep");
+        Self::at(crate::workspace::location::storage_dir(source_root)?)
+    }
+
+    pub(crate) fn at(storage_dir: PathBuf) -> EngineResult<Self> {
         directory_exists(&storage_dir)?;
         let temp_dir = storage_dir.join("temp");
         let locks_dir = storage_dir.join("locks");

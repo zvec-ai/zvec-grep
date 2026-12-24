@@ -34,8 +34,7 @@ pub const REL_FOOTNOTES_S: &str =
 
 pub const REL_ENDNOTES_T: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes";
-pub const REL_ENDNOTES_S: &str =
-    "http://purl.oclc.org/ooxml/officeDocument/relationships/endnotes";
+pub const REL_ENDNOTES_S: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/endnotes";
 
 pub const REL_CORE_PROPERTIES_T: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
@@ -343,13 +342,12 @@ pub fn parse_relationships(
                     let target =
                         attr_val(&attrs, OoxmlNs::None, "Target", true).unwrap_or_default();
                     let mode_str = attr_val(&attrs, OoxmlNs::None, "TargetMode", true);
-                    let target_mode = if mode_str
-                        .is_some_and(|m| m.eq_ignore_ascii_case("External"))
-                    {
-                        TargetMode::External
-                    } else {
-                        TargetMode::Internal
-                    };
+                    let target_mode =
+                        if mode_str.is_some_and(|m| m.eq_ignore_ascii_case("External")) {
+                            TargetMode::External
+                        } else {
+                            TargetMode::Internal
+                        };
                     if !id.is_empty() && !target.is_empty() {
                         if rels.by_id.contains_key(id) {
                             diagnostics.push(format!(

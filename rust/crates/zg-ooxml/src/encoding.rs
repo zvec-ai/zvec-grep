@@ -264,7 +264,11 @@ fn decode_with_encoding_rs(
     if (encoding == UTF_16LE || encoding == UTF_16BE) && !payload.len().is_multiple_of(2) {
         return Err(OoxmlError::EncodingError {
             part: part.to_owned(),
-            detail: format!("odd byte length ({}) for {}", payload.len(), encoding.name()),
+            detail: format!(
+                "odd byte length ({}) for {}",
+                payload.len(),
+                encoding.name()
+            ),
         });
     }
     let mut decoder = encoding.new_decoder_without_bom_handling();
@@ -283,12 +287,11 @@ fn decode_with_encoding_rs(
                 observed: (out.len().saturating_add(written)) as u64,
             });
         }
-        let valid = std::str::from_utf8(&chunk[..written]).map_err(|err| {
-            OoxmlError::EncodingError {
+        let valid =
+            std::str::from_utf8(&chunk[..written]).map_err(|err| OoxmlError::EncodingError {
                 part: part.to_owned(),
                 detail: format!("transcoder emitted non-UTF-8: {err}"),
-            }
-        })?;
+            })?;
         out.push_str(valid);
         match res {
             encoding_rs::DecoderResult::InputEmpty => break,

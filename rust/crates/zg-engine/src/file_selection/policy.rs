@@ -6,8 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ignore::{
-    Match,
+use ripgrep::ignore::{
+    self, Match,
     gitignore::{Gitignore, GitignoreBuilder},
 };
 use zg_host_native::{HostError, PathPolicy, RootSpec};
@@ -29,7 +29,7 @@ const IGNORE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
 #[derive(Debug)]
 pub(crate) struct ScanPolicy {
     root: PathBuf,
-    index_path: PathBuf,
+    storage: crate::workspace::location::StorageExclusions,
     options: ScanRules,
     ignore_files: Vec<PathBuf>,
     matcher: GlobMatcher,
@@ -51,21 +51,23 @@ enum Ancestors {
     Traversed,
 }
 
+#[derive(Clone, Copy)]
+enum Discovery {
+    CurrentSource,
+    Index { images: bool },
+}
+
 impl ScanPolicy {
     pub(crate) fn new(root: &Path, options: &ScanRules) -> EngineResult<Self> {
-        Self::with_default_exclusions(root, options, true)
+        Self::build(root, options, Discovery::Index { images: false })
     }
 
     /// Current-source discovery follows saved rules without index-only default exclusions.
     pub(crate) fn for_current_source(root: &Path, options: &ScanRules) -> EngineResult<Self> {
-        Self::with_default_exclusions(root, options, false)
+        Self::build(root, options, Discovery::CurrentSource)
     }
 
-    fn with_default_exclusions(
-        root: &Path,
-        options: &ScanRules,
-        exclude_defaults: bool,
-    ) -> EngineResult<Self> {
+    fn build(root: &Path, options: &ScanRules, discovery: Discovery) -> EngineResult<Self> {
         let matcher = GlobMatcher::new(root, options.globs())?;
         let ignore_files = options
             .resolve_ignore_files(root)
@@ -73,13 +75,14 @@ impl ScanPolicy {
             .map(|path| control_alias(path))
             .collect::<Vec<_>>();
         let mut defaults = GitignoreBuilder::new(root);
-        if exclude_defaults {
+        if let Discovery::Index { images } = discovery {
             for name in DEFAULT_IGNORED_DIRECTORY_NAMES {
                 defaults
                     .add_line(None, &format!("{name}/"))
                     .map_err(|error| ignore_error(&error))?;
             }
-            for pattern in DEFAULT_IGNORED_FILE_PATTERNS {
+            let image_exclusions = if images { &[][..] } else { &IMAGE_PATTERNS[..] };
+            for pattern in DEFAULT_IGNORED_FILE_PATTERNS.iter().chain(image_exclusions) {
                 defaults
                     .add_line(None, pattern)
                     .map_err(|error| ignore_error(&error))?;
@@ -88,8 +91,7 @@ impl ScanPolicy {
         let control_paths = control_paths(root, options.use_default_ignores(), &ignore_files);
         let policy = Self {
             root: root.to_path_buf(),
-            index_path: std::fs::canonicalize(root.join(".zvec-grep"))
-                .unwrap_or_else(|_| root.join(".zvec-grep")),
+            storage: crate::workspace::location::storage_exclusions(root)?,
             options: options.clone(),
             ignore_files,
             matcher,
@@ -104,13 +106,39 @@ impl ScanPolicy {
         Ok(policy)
     }
 
-    pub(crate) fn root_spec(root: &Path, options: &ScanRules) -> EngineResult<RootSpec> {
-        let policy = Arc::new(Self::new(root, options)?);
-        let mut spec = RootSpec::new(root.to_path_buf(), policy);
-        spec.follow = options.follow_symlinks();
-        spec.max_depth = options.max_depth();
-        spec.max_file_size_bytes = options.max_file_size_bytes();
-        Ok(spec)
+    pub(crate) fn root_spec(
+        root: &Path,
+        options: &ScanRules,
+        images: bool,
+    ) -> EngineResult<RootSpec> {
+        Ok(Self::build(root, options, Discovery::Index { images })?.into_root_spec())
+    }
+
+    /// A first build is not registered yet, but its storage must already be excluded.
+    pub(crate) fn workspace_root_spec(
+        workspace: &crate::domain::Workspace,
+    ) -> EngineResult<RootSpec> {
+        let root = workspace.source_root();
+        let options = workspace.scan();
+        let images = workspace
+            .index()
+            .descriptor()
+            .and_then(|index| index.embedding_model_for(crate::domain::ContentKind::Image))
+            .is_some();
+        let mut policy = Self::build(root, options, Discovery::Index { images })?;
+        policy
+            .storage
+            .insert(root, workspace.layout().storage_dir());
+        Ok(policy.into_root_spec())
+    }
+
+    fn into_root_spec(self) -> RootSpec {
+        let policy = Arc::new(self);
+        let mut spec = RootSpec::new(policy.root.clone(), policy.clone());
+        spec.follow = policy.options.follow_symlinks();
+        spec.max_depth = policy.options.max_depth();
+        spec.max_file_size_bytes = policy.options.max_file_size_bytes();
+        spec
     }
 
     fn selected(
@@ -119,10 +147,7 @@ impl ScanPolicy {
         directory: bool,
         ancestors: Ancestors,
     ) -> Result<bool, HostError> {
-        if path.starts_with(&self.index_path)
-            || (self.options.follow_symlinks()
-                && std::fs::canonicalize(path).is_ok_and(|path| path.starts_with(&self.index_path)))
-        {
+        if self.storage.contains(path, self.options.follow_symlinks()) {
             return Ok(false);
         }
         let Ok(relative) = path.strip_prefix(&self.root) else {
@@ -177,6 +202,9 @@ impl ScanPolicy {
             return Ok(false);
         }
         // Ordinary exclusions need no marker checks or extra control watches.
+        if directory && crate::workspace::location::is_storage_directory(absolute) {
+            return Ok(false);
+        }
         Ok(!directory || self.options.nested_git() || !self.is_nested_repository(absolute)?)
     }
 
@@ -594,7 +622,7 @@ const DEFAULT_IGNORED_DIRECTORY_NAMES: [&str; 36] = [
     "translations",
 ];
 
-const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 24] = [
+const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 20] = [
     "~$*",
     "*.lock",
     "*.lockb",
@@ -615,8 +643,6 @@ const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 24] = [
     "*_pb2.*",
     "*.g.*",
     "*.gif",
-    "*.jpeg",
-    "*.jpg",
-    "*.png",
-    "*.webp",
 ];
+
+const IMAGE_PATTERNS: [&str; 4] = ["*.jpeg", "*.jpg", "*.png", "*.webp"];

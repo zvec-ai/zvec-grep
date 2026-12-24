@@ -136,16 +136,17 @@ pub fn normalize_embedded_image_with_options(
     }
 
     if let Some(mime) = direct_mime
-        && raw_bytes.len() <= max_image_bytes {
-            return Ok(NormalizedImage {
-                blob_sha256: sha256_hex(raw_bytes),
-                mime: mime.to_owned(),
-                width,
-                height,
-                bytes: raw_bytes.to_vec(),
-                transformed: false,
-            });
-        }
+        && raw_bytes.len() <= max_image_bytes
+    {
+        return Ok(NormalizedImage {
+            blob_sha256: sha256_hex(raw_bytes),
+            mime: mime.to_owned(),
+            width,
+            height,
+            bytes: raw_bytes.to_vec(),
+            transformed: false,
+        });
+    }
 
     // Transcode GIF (first frame) / BMP / TIFF to PNG, or iteratively downscale oversized PNG/JPEG/WebP.
     encode_bounded_png(decoded, max_image_bytes)
@@ -293,7 +294,10 @@ fn is_decorative_narrow_strip(img: &DynamicImage) -> bool {
     !(manhattan >= 64 && has_meaningful_share)
 }
 
-fn decode_checked(raw_bytes: &[u8], format: ImageFormat) -> std::result::Result<DynamicImage, ImageSkipReason> {
+fn decode_checked(
+    raw_bytes: &[u8],
+    format: ImageFormat,
+) -> std::result::Result<DynamicImage, ImageSkipReason> {
     let mut reader = ImageReader::with_format(Cursor::new(raw_bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);

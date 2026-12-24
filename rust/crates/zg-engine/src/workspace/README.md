@@ -4,8 +4,8 @@ The workspace module manages workspace persistence and lifecycle.
 
 ## Storage layout
 
-Each workspace stores its settings and index in the source directory's fixed
-`.zvec-grep` child:
+By default, a workspace stores its settings and index in `.zvec-grep` under
+the source directory. Use `--index-dir` to select a different storage directory.
 
 ```text
 source/
@@ -15,7 +15,7 @@ source/
     ├── temp/               build and recovery data
     ├── locks/              workspace access coordination
     ├── credentials.key     optional key for saved encrypted API credentials
-    └── authorization.json  optional remote-service consent records
+    └── authorization.json  optional workspace embedding grant
 ```
 
 Temporary and optional entries are created when needed. Downloaded models are
@@ -82,12 +82,19 @@ requires rebuilding against the destination's actual files.
 
 Explicit indexing API keys are encrypted in the manifest. Inherited environment
 or global credentials and query-only keys are not persisted.
+Global and environment keys are used only at the model's configured or
+default endpoint. HTTP models read `apiKeyEnv` from local configuration.
+For a temporary endpoint, supply its own `--api-key` when authentication is
+required. Saved keys stay bound to the full URL, including the path. When
+switching between official Qwen models, zg can reuse a single unambiguous
+saved Qwen key across the official text and image services. For automatic
+watcher updates, configure custom endpoints locally as well.
 `credentials.key` must travel with the index; copying the workspace also copies
 access to its saved credentials.
 
 `authorization.json` records remote-service consent separately from credentials.
-A grant binds the canonical source root, username, model and endpoint. Changes
-to those values need matching consent; ordinary manifest updates must not
-rewrite the grant. These records are saved user decisions, not signed protection
-against deliberate local edits. The [authorization API](../authorization.rs)
-owns inspection, granting and revocation.
+The [workspace grant](../../README.md#remote-authorization) binds the canonical
+source root and username. It remains valid across model and endpoint changes
+and ordinary rebuilds. When you approve a build with `--index-dir`, zg saves
+the grant after the index is published so `--auth status` and `--auth revoke`
+can find it. Local edits to this file can change the saved decision.

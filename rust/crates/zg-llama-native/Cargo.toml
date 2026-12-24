@@ -9,7 +9,16 @@ publish.workspace = true
 
 [dependencies]
 libloading = "0.8.9"
+llama-cpp-2.workspace = true
 llama-cpp-sys-2.workspace = true
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+flate2 = "1"
+serde_json.workspace = true
+sha2 = "0.10"
+tar = "0.4"
+tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

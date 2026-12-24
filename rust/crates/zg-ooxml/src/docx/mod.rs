@@ -21,9 +21,7 @@ use crate::error::{OoxmlError, Result};
 use crate::limits::OoxmlLimits;
 use crate::opc::OpcPackage;
 use crate::opc::rels::RelKind;
-use crate::xml::{
-    OoxmlNs, XmlBudget, decode_text_event, new_ns_reader, next_resolved_event,
-};
+use crate::xml::{OoxmlNs, XmlBudget, decode_text_event, new_ns_reader, next_resolved_event};
 
 /// Document core metadata extracted from `docProps/core.xml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -215,7 +213,9 @@ pub fn parse_docx<'a>(bytes: &'a [u8], limits: &OoxmlLimits) -> Result<DocxParse
                 "missing officeDocument relationship in _rels/.rels".to_owned(),
             )
         })?;
-    package.content_types().validate_docx_main_part(&main_part)?;
+    package
+        .content_types()
+        .validate_docx_main_part(&main_part)?;
 
     // 2. Parse optional `docProps/core.xml`.
     let core_properties = if let Some(core_path) = package
@@ -237,7 +237,12 @@ pub fn parse_docx<'a>(bytes: &'a [u8], limits: &OoxmlLimits) -> Result<DocxParse
     // 4. Parse optional `styles.xml` and `numbering.xml` via `main_rels` (or canonical sibling fallback if rel missing).
     let styles = if let Some(styles_path) = main_rels.resolve_first_internal(&RelKind::Styles)? {
         if let Some(decoded) = package.read_xml_part(&styles_path)? {
-            StyleSheet::parse(&decoded.text, &styles_path, &mut xml_budget, limits.max_style_depth)?
+            StyleSheet::parse(
+                &decoded.text,
+                &styles_path,
+                &mut xml_budget,
+                limits.max_style_depth,
+            )?
         } else {
             StyleSheet::default()
         }
@@ -341,11 +346,7 @@ pub fn parse_docx<'a>(bytes: &'a [u8], limits: &OoxmlLimits) -> Result<DocxParse
     Ok(DocxParseOutput { document, package })
 }
 
-fn parse_core_properties(
-    xml: &str,
-    part: &str,
-    budget: &mut XmlBudget,
-) -> Result<CoreProperties> {
+fn parse_core_properties(xml: &str, part: &str, budget: &mut XmlBudget) -> Result<CoreProperties> {
     let mut reader = new_ns_reader(xml);
     let mut props = CoreProperties::default();
     let mut cur_field: Option<&'static str> = None;

@@ -29,11 +29,7 @@ use crate::{
         read_session::{ReadSessionCache, ReadSessionLease},
     },
     utils::resolve_directory,
-    workspace::{
-        find_nearest_workspace,
-        lock::LockWait,
-        manifest::read_workspace_manifest,
-    },
+    workspace::{find_nearest_workspace, lock::LockWait, manifest::read_workspace_manifest},
 };
 
 /// Default byte budget for controlled `preview` renditions (512 KiB).
@@ -119,7 +115,7 @@ pub struct ReadMediaResult {
     pub formula_linear: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formula_label: Option<String>,
-    /// Owning section breadcrumb (`scope → heading`) hydrated from the same read snapshot (D16).
+    /// Owning section breadcrumb (`scope > heading`) hydrated from the same read snapshot (D16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_path: Option<String>,
     /// Nearby prose context hydrated from the owning entity via `context_span_refs` (D16).
@@ -177,16 +173,18 @@ pub(crate) async fn read_media_async(
     };
 
     let wait = LockWait::new(None, None)?;
-    let source =
-        acquire_read_source(&source_root, &layout, &wait, "read_media", writers, |_| {
-            Ok(Some(()))
-        })
-        .await?;
+    let source = acquire_read_source(&source_root, &layout, &wait, "read_media", writers, |_| {
+        Ok(Some(()))
+    })
+    .await?;
 
     tokio::task::spawn_blocking(move || match source {
-        ReadSource::Writer { lease, .. } => {
-            read_media_from_storage(&lease.session.workspace, &lease.session.storage, &options, &payload)
-        }
+        ReadSource::Writer { lease, .. } => read_media_from_storage(
+            &lease.session.workspace,
+            &lease.session.storage,
+            &options,
+            &payload,
+        ),
         ReadSource::Read(_lock) => {
             let Some(workspace) = read_workspace_manifest(&source_root, &layout)? else {
                 return Err(media_error(
@@ -349,13 +347,19 @@ fn read_media_from_storage(
         Err(BlobReadError::Missing) => {
             return Err(media_error(
                 MediaReadErrorCode::Missing,
-                format!("media blob {} is missing from index storage", payload.blob_sha256),
+                format!(
+                    "media blob {} is missing from index storage",
+                    payload.blob_sha256
+                ),
             ));
         }
         Err(BlobReadError::Corrupted { .. }) => {
             return Err(media_error(
                 MediaReadErrorCode::Corrupted,
-                format!("media blob {} failed SHA-256 integrity verification", payload.blob_sha256),
+                format!(
+                    "media blob {} failed SHA-256 integrity verification",
+                    payload.blob_sha256
+                ),
             ));
         }
         Err(BlobReadError::InvalidHash | BlobReadError::Io(_)) => {
@@ -389,7 +393,9 @@ fn read_media_from_storage(
         }
         MediaRendition::Preview => {
             let max_bytes = options.max_bytes.unwrap_or(DEFAULT_PREVIEW_MAX_BYTES);
-            let max_dim = options.max_dimension.unwrap_or(DEFAULT_PREVIEW_MAX_DIMENSION);
+            let max_dim = options
+                .max_dimension
+                .unwrap_or(DEFAULT_PREVIEW_MAX_DIMENSION);
             let orig_w = occ.width.unwrap_or(0);
             let orig_h = occ.height.unwrap_or(0);
             if persisted_bytes.len() <= max_bytes
@@ -422,7 +428,13 @@ fn read_media_from_storage(
                         ),
                     ));
                 }
-                (p_bytes, "image/png".to_owned(), p_width, p_height, p_resized)
+                (
+                    p_bytes,
+                    "image/png".to_owned(),
+                    p_width,
+                    p_height,
+                    p_resized,
+                )
             }
         }
     };
@@ -451,8 +463,8 @@ fn read_media_from_storage(
 }
 
 /// Hydrate owning section breadcrumb and focused nearby prose from the same snapshot (D16).
-fn hydrate_occurrence_context(
-    entity: &crate::domain::Entity,
+fn hydrate_occurrence_context<I>(
+    entity: &crate::domain::Entity<I>,
     occ: &crate::domain::MediaOccurrence,
 ) -> (Option<String>, Option<String>) {
     let section_path = match entity.metadata() {
@@ -506,8 +518,8 @@ impl MediaHandleSigner {
         let ws = workspace?;
         let generation = ws.storage_generation()?.to_owned();
         let key = load_media_key(ws.layout()).ok().flatten()?;
-        let canonical = fs::canonicalize(ws.source_root())
-            .unwrap_or_else(|_| ws.source_root().to_path_buf());
+        let canonical =
+            fs::canonicalize(ws.source_root()).unwrap_or_else(|_| ws.source_root().to_path_buf());
         Some(Self {
             key,
             workspace_hash: workspace_root_hash(&canonical),
@@ -521,7 +533,13 @@ impl MediaHandleSigner {
         &self.workspace_root
     }
 
-    fn sign(&self, file_id: u32, file_revision: &str, occ_id: &str, sha: Option<&str>) -> Option<String> {
+    fn sign(
+        &self,
+        file_id: u32,
+        file_revision: &str,
+        occ_id: &str,
+        sha: Option<&str>,
+    ) -> Option<String> {
         let sha = sha?;
         let payload = MediaHandlePayload {
             workspace_hash: self.workspace_hash.clone(),
@@ -542,10 +560,10 @@ impl MediaHandleSigner {
 /// When `focus_spans` (entity-local byte ranges of matched/excerpted text) are provided,
 /// attached media are ordered by proximity to the matched evidence (D16).
 #[allow(clippy::too_many_lines)]
-pub(crate) fn context_media_for_entity(
+pub(crate) fn context_media_for_entity<I>(
     signer: Option<&MediaHandleSigner>,
     file: &crate::domain::FileRecord,
-    entity: &crate::domain::Entity,
+    entity: &crate::domain::Entity<I>,
     focus_spans: &[std::ops::Range<usize>],
 ) -> Vec<crate::api::context::result::ContextMediaItem> {
     use crate::api::context::result::ContextMediaItem;
@@ -744,7 +762,7 @@ mod tests {
         let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
             graph_enabled: false,
             storage_path: layout.index_dir().into(),
-            embeddings: vec![schema.clone()],
+            indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
             fts: fts.clone(),
         })
         .expect("store");
@@ -807,8 +825,15 @@ mod tests {
             1,
             None,
             IndexState::Enabled(Box::new(
-                IndexDescriptor::new(fts.clone(), BTreeMap::new(), BTreeMap::new(), schema.clone(), false)
-                    .expect("desc"),
+                IndexDescriptor::new(
+                    fts.clone(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    schema.clone(),
+                    false,
+                    crate::domain::ImageIndexing::Auto,
+                )
+                .expect("desc"),
             )),
         )
         .expect("ws");
@@ -876,7 +901,7 @@ mod tests {
         let store2 = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
             graph_enabled: false,
             storage_path: layout.index_dir().into(),
-            embeddings: vec![schema],
+            indexes: vec![crate::domain::ContentIndex::text(schema)],
             fts,
         })
         .expect("store2");
@@ -939,7 +964,7 @@ mod tests {
         let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
             graph_enabled: false,
             storage_path: layout.index_dir().into(),
-            embeddings: vec![schema.clone()],
+            indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
             fts: fts.clone(),
         })
         .expect("store");
@@ -974,7 +999,10 @@ mod tests {
         };
         let range = Range::Word(std::sync::Arc::new(WordRange {
             unit_ordinal: 0,
-            pages: map.locate(0..section_text.len()).expect("loc").into_aggregate(),
+            pages: map
+                .locate(0..section_text.len())
+                .expect("loc")
+                .into_aggregate(),
         }));
         let content = Content::Text(section_text.clone());
         let entity_id = EntityId::new(file_id, &content, &range).expect("eid");
@@ -1102,8 +1130,15 @@ mod tests {
             1,
             None,
             IndexState::Enabled(Box::new(
-                IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
-                    .expect("desc"),
+                IndexDescriptor::new(
+                    fts,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    schema,
+                    false,
+                    crate::domain::ImageIndexing::Auto,
+                )
+                .expect("desc"),
             )),
         )
         .expect("ws");
@@ -1148,7 +1183,7 @@ mod tests {
         .expect("read media");
         assert_eq!(
             media.section_path.as_deref(),
-            Some("Deployment → Rollback Math")
+            Some("Deployment > Rollback Math")
         );
         assert!(
             media
@@ -1187,6 +1222,7 @@ mod tests {
                     BTreeMap::new(),
                     schema,
                     false,
+                    crate::domain::ImageIndexing::Auto,
                 )
                 .expect("desc"),
             )),
@@ -1345,7 +1381,7 @@ mod tests {
         let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
             graph_enabled: false,
             storage_path: layout.index_dir().into(),
-            embeddings: vec![schema.clone()],
+            indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
             fts: fts.clone(),
         })
         .expect("store");
@@ -1355,8 +1391,12 @@ mod tests {
         let png_new = large_png(80, 80);
         let sha_new = sha256_hex(&png_new);
         let blob_store = BlobStore::new(layout.index_dir());
-        blob_store.write_blob(&sha_old, &png_old).expect("write old");
-        blob_store.write_blob(&sha_new, &png_new).expect("write new");
+        blob_store
+            .write_blob(&sha_old, &png_old)
+            .expect("write old");
+        blob_store
+            .write_blob(&sha_new, &png_new)
+            .expect("write new");
 
         let file_id = store
             .resolve_file_ids(&[PathBuf::from("spec.docx")])
@@ -1397,7 +1437,9 @@ mod tests {
             projection_status: None,
             source_part: None,
         }]);
-        store.replace_file(&file_rev1, &[], &[]).expect("commit rev1");
+        store
+            .replace_file(&file_rev1, &[], &[])
+            .expect("commit rev1");
 
         let gen_id = uuid::Uuid::new_v4().to_string();
         let ws = Workspace::new(
@@ -1416,6 +1458,7 @@ mod tests {
                     BTreeMap::new(),
                     schema,
                     false,
+                    crate::domain::ImageIndexing::Auto,
                 )
                 .expect("desc"),
             )),
@@ -1437,10 +1480,12 @@ mod tests {
         .expect("sign");
 
         // Register a live borrowable WriterSession (exact production concurrent index+read model!).
-        let writer_lock =
-            Arc::new(acquire_workspace_lock(&layout, LockMode::Exclusive, "s04.writer").expect("lock"));
+        let writer_lock = Arc::new(
+            acquire_workspace_lock(&layout, LockMode::Exclusive, "s04.writer").expect("lock"),
+        );
         let writers = WriterContexts::default();
-        let registration = writers.register(WriterSession::new(store, Vec::new(), ws, writer_lock), true);
+        let registration =
+            writers.register(WriterSession::new(store, Vec::new(), ws, writer_lock), true);
 
         // Register real timeout-bounded gate inside production `read_media_from_storage()` right
         // after acquiring `pin_blob()` + validating snapshot revision, BEFORE `blob_store.read_blob()`.
@@ -1525,7 +1570,11 @@ mod tests {
             .storage
             .replace_file(&file_rev2, &[], &[])
             .expect("commit rev2");
-        let published_rev2 = registration.session.storage.list_files().expect("list rev2");
+        let published_rev2 = registration
+            .session
+            .storage
+            .list_files()
+            .expect("list rev2");
         assert!(
             published_rev2.iter().all(|f| {
                 f.media_occurrences()

@@ -6,12 +6,13 @@ use std::{
 };
 
 use async_trait::async_trait;
-use serde_json::Value;
-use tokenizers::Tokenizer;
+use model2vec_rs::model::StaticModel;
+use model2vec_tokenizers::Tokenizer;
+
+use super::safetensors::dense_embedding_table;
 use tokio::{fs, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
-use crate::utils::atomic_write;
 use crate::{
     domain::model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelProgress},
     models::{
@@ -28,8 +29,6 @@ use crate::{
     },
 };
 
-use super::safetensors::{StaticEmbeddingTable, load_static_embedding_table};
-
 pub(crate) struct Model2VecEmbeddingModel {
     entry: Model2VecConfig,
     info: EmbeddingModelInfo,
@@ -41,12 +40,7 @@ pub(crate) struct Model2VecEmbeddingModel {
 
 #[derive(Default)]
 struct ModelState {
-    loaded: Option<Arc<LoadedModel>>,
-}
-
-struct LoadedModel {
-    tokenizer: Arc<dyn TokenizerRuntime>,
-    table: StaticEmbeddingTable,
+    loaded: Option<Arc<StaticModel>>,
 }
 
 impl Model2VecEmbeddingModel {
@@ -86,7 +80,7 @@ impl Model2VecEmbeddingModel {
         &self,
         on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
         signal: Option<&CancellationToken>,
-    ) -> Result<Arc<LoadedModel>, ModelError> {
+    ) -> Result<Arc<StaticModel>, ModelError> {
         let mut state = self.state.lock().await;
         if let Some(loaded) = &state.loaded {
             return Ok(Arc::clone(loaded));
@@ -100,7 +94,7 @@ impl Model2VecEmbeddingModel {
         &self,
         on_progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
         signal: Option<&CancellationToken>,
-    ) -> Result<LoadedModel, ModelError> {
+    ) -> Result<StaticModel, ModelError> {
         let reporter = ModelDownloadProgressReporter::new(
             self.entry.reference,
             on_progress,
@@ -115,40 +109,58 @@ impl Model2VecEmbeddingModel {
             .dependencies
             .resolve_artifacts(self.entry, &self.model_cache_dir, &reporter, signal)
             .await?;
-        let model_path = resolved.model_path;
-        let tokenizer_source = resolved
-            .tokenizer_path
-            .parent()
-            .ok_or_else(|| ModelError::storage_failure("Tokenizer path has no parent"))?
-            .to_path_buf();
-        let config_path = tokenizer_source.join("tokenizer_config.json");
-        if !is_usable_model_file(&config_path).await {
-            tokio::task::spawn_blocking(move || {
-                atomic_write(
-                    &config_path,
-                    b"{\"tokenizer_class\":\"PreTrainedTokenizer\"}\n",
-                )
+        let (tokenizer, weights) = tokio::try_join!(
+            fs::read(resolved.tokenizer_path),
+            fs::read(resolved.model_path)
+        )
+        .map_err(|error| {
+            ModelError::storage_failure("Unable to read Model2Vec artifacts").with_cause(error)
+        })?;
+        check_cancelled(signal)?;
+        let entry = self.entry;
+        let model = self
+            .compute_runtime
+            .run(move || {
+                if entry.embedding_tensor != "embeddings" {
+                    return Err(ModelError::storage_failure(
+                        "Unsupported Model2Vec tensor name",
+                    ));
+                }
+                let model = if let Some(table) =
+                    dense_embedding_table(&weights, entry.embedding_tensor, entry.dimension)?
+                {
+                    // Release the serialized matrix before constructing the tokenizer.
+                    drop(weights);
+                    let tokenizer = Tokenizer::from_bytes(tokenizer).map_err(|error| {
+                        ModelError::storage_failure("Invalid Model2Vec tokenizer").with_cause(error)
+                    })?;
+                    StaticModel::from_owned(
+                        tokenizer,
+                        table.values,
+                        table.rows,
+                        table.dimension,
+                        entry.normalize,
+                        None,
+                        None,
+                    )
+                } else {
+                    StaticModel::from_bytes(tokenizer, weights, b"{}", Some(entry.normalize))
+                }
+                .map_err(|error| {
+                    ModelError::storage_failure("Invalid Model2Vec artifacts").with_cause(error)
+                })?;
+                if model.dim() != entry.dimension {
+                    return Err(ModelError::storage_failure(
+                        "Unexpected Model2Vec embedding dimension",
+                    ));
+                }
+                // Indexing uses the catalog budget when forming fragments. Encode the entire fragment.
+                Ok(model.with_max_length(None))
             })
-            .await
-            .map_err(|error| {
-                ModelError::storage_failure("Unable to complete tokenizer config write")
-                    .with_cause(error)
-            })?
-            .map_err(|error| {
-                ModelError::storage_failure("Unable to write tokenizer config").with_cause(error)
-            })?;
-        }
-        let table = self
-            .dependencies
-            .load_safetensors(
-                &model_path,
-                self.entry.embedding_tensor,
-                self.entry.dimension,
-            )
-            .await?;
-        let tokenizer = self.dependencies.load_tokenizer(&tokenizer_source).await?;
+            .await??;
+        check_cancelled(signal)?;
         reporter.finish();
-        Ok(LoadedModel { tokenizer, table })
+        Ok(model)
     }
 }
 
@@ -197,18 +209,20 @@ impl EmbeddingModel for Model2VecEmbeddingModel {
             })
             .collect::<Result<Vec<_>, ModelError>>()?;
         let signal = options.signal;
-        let entry = self.entry;
         let computation = self
             .compute_runtime
             .run(move || {
-                embed_model2vec_texts(
-                    &texts,
-                    loaded.tokenizer.as_ref(),
-                    &loaded.table,
-                    entry.max_input_tokens,
-                    entry.normalize,
-                    signal.as_ref(),
-                )
+                check_cancelled(signal.as_ref())?;
+                // The upstream tokenizer can panic on an invalid runtime encoding.
+                let vectors = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loaded.encode(&texts)
+                }))
+                .map_err(|_| ModelError::internal("Model2Vec tokenization failed"))?;
+                check_cancelled(signal.as_ref())?;
+                Ok::<_, ModelError>(EmbeddingResult {
+                    vectors,
+                    truncated: Vec::new(),
+                })
             })
             .await?;
         let result = computation.map_err(|cause| {
@@ -234,25 +248,11 @@ trait Model2VecDependencies: Send + Sync {
         reporter: &ModelDownloadProgressReporter,
         signal: Option<&CancellationToken>,
     ) -> Result<Model2VecResolvedArtifacts, ModelError>;
-
-    async fn load_tokenizer(&self, source: &Path) -> Result<Arc<dyn TokenizerRuntime>, ModelError>;
-
-    async fn load_safetensors(
-        &self,
-        path: &Path,
-        tensor_name: &str,
-        dimension: usize,
-    ) -> Result<StaticEmbeddingTable, ModelError>;
 }
 
 struct Model2VecResolvedArtifacts {
     model_path: PathBuf,
     tokenizer_path: PathBuf,
-}
-
-trait TokenizerRuntime: Send + Sync {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, ModelError>;
-    fn unknown_token_id(&self) -> Option<u32>;
 }
 
 struct DefaultModel2VecDependencies {
@@ -325,139 +325,6 @@ impl Model2VecDependencies for DefaultModel2VecDependencies {
                 })?,
         })
     }
-
-    async fn load_tokenizer(&self, source: &Path) -> Result<Arc<dyn TokenizerRuntime>, ModelError> {
-        let tokenizer_path = source.join("tokenizer.json");
-        let tokenizer_json = fs::read(&tokenizer_path).await.map_err(|error| {
-            ModelError::storage_failure(format!("Unable to read Model2Vec tokenizer: {error}"))
-        })?;
-        let mut tokenizer = Tokenizer::from_bytes(&tokenizer_json).map_err(|error| {
-            ModelError::storage_failure("Unable to load Model2Vec tokenizer").with_cause(error)
-        })?;
-        // Static embeddings have no positional context limit. The catalog budget
-        // is enforced in embed_model2vec_texts, which needs the complete token
-        // sequence to report truncation. Serialized tokenizer defaults (e.g.
-        // Potion Code's 512-token limit) must not silently shorten that sequence.
-        tokenizer.with_truncation(None).map_err(|error| {
-            ModelError::storage_failure("Unable to disable Model2Vec tokenizer truncation")
-                .with_cause(error)
-        })?;
-        let unknown_token_id = resolve_unknown_token_id(&tokenizer, &tokenizer_json);
-        Ok(Arc::new(HuggingFaceTokenizer {
-            tokenizer,
-            unknown_token_id,
-        }))
-    }
-
-    async fn load_safetensors(
-        &self,
-        path: &Path,
-        tensor_name: &str,
-        dimension: usize,
-    ) -> Result<StaticEmbeddingTable, ModelError> {
-        load_static_embedding_table(path, tensor_name, dimension).await
-    }
-}
-
-struct HuggingFaceTokenizer {
-    tokenizer: Tokenizer,
-    unknown_token_id: Option<u32>,
-}
-
-impl TokenizerRuntime for HuggingFaceTokenizer {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, ModelError> {
-        self.tokenizer
-            .encode(text, false)
-            .map(|encoding| encoding.get_ids().to_vec())
-            .map_err(|error| {
-                ModelError::internal("Model2Vec tokenization failed").with_cause(error)
-            })
-    }
-
-    fn unknown_token_id(&self) -> Option<u32> {
-        self.unknown_token_id
-    }
-}
-
-fn embed_model2vec_texts(
-    texts: &[String],
-    tokenizer: &dyn TokenizerRuntime,
-    table: &StaticEmbeddingTable,
-    max_input_tokens: usize,
-    normalize: bool,
-    signal: Option<&CancellationToken>,
-) -> Result<EmbeddingResult, ModelError> {
-    let mut vectors = Vec::with_capacity(texts.len());
-    let mut truncated = Vec::new();
-    let unknown_token_id = tokenizer.unknown_token_id();
-    for (index, text) in texts.iter().enumerate() {
-        check_cancelled(signal)?;
-        let encoded = tokenizer.encode(text)?;
-        if encoded.len() > max_input_tokens {
-            truncated.push(index);
-        }
-        let token_ids = encoded
-            .into_iter()
-            .take(max_input_tokens)
-            .filter(|token_id| Some(*token_id) != unknown_token_id)
-            .collect::<Vec<_>>();
-        vectors.push(embed_static_token_list(&token_ids, table, normalize)?);
-    }
-    check_cancelled(signal)?;
-    Ok(EmbeddingResult { vectors, truncated })
-}
-
-fn embed_static_token_list(
-    token_ids: &[u32],
-    table: &StaticEmbeddingTable,
-    normalize: bool,
-) -> Result<Vec<f32>, ModelError> {
-    let mut vector = vec![0.0_f64; table.dimension];
-    if token_ids.is_empty() {
-        return Ok(vec![0.0; table.dimension]);
-    }
-    for &token_id in token_ids {
-        let row = usize::try_from(token_id)
-            .map_err(|_| out_of_range_token_error(token_id, table.rows))?;
-        if row >= table.rows {
-            return Err(out_of_range_token_error(token_id, table.rows));
-        }
-        let start = row
-            .checked_mul(table.dimension)
-            .ok_or_else(|| ModelError::internal("Static embedding table offset overflow"))?;
-        for (column, value) in vector.iter_mut().enumerate() {
-            *value += f64::from(table.values[start + column]);
-        }
-    }
-    let divisor = f64::from(
-        u32::try_from(token_ids.len())
-            .map_err(|_| ModelError::internal("Model2Vec token count exceeds u32"))?,
-    );
-    let mut squared_norm = 0.0_f64;
-    for value in &mut vector {
-        *value /= divisor;
-        squared_norm += *value * *value;
-    }
-    if normalize && squared_norm > 0.0 {
-        let inverse_norm = squared_norm.sqrt().recip();
-        for value in &mut vector {
-            *value *= inverse_norm;
-        }
-    }
-    Ok(vector.into_iter().map(js_number_to_float32).collect())
-}
-
-// The TypeScript worker serializes its double-precision calculation through a
-// Float32Array before returning it. This narrowing is required for parity.
-#[allow(clippy::cast_possible_truncation)]
-fn js_number_to_float32(value: f64) -> f32 {
-    value as f32
-}
-
-fn out_of_range_token_error(token_id: u32, rows: usize) -> ModelError {
-    ModelError::internal(format!(
-        "Tokenizer returned out-of-range token id: id={token_id} rows={rows}"
-    ))
 }
 
 fn check_cancelled(signal: Option<&CancellationToken>) -> Result<(), ModelError> {
@@ -465,28 +332,6 @@ fn check_cancelled(signal: Option<&CancellationToken>) -> Result<(), ModelError>
         return Err(ModelError::cancelled("Model2Vec embedding was cancelled"));
     }
     Ok(())
-}
-
-fn resolve_unknown_token_id(tokenizer: &Tokenizer, bytes: &[u8]) -> Option<u32> {
-    let json: Value = serde_json::from_slice(bytes).ok()?;
-    let model = json.get("model")?;
-    if let Some(id) = model
-        .get("unk_id")
-        .and_then(Value::as_u64)
-        .and_then(|id| u32::try_from(id).ok())
-    {
-        return Some(id);
-    }
-    model
-        .get("unk_token")
-        .and_then(Value::as_str)
-        .and_then(|token| tokenizer.token_to_id(token))
-}
-
-async fn is_usable_model_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .await
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
 fn file_name(path: &str) -> Result<&str, ModelError> {

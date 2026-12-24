@@ -384,7 +384,10 @@ impl WordSourceMap {
                 }
             }
         }
-        Ok(combined.map_or(WordLocateOutcome::NoTextEvidence, WordLocateOutcome::Located))
+        Ok(combined.map_or(
+            WordLocateOutcome::NoTextEvidence,
+            WordLocateOutcome::Located,
+        ))
     }
 
     /// Locate a lexical/FTS match span while respecting semantic [`WordFieldOrigin`]:
@@ -473,7 +476,10 @@ impl WordSourceMap {
                 None => combined = Some(agg),
             }
         }
-        Ok(combined.map_or(WordLocateOutcome::NoTextEvidence, WordLocateOutcome::Located))
+        Ok(combined.map_or(
+            WordLocateOutcome::NoTextEvidence,
+            WordLocateOutcome::Located,
+        ))
     }
 
     pub(crate) fn validate(&self, text: &str) -> EngineResult<()> {
@@ -534,10 +540,7 @@ fn validate_page_list(pages: &[u32]) -> EngineResult<()> {
     Ok(())
 }
 
-fn push_unique_reason(
-    out: &mut Vec<WordPageUnavailableReason>,
-    reason: WordPageUnavailableReason,
-) {
+fn push_unique_reason(out: &mut Vec<WordPageUnavailableReason>, reason: WordPageUnavailableReason) {
     if !out.contains(&reason) {
         out.push(reason);
     }
@@ -717,8 +720,14 @@ mod tests {
         );
 
         // 4. Merging verified [8] + coarse [8, 9] preserves page 8 in BOTH independent dimensions!
-        let mut agg = map.locate_in_text(text, 14..18).expect("p8").into_aggregate();
-        let coarse = map.locate_in_text(text, 0..5).expect("coarse").into_aggregate();
+        let mut agg = map
+            .locate_in_text(text, 14..18)
+            .expect("p8")
+            .into_aggregate();
+        let coarse = map
+            .locate_in_text(text, 0..5)
+            .expect("coarse")
+            .into_aggregate();
         agg.merge(&coarse);
         assert_eq!(agg.verified_pages, vec![8]);
         assert_eq!(agg.coarse_evidence_pages, vec![8, 9]);

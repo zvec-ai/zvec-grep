@@ -4,7 +4,7 @@ use std::{collections::HashSet, path::PathBuf};
 
 use crate::{
     EngineError, EngineResult,
-    domain::FileId,
+    domain::{CollectionKind, FileId},
     storage::{
         IndexStore, IndexedSourceFile,
         types::{StorageSearchFilter, StorageSearchHit, StoredFileAttributes, StoredSearchData},
@@ -15,9 +15,6 @@ pub(crate) trait SearchStorage: Send + Sync {
     fn list_file_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>>;
     fn list_file_attributes(&self) -> EngineResult<Vec<StoredFileAttributes>>;
     fn has_non_unicode_file_names(&self) -> EngineResult<bool>;
-    fn has_indexed_fragments(&self) -> EngineResult<bool> {
-        Ok(true)
-    }
     /// Return the workspace's recorded [`FtsConfig`] when available so Word FTS evidence
     /// verification and shared-evidence aggregation honor the exact index analyzer (D03 / D22).
     fn fts_config(&self) -> Option<crate::domain::FtsConfig> {
@@ -50,7 +47,7 @@ pub(crate) trait SearchStorage: Send + Sync {
     ) -> EngineResult<Vec<StorageSearchHit>>;
     fn search_vector(
         &self,
-        model: &str,
+        kind: CollectionKind,
         vector: &[f32],
         limit: usize,
         filter: Option<&StorageSearchFilter>,
@@ -68,10 +65,6 @@ impl SearchStorage for IndexStore {
 
     fn has_non_unicode_file_names(&self) -> EngineResult<bool> {
         self.has_non_unicode_file_names()
-    }
-
-    fn has_indexed_fragments(&self) -> EngineResult<bool> {
-        Ok(self.count_fragments()? > 0)
     }
 
     fn fts_config(&self) -> Option<crate::domain::FtsConfig> {
@@ -113,11 +106,11 @@ impl SearchStorage for IndexStore {
 
     fn search_vector(
         &self,
-        model: &str,
+        kind: CollectionKind,
         vector: &[f32],
         limit: usize,
         filter: Option<&StorageSearchFilter>,
     ) -> EngineResult<Vec<StorageSearchHit>> {
-        self.search_vector(model, vector, limit, filter)
+        self.search_vector(kind, vector, limit, filter)
     }
 }

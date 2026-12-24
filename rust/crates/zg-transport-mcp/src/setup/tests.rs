@@ -22,7 +22,10 @@ impl IndexOperationProvider for ExistingIndex {
         panic!("existing indexes must never trigger initialization");
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("unexpected drop");
     }
 
@@ -122,7 +125,10 @@ impl IndexOperationProvider for Jobs {
         })
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("setup must never drop an index")
     }
 
@@ -335,6 +341,8 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
     let authorization = Phase::Authorization {
         options: Box::default(),
         target: IndexAuthorization {
+            images: false,
+            index_dir: None,
             workspace_roots: vec![root.clone()],
             root,
             model: "qwen/text-embedding-v4".into(),
@@ -369,6 +377,10 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
             ),
         ] {
             let (message, schema) = form(phase, version.as_ref());
+            if field == "decision" {
+                assert!(message.contains("any remote embedding model at any endpoint"));
+                assert!(message.contains("future watcher updates"));
+            }
             let request = ElicitRequestParams::FormElicitationParams {
                 meta: None,
                 message,
@@ -381,20 +393,14 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
                 .is_some_and(|version| *version >= ProtocolVersion::V_2025_11_25)
             {
                 let choices = property["oneOf"].as_array().expect("titled choices");
-                assert_eq!(
+                let fields = |key: &str| {
                     choices
                         .iter()
-                        .map(|choice| choice["const"].clone())
-                        .collect::<Value>(),
-                    values
-                );
-                assert_eq!(
-                    choices
-                        .iter()
-                        .map(|choice| choice["title"].clone())
-                        .collect::<Value>(),
-                    titles
-                );
+                        .map(|choice| choice[key].clone())
+                        .collect::<Value>()
+                };
+                assert_eq!(fields("const"), values);
+                assert_eq!(fields("title"), titles);
                 assert!(property.get("enumNames").is_none());
             } else {
                 assert_eq!(property["enum"], values);
@@ -856,6 +862,7 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
             .iter()
             .any(|c| c.reference == "http/private" && c.available())
     );
+    std::fs::write(root.path().join("document.txt"), "pending text").expect("document");
     let options = IndexOptions {
         root: Some(root.path().into()),
         embedding: Some(EmbeddingModelSpec {
@@ -871,10 +878,15 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
         .expect("valid test fixture")
         .expect("valid test fixture");
     assert_eq!(target.endpoint, "http://127.0.0.1:8080/v1/embeddings");
-    let approved =
-        SetupState::approve(&engine, options, target, &json!({"decision": "allow_once"}))
-            .await
-            .expect("valid test fixture");
+    let approved = SetupState::approve(
+        &engine,
+        options,
+        target,
+        &json!({"decision": "allow_once"}),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("valid test fixture");
     assert_eq!(approved.authorized_remote.len(), 1);
     assert!(approved.api_key.is_none());
     assert!(

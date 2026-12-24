@@ -48,7 +48,11 @@ pub struct OpcPackage<'a> {
 impl<'a> OpcPackage<'a> {
     /// Open and validate an OPC package from raw bytes under `limits`.
     #[allow(clippy::too_many_lines)]
-    pub fn from_bytes(bytes: &'a [u8], limits: OoxmlLimits, xml_budget: &mut XmlBudget) -> Result<Self> {
+    pub fn from_bytes(
+        bytes: &'a [u8],
+        limits: OoxmlLimits,
+        xml_budget: &mut XmlBudget,
+    ) -> Result<Self> {
         if (bytes.len() as u64) > limits.max_raw_file_bytes {
             return Err(OoxmlError::BudgetExceeded {
                 kind: "raw_file_bytes",
@@ -495,7 +499,9 @@ fn precheck_zip_central_directory(bytes: &[u8], limits: &OoxmlLimits) -> Result<
     const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
 
     if bytes.len() < 22 {
-        return Err(OoxmlError::InvalidZip("file shorter than ZIP EOCD".to_owned()));
+        return Err(OoxmlError::InvalidZip(
+            "file shorter than ZIP EOCD".to_owned(),
+        ));
     }
     let search_start = bytes.len().saturating_sub(22 + 65_535);
     let mut eocd_pos = None;
@@ -509,7 +515,9 @@ fn precheck_zip_central_directory(bytes: &[u8], limits: &OoxmlLimits) -> Result<
         }
     }
     let Some(pos) = eocd_pos else {
-        return Err(OoxmlError::InvalidZip("ZIP EOCD record not found".to_owned()));
+        return Err(OoxmlError::InvalidZip(
+            "ZIP EOCD record not found".to_owned(),
+        ));
     };
 
     let entries16 = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
@@ -537,7 +545,9 @@ fn precheck_zip_central_directory(bytes: &[u8], limits: &OoxmlLimits) -> Result<
         ]))
         .map_err(|_| OoxmlError::InvalidZip("ZIP64 EOCD offset overflow".to_owned()))?;
         if z64_off + 56 > bytes.len() || bytes[z64_off..z64_off + 4] != ZIP64_EOCD_SIG {
-            return Err(OoxmlError::InvalidZip("invalid ZIP64 EOCD record".to_owned()));
+            return Err(OoxmlError::InvalidZip(
+                "invalid ZIP64 EOCD record".to_owned(),
+            ));
         }
         let e = u64::from_le_bytes([
             bytes[z64_off + 32],
@@ -588,7 +598,9 @@ fn validate_zip_entry_name(name: &str) -> Result<String> {
         || name.starts_with('/')
         || name.contains('\\')
         || name.contains('\0')
-        || (name.len() >= 2 && name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[1] == b':')
+        || (name.len() >= 2
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.as_bytes()[1] == b':')
     {
         return Err(OoxmlError::UnsafePath {
             context: "zip_entry_name",
@@ -706,7 +718,11 @@ pub fn preflight_docx_media_bytes(bytes: &[u8], limits: OoxmlLimits) -> DocxMedi
         Err(OoxmlError::BudgetExceeded { .. }) => return DocxMediaPreflight::Uncertain,
         Ok(None) | Err(_) => return DocxMediaPreflight::Absent,
     };
-    if package.content_types().validate_docx_main_part(&main_part).is_err() {
+    if package
+        .content_types()
+        .validate_docx_main_part(&main_part)
+        .is_err()
+    {
         return DocxMediaPreflight::Absent;
     }
 
@@ -841,7 +857,8 @@ fn scan_xml_part_for_media(
                     } else if ns == OoxmlNs::WpDrawing && local_str == "docPr" {
                         match read_attrs(&reader, e, part_path, xml_budget) {
                             Ok(attrs) => {
-                                if let Some(hidden) = attr_val(&attrs, OoxmlNs::None, "hidden", true)
+                                if let Some(hidden) =
+                                    attr_val(&attrs, OoxmlNs::None, "hidden", true)
                                     && parse_on_off_str(hidden) == Some(true)
                                 {
                                     drawing_hidden = true;

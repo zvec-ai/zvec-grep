@@ -349,7 +349,10 @@ mod tests {
                 scope: scope.map(str::to_owned),
                 ..CodeMetadata::default()
             })),
-            vec![EntityFragment::simple(FragmentId::new(&entity_id, 0), Range::Full)],
+            vec![EntityFragment::simple(
+                FragmentId::new(&entity_id, 0),
+                Range::Full,
+            )],
         )
         .expect("entity")
     }

@@ -108,12 +108,7 @@ fn read_initial_fat_sectors(bytes: &[u8], _sector_size: usize) -> Vec<u32> {
         if pos + 4 > bytes.len() {
             break;
         }
-        let sec = u32::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]);
+        let sec = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
         if sec >= 0xFFFF_FFFC {
             break;
         }
@@ -148,7 +143,9 @@ fn next_fat_sector(
 
 fn decode_utf16le_name(raw: &[u8]) -> String {
     let units = raw
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
     char::decode_utf16(units)
         .map(|r| r.unwrap_or('\u{FFFD}'))

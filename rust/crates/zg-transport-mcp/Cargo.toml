@@ -10,9 +10,9 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64 = "0.23.1"
-chrono.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 http.workspace = true
-ignore.workspace = true
+ripgrep.workspace = true
 rmcp = { workspace = true, features = ["elicitation"] }
 schemars.workspace = true
 serde.workspace = true
@@ -21,12 +21,14 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 tokio-util.workspace = true
 uuid.workspace = true
-zg-cli = { path = "../zg-cli" }
+zg-app = { path = "../zg-app" }
 zg-engine = { path = "../zg-engine" }
 
 [dev-dependencies]
 image.workspace = true
 jsonschema.workspace = true
+# Consent tests reorder JSON keys to exercise request binding.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile.workspace = true
 zip.workspace = true
 zg-testkit = { path = "../zg-testkit" }

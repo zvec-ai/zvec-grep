@@ -2,8 +2,8 @@ use std::fmt;
 
 use crate::{EngineError, EngineResult};
 
-use super::path::SourcePath;
 use super::media::{FileDerivedStatus, MediaOccurrence};
+use super::path::SourcePath;
 
 /// A file relative to the workspace root.
 #[derive(Clone, Debug, Eq, PartialEq)]

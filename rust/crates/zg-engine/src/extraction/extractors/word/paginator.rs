@@ -530,12 +530,7 @@ fn is_font_fingerprint_file(path: &Path) -> bool {
         })
 }
 
-fn collect_font_entries(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<(String, u64, u64)>,
-) {
+fn collect_font_entries(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64, u64)>) {
     if depth > MAX_FONT_FINGERPRINT_DEPTH || out.len() >= MAX_FONT_FINGERPRINT_FILES {
         return;
     }
@@ -694,7 +689,10 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
         let Some(soffice) = &self.discovered_soffice else {
             return WordPaginationResult::unavailable(
                 WordPageUnavailableReason::LayoutEngineUnavailable,
-                Some("LibreOffice (soffice) is not installed; Word page numbers unavailable".to_owned()),
+                Some(
+                    "LibreOffice (soffice) is not installed; Word page numbers unavailable"
+                        .to_owned(),
+                ),
                 false,
             );
         };
@@ -798,7 +796,10 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
             let stderr_future = async {
                 let mut buf = Vec::new();
                 if let Some(pipe) = stderr_pipe {
-                    let _ = pipe.take(MAX_PAGINATION_STDERR_BYTES).read_to_end(&mut buf).await;
+                    let _ = pipe
+                        .take(MAX_PAGINATION_STDERR_BYTES)
+                        .read_to_end(&mut buf)
+                        .await;
                 }
                 buf
             };
@@ -904,8 +905,8 @@ impl WordPaginatorPort for LibreOfficePdfPaginator {
         // worker completion (D08).
         let page_texts = match run_blocking_with_held_permit(permit, deadline, &signal, move || {
             let _keep_tmp = tmp;
-            let pdf_bytes = std::fs::read(&pdf_path)
-                .map_err(|err| format!("read generated PDF: {err}"))?;
+            let pdf_bytes =
+                std::fs::read(&pdf_path).map_err(|err| format!("read generated PDF: {err}"))?;
             extract_pdf_page_texts(&pdf_bytes)
         })
         .await
@@ -1163,11 +1164,8 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
         // Independently verify paragraph list marker right before the verified paragraph-start
         // body anchor (`para_start_anchor`, NEVER a mid-paragraph partial sub-span — D01).
         if let Some(ref marker) = unit.list_marker {
-            let marker_loc = verify_list_marker_at_anchor(
-                marker,
-                alignment.para_start_anchor,
-                &norm_pages,
-            );
+            let marker_loc =
+                verify_list_marker_at_anchor(marker, alignment.para_start_anchor, &norm_pages);
             list_marker_locations.insert(unit.block_id, marker_loc);
         }
 
@@ -1241,11 +1239,8 @@ pub(crate) fn align_document_with_page_texts_and_media_proof(
                 }],
             );
             if let Some(ref marker) = unit.list_marker {
-                let marker_loc = verify_list_marker_at_anchor(
-                    marker,
-                    Some((prev_p, match_start)),
-                    &norm_pages,
-                );
+                let marker_loc =
+                    verify_list_marker_at_anchor(marker, Some((prev_p, match_start)), &norm_pages);
                 list_marker_locations.insert(unit.block_id, marker_loc);
             }
         }
@@ -1669,7 +1664,10 @@ fn push_merged_subspan(out: &mut Vec<AlignedSubSpan>, next: AlignedSubSpan) {
 fn is_bounded_match(page: &str, start: usize, end: usize) -> bool {
     let needle = &page[start..end];
     let first_is_alnum = needle.chars().next().is_some_and(char::is_alphanumeric);
-    let last_is_alnum = needle.chars().next_back().is_some_and(char::is_alphanumeric);
+    let last_is_alnum = needle
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric);
     let left_ok = !first_is_alnum
         || start == 0
         || !page[..start]

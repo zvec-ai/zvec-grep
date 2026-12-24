@@ -9,17 +9,20 @@ use crate::{
     EngineError, EngineResult,
     domain::{
         ByteRange, Content, Entity, EntityFragment, EntityId, EntityMetadata, EntitySourceMap,
-        FileFormat, FileId, FragmentId, ImageContent, MediaEntityRef, PdfRange, PdfSourceMap,
-        Range, TextRange, WordFieldOrigin, WordRange, WordSourceMap,
+        FileFormat, FileId, FragmentId, ImageSummary, IndexedEntity, MediaEntityRef, PdfRange,
+        PdfSourceMap, Range, TextRange, WordFieldOrigin, WordRange, WordSourceMap,
     },
 };
 
-/// One canonical entity record contains its content once and all fragment selectors.
+/// File records own paths. An image entity adds only format and encoded length.
 pub(super) fn encode_entity(entity: &Entity) -> EngineResult<String> {
     encode(EntityRecord::from(entity), "entity")
 }
 
-pub(super) fn decode_entity(json: &str, metadata: Option<&EntityMetadata>) -> EngineResult<Entity> {
+pub(super) fn decode_entity(
+    json: &str,
+    metadata: Option<&EntityMetadata>,
+) -> EngineResult<IndexedEntity> {
     let record: EntityRecord<'static> = decode(json, "entity")?;
     record
         .into_entity(metadata)
@@ -83,7 +86,7 @@ impl<'a> From<&'a Entity> for EntityRecord<'a> {
 }
 
 impl EntityRecord<'_> {
-    fn into_entity(self, metadata: Option<&EntityMetadata>) -> EngineResult<Entity> {
+    fn into_entity(self, metadata: Option<&EntityMetadata>) -> EngineResult<IndexedEntity> {
         let source_map = match (self.source_map, self.word_source_map) {
             (Some(_), Some(_)) => {
                 return Err(EngineError::invalid_argument(
@@ -98,7 +101,25 @@ impl EntityRecord<'_> {
             EntityId::from_string(self.id.into_owned()),
             FileId::new(self.file_id),
             self.source_range.try_into()?,
-            decode_content(self.content)?,
+            match self.content {
+                ContentRecord::Text(text) => Content::Text(text.into_owned()),
+                ContentRecord::Code(code) => Content::Code(code.into_owned()),
+                ContentRecord::MediaRef(media) => {
+                    let media = media.into_owned();
+                    media.validate()?;
+                    Content::MediaRef(media)
+                }
+                ContentRecord::Image { format, byte_len } => {
+                    if byte_len == 0
+                        || !format
+                            .categories()
+                            .contains(&crate::domain::FileCategory::Image)
+                    {
+                        return Err(EngineError::invalid_argument("invalid image metadata"));
+                    }
+                    Content::Image(ImageSummary { format, byte_len })
+                }
+            },
             metadata.cloned(),
             self.fragments
                 .into_iter()
@@ -122,26 +143,8 @@ impl EntityRecord<'_> {
 enum ContentRecord<'a> {
     Text(Cow<'a, str>),
     Code(Cow<'a, str>),
-    Image {
-        format: FileFormat,
-        #[serde(with = "image_bytes")]
-        data: Cow<'a, [u8]>,
-    },
+    Image { format: FileFormat, byte_len: usize },
     MediaRef(Cow<'a, MediaEntityRef>),
-}
-
-mod image_bytes {
-    use std::borrow::Cow;
-
-    use serde::Deserializer;
-
-    pub(super) use crate::utils::base64_bytes::serialize;
-
-    pub(super) fn deserialize<'de, 'a, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Cow<'a, [u8]>, D::Error> {
-        crate::utils::base64_bytes::deserialize(deserializer).map(Cow::Owned)
-    }
 }
 
 fn encode_content(content: &Content) -> ContentRecord<'_> {
@@ -150,25 +153,10 @@ fn encode_content(content: &Content) -> ContentRecord<'_> {
         Content::Code(text) => ContentRecord::Code(text.as_str().into()),
         Content::Image(image) => ContentRecord::Image {
             format: image.format(),
-            data: image.data().into(),
+            byte_len: image.data().len(),
         },
         Content::MediaRef(media) => ContentRecord::MediaRef(Cow::Borrowed(media)),
     }
-}
-
-fn decode_content(content: ContentRecord<'_>) -> EngineResult<Content> {
-    Ok(match content {
-        ContentRecord::Text(text) => Content::Text(text.into_owned()),
-        ContentRecord::Code(text) => Content::Code(text.into_owned()),
-        ContentRecord::Image { format, data } => {
-            Content::Image(ImageContent::new(data.into_owned(), format)?)
-        }
-        ContentRecord::MediaRef(media) => {
-            let media = media.into_owned();
-            media.validate()?;
-            Content::MediaRef(media)
-        }
-    })
 }
 
 #[derive(Serialize, Deserialize)]

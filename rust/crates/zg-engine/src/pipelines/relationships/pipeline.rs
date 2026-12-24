@@ -2,10 +2,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::ControlFlow,
     path::PathBuf,
 };
-
-use super::{rust_modules::RustModules, storage::RelationshipStorage};
 
 use tokio_util::sync::CancellationToken;
 
@@ -13,12 +12,16 @@ use crate::{
     EngineError, EngineResult,
     api::relationships::{
         MAX_SYMBOL_MATCHES, RelationshipEdge, RelationshipOptions, RelationshipResult,
-        SymbolDefinition, SymbolRelationships,
+        SymbolRelationships,
     },
-    domain::{
-        Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind, Language, Range,
+    domain::{Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind},
+    pipelines::symbols::{
+        lookup::{
+            compare_symbols, describe, lexical_scope, load_symbols, select_exact, symbol_filter,
+            visit_symbols,
+        },
+        storage::SymbolStorage,
     },
-    pipelines::indexed_search::path_filter::resolve_glob_filter,
     storage::{
         ReadView,
         graph::Direction,
@@ -29,55 +32,29 @@ use crate::{
 const MAX_SYMBOL_SUGGESTIONS: usize = 5;
 const ENDPOINT_BATCH_SIZE: usize = 256;
 
-pub(super) fn normalize(options: &RelationshipOptions) -> EngineResult<(String, Option<String>)> {
-    options.validate()?;
-    Ok(split_symbol(options.symbol.trim()))
-}
-
-fn split_symbol(symbol: &str) -> (String, Option<String>) {
-    let (absolute, path) = symbol
-        .strip_prefix("::")
-        .map_or((false, symbol), |rest| (true, rest));
-    let (scope, name) = match path.rsplit_once("::") {
-        Some((scope, name)) => (Some(scope), name),
-        // `::main` names a top-level definition; plain `main` matches any scope.
-        None if absolute => (Some(""), path),
-        None => (None, path),
-    };
-    (name.to_owned(), scope.map(|scope| scope.replace('.', "::")))
+fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        return Err(EngineError::cancelled("relationship query was cancelled"));
+    }
+    Ok(())
 }
 
 pub(super) fn query_symbols(
-    storage: &impl RelationshipStorage,
-    name: &str,
-    scope: Option<&str>,
+    storage: &impl SymbolStorage,
     options: &RelationshipOptions,
     direction: Direction,
 ) -> EngineResult<RelationshipResult> {
     check_cancelled(options.signal.as_ref())?;
-    let filter = resolve_glob_filter(
-        std::path::Path::new(""),
-        &options.globs,
-        || storage.has_non_unicode_file_names(),
-        false,
-        || storage.list_file_paths(),
-    )?;
-    let mut result =
-        collect_relationships(storage, name, scope, Some(&filter), options, direction)?;
-    result.matches.sort_by(|a, b| {
-        a.symbol
-            .file_path
-            .cmp(&b.symbol.file_path)
-            .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
-            .then_with(|| a.symbol.name.cmp(&b.symbol.name))
-    });
+    let filter = symbol_filter(storage, &options.globs)?;
+    let mut result = collect_relationships(storage, Some(&filter), options, direction)?;
+    result
+        .matches
+        .sort_by(|a, b| compare_symbols(&a.symbol, &b.symbol));
     Ok(result)
 }
 
 fn collect_relationships(
-    storage: &impl RelationshipStorage,
-    name: &str,
-    scope: Option<&str>,
+    storage: &impl SymbolStorage,
     filter: Option<&StorageSearchFilter>,
     options: &RelationshipOptions,
     direction: Direction,
@@ -85,24 +62,12 @@ fn collect_relationships(
     check_cancelled(options.signal.as_ref())?;
     // Selection reads metadata, file records and bodies together: file_id alone
     // cannot detect a same-ID rewrite between these steps.
-    // Preserve literal dots (e.g. api::user.get) before trying dotted qualification.
-    let dotted = split_symbol(&options.symbol.trim().replace('.', "::"));
-    let (mut name, mut scope) = (name, scope);
-    let definitions = storage.read_snapshot(|view| {
+    let (name, scope, definitions) = storage.read_snapshot(|view| {
         check_cancelled(options.signal.as_ref())?;
         view.ensure_graph()?;
-        let definitions = find_symbols(view, name, scope, filter)?;
-        if definitions.is_empty()
-            && name
-                .rsplit_once('.')
-                .is_some_and(|(scope, name)| !scope.is_empty() && !name.is_empty())
-        {
-            name = &dotted.0;
-            scope = dotted.1.as_deref();
+        select_exact(&options.symbol, |name, scope| {
             find_symbols(view, name, scope, filter)
-        } else {
-            Ok(definitions)
-        }
+        })
     })?;
     let definitions = prefer_definitions(definitions);
     let mut matches = Vec::new();
@@ -131,7 +96,7 @@ fn collect_relationships(
     if matches.is_empty() {
         if scope.is_some() {
             suggestions = storage
-                .read_snapshot(|view| suggest_exact_symbols(view, name, filter))
+                .read_snapshot(|view| suggest_exact_symbols(view, &name, filter))
                 .unwrap_or_default()
                 .iter()
                 .filter_map(describe)
@@ -141,7 +106,7 @@ fn collect_relationships(
             // Suggestions are optional: FTS syntax/storage errors must not turn
             // a successful exact lookup with no usable matches into a failed query.
             suggestions = storage
-                .read_snapshot(|view| suggest_symbols(view, name, filter))
+                .read_snapshot(|view| suggest_symbols(view, &name, filter))
                 .unwrap_or_default()
                 .iter()
                 .filter_map(describe)
@@ -152,13 +117,6 @@ fn collect_relationships(
         matches,
         suggestions,
     })
-}
-
-fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
-    if signal.is_some_and(CancellationToken::is_cancelled) {
-        return Err(EngineError::cancelled("relationship query was cancelled"));
-    }
-    Ok(())
 }
 
 /// Drops the pure declarations among equally named definitions.
@@ -268,28 +226,6 @@ fn collect_match(
     }))
 }
 
-fn describe(stored: &StoredEntity) -> Option<SymbolDefinition> {
-    let Some(EntityMetadata::Code(metadata)) = stored.entity.metadata() else {
-        return None;
-    };
-    let name = metadata
-        .symbol_name
-        .as_deref()
-        .filter(|name| !name.is_empty())?;
-    let Range::Text(range) = stored.entity.source_range() else {
-        return None;
-    };
-    Some(SymbolDefinition {
-        name: match metadata.scope.as_deref().filter(|scope| !scope.is_empty()) {
-            Some(scope) => format!("{scope}::{name}"),
-            None => name.to_owned(),
-        },
-        file_path: stored.file.relative_path().to_path_buf(),
-        start_line: range.start_line(),
-        end_line: range.end_line(),
-    })
-}
-
 /// Bounded best-effort suggestions, never relationship query roots.
 /// Do not require the requested scope: a misspelled scope is a useful retry case.
 fn suggest_symbols(
@@ -368,70 +304,24 @@ fn select_symbols(
     filter: Option<&StorageSearchFilter>,
     limit: usize,
 ) -> EngineResult<Vec<(EntityId, FileRecord)>> {
-    if name.is_empty() {
-        return Err(EngineError::invalid_argument(
-            "symbol name must not be empty",
-        ));
-    }
-    let ids = storage.find_symbol_entity_ids(name, filter)?;
     let mut selected = Vec::new();
-    let mut modules = RustModules::default();
-    'batches: for batch in ids.chunks(128) {
-        let mut owners: HashMap<_, _> = storage
-            .fetch_code_metadata(batch)?
-            .into_iter()
-            .filter_map(|(id, (file_id, metadata))| {
-                (metadata.symbol_name.as_deref() == Some(name)
-                    && scope.is_none_or(|scope| {
-                        metadata.scope.as_deref().unwrap_or("").replace('.', "::") == scope
-                            || metadata.language == Some(Language::Rust)
-                    }))
-                .then_some((id, (file_id, metadata)))
-            })
-            .collect();
-        let file_ids: Vec<_> = owners
-            .values()
-            .map(|(file_id, _)| *file_id)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let files = storage.fetch_files(&file_ids)?;
-        for id in batch {
-            if let Some((file_id, metadata)) = owners.remove(id)
-                && let Some(file) = files
-                    .get(&file_id)
-                    .filter(|file| file.index_status().is_indexed())
-            {
-                if let Some(scope) = scope
-                    && metadata.scope.as_deref().unwrap_or("").replace('.', "::") != scope
-                    && !modules.matches_scope(storage, file, &metadata, scope)?
-                {
-                    continue;
-                }
-                selected.push((id.clone(), file.clone()));
-                if selected.len() == limit {
-                    break 'batches;
-                }
+    visit_symbols(
+        storage,
+        name,
+        scope,
+        filter,
+        || Ok(()),
+        |code, scope| lexical_scope(code) == scope,
+        |id, file, _| {
+            selected.push((id.clone(), file.clone()));
+            if selected.len() == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-        }
-    }
+        },
+    )?;
     Ok(selected)
-}
-
-fn load_symbols(
-    storage: &ReadView<'_>,
-    selected: Vec<(EntityId, FileRecord)>,
-) -> EngineResult<Vec<StoredEntity>> {
-    let ids: Vec<_> = selected.iter().map(|(id, _)| id.clone()).collect();
-    let mut entities = storage.fetch_entities(&ids)?;
-    // Selection already read and checked these records under the same store lock.
-    Ok(selected
-        .into_iter()
-        .filter_map(|(id, file)| {
-            let entity = entities.remove(&id)?;
-            (entity.file_id() == file.id()).then_some(StoredEntity { entity, file })
-        })
-        .collect())
 }
 
 /// Filter resolved edges by endpoint visibility before applying the limit.
