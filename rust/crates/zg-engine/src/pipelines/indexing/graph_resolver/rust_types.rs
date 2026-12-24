@@ -13,10 +13,43 @@ use super::{ConfigDependencies, IndexStore, ResolutionSnapshot, RuleCaches, is_t
 
 #[derive(Default)]
 pub(super) struct TypeCache {
-    identities: HashMap<(u32, String), (u32, String)>,
+    identities: HashMap<(u32, String), CachedIdentity>,
     imports: HashMap<u32, Arc<Imports>>,
     modules: HashMap<u32, Module>,
     crate_directories: HashMap<String, Option<String>>,
+}
+
+/// Bounded join-semilattice over the terminal type declarations reachable from
+/// one `(file, scope)` node in the static import graph. Caching each queried
+/// root node as `F(T(root))` and joining cached entries during subsequent
+/// traversals is provably order-independent across arbitrary DAGs and cycles.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CachedIdentity {
+    /// Zero terminal declarations reachable (a pure import cycle).
+    Unresolved,
+    /// Exactly one terminal declaration reachable.
+    Unique((u32, String)),
+    /// Two or more distinct terminal declarations reachable.
+    Ambiguous,
+}
+
+impl CachedIdentity {
+    fn join(&mut self, other: &Self) {
+        match (&*self, other) {
+            (_, Self::Unresolved) | (Self::Ambiguous, _) => {}
+            (Self::Unresolved, _) | (_, Self::Ambiguous) => *self = other.clone(),
+            (Self::Unique(left), Self::Unique(right)) if left == right => {}
+            (Self::Unique(_), Self::Unique(_)) => *self = Self::Ambiguous,
+        }
+    }
+
+    fn record_terminal(&mut self, terminal: (u32, String)) {
+        match self {
+            Self::Unresolved => *self = Self::Unique(terminal),
+            Self::Unique(existing) if *existing == terminal => {}
+            Self::Unique(_) | Self::Ambiguous => *self = Self::Ambiguous,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -31,161 +64,91 @@ struct Module {
     directory: String,
 }
 
-const MAX_GLOB_DEPTH: usize = 8;
-
-enum IdentityOutcome {
-    /// Resolved to a canonical type identity. `min_back` is the lowest active
-    /// `visiting` depth reached via a cycle back-edge; when `Some(depth)` with
-    /// `depth < base_depth`, this result depended on an unfinished ancestor
-    /// and must not be cached yet.
-    Resolved {
-        identity: (u32, String),
-        min_back: Option<usize>,
-    },
-    /// Every explored path led only into active cycle back-edges, with no
-    /// concrete declaration reached and no depth truncation.
-    CycleOnly { min_back: usize },
-    /// Exploration hit `glob_depth == 0`, so reachability is incomplete.
-    Truncated,
+enum NodeExpansion {
+    Terminal,
+    Neighbors(Vec<(u32, String)>),
 }
 
-enum IdentityStep {
-    Next((u32, String)),
-    Done(IdentityOutcome),
-}
-
+/// Resolves a Rust type identity by full iterative reachability over the
+/// finite `(file, scope)` import graph (named reexports and glob reexports),
+/// with no arbitrary hop cutoff and order-independent semilattice caching.
+/// Pure cycles and ambiguous multi-target globs fall back to `(file, scope)`
+/// so same-file calls keep resolving while cross-file mismatches stay blocked.
 pub(super) fn identity(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     file: u32,
     scope: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<(u32, String)>> {
-    let mut visiting = HashMap::new();
-    match identity_inner(
-        store,
-        snapshot,
-        file,
-        scope,
-        caches,
-        MAX_GLOB_DEPTH,
-        &mut visiting,
-    )? {
-        IdentityOutcome::Resolved { identity, .. } => Ok(Some(identity)),
-        IdentityOutcome::CycleOnly { .. } | IdentityOutcome::Truncated => Ok(None),
+) -> crate::EngineResult<(u32, String)> {
+    let root = (file, scope.to_owned());
+    if let Some(cached) = caches.rust_types.identities.get(&root) {
+        return Ok(materialize_identity(cached, &root));
     }
-}
-
-/// Resolves a Rust type identity along reexport chains. Single-path named
-/// reexports and single-successor glob hops are walked iteratively with cycle
-/// detection (no arbitrary hop cutoff), while multi-branch glob fan-out bounds
-/// recursion via `glob_depth`. Active cycle back-edges are separated from depth
-/// truncation so cyclic glob reexports with a unique reachable declaration
-/// still resolve cleanly without caching intermediate nodes that depend on an
-/// active ancestor.
-fn identity_inner(
-    store: &IndexStore,
-    snapshot: &ResolutionSnapshot,
-    file: u32,
-    scope: &str,
-    caches: &mut RuleCaches,
-    glob_depth: usize,
-    visiting: &mut HashMap<(u32, String), usize>,
-) -> crate::EngineResult<IdentityOutcome> {
-    let base_depth = visiting.len();
-    let mut current = (file, scope.to_owned());
-    let mut chain = Vec::new();
-    let outcome = loop {
-        if glob_depth > 0
-            && let Some(identity) = caches.rust_types.identities.get(&current)
+    let mut visited = HashSet::from([root.clone()]);
+    let mut worklist = vec![root.clone()];
+    let mut outcome = CachedIdentity::Unresolved;
+    while let Some(current) = worklist.pop() {
+        if current != root
+            && let Some(cached) = caches.rust_types.identities.get(&current)
         {
-            break Ok(IdentityOutcome::Resolved {
-                identity: identity.clone(),
-                min_back: None,
-            });
+            outcome.join(cached);
+            if outcome == CachedIdentity::Ambiguous {
+                break;
+            }
+            continue;
         }
-        if let Some(&depth) = visiting.get(&current) {
-            break Ok(IdentityOutcome::CycleOnly { min_back: depth });
-        }
-        let depth = visiting.len();
-        visiting.insert(current.clone(), depth);
-        chain.push(current.clone());
-        match step_identity(store, snapshot, &current, caches, glob_depth, visiting) {
-            Ok(IdentityStep::Next(next)) => current = next,
-            Ok(IdentityStep::Done(result)) => break Ok(result),
-            Err(error) => break Err(error),
-        }
-    };
-    for node in &chain {
-        visiting.remove(node);
-    }
-    let outcome = outcome?;
-    match outcome {
-        IdentityOutcome::Resolved { identity, min_back } => {
-            if min_back.is_none_or(|depth| depth >= base_depth) {
-                for node in chain {
-                    caches.rust_types.identities.insert(node, identity.clone());
+        match expand_node(store, snapshot, &current, caches)? {
+            NodeExpansion::Terminal => {
+                outcome.record_terminal(current);
+                if outcome == CachedIdentity::Ambiguous {
+                    break;
                 }
-                Ok(IdentityOutcome::Resolved {
-                    identity,
-                    min_back: None,
-                })
-            } else {
-                Ok(IdentityOutcome::Resolved { identity, min_back })
+            }
+            NodeExpansion::Neighbors(neighbors) => {
+                for next in neighbors {
+                    if visited.insert(next.clone()) {
+                        worklist.push(next);
+                    }
+                }
             }
         }
-        IdentityOutcome::CycleOnly { min_back } => Ok(IdentityOutcome::CycleOnly { min_back }),
-        IdentityOutcome::Truncated => Ok(IdentityOutcome::Truncated),
     }
+    let resolved = materialize_identity(&outcome, &root);
+    caches.rust_types.identities.insert(root, outcome);
+    Ok(resolved)
 }
 
-fn step_identity(
+fn expand_node(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
-    key: &(u32, String),
+    current: &(u32, String),
     caches: &mut RuleCaches,
-    glob_depth: usize,
-    visiting: &mut HashMap<(u32, String), usize>,
-) -> crate::EngineResult<IdentityStep> {
-    let file = key.0;
-    let scope = key.1.as_str();
-    let (name, arguments) = scope.find('<').map_or((scope, ""), |at| scope.split_at(at));
-    // A local type declaration in this file defines `name`'s canonical identity;
-    // imports are aggregated file-wide, so a nested `mod tests` or function-local
-    // `use` must never override the file's own declaration.
-    if declares_type(store, snapshot, file, name)? {
-        return Ok(IdentityStep::Done(IdentityOutcome::Resolved {
-            identity: key.clone(),
-            min_back: None,
-        }));
+) -> crate::EngineResult<NodeExpansion> {
+    let (cur_file, cur_scope) = current;
+    let (name, arguments) = cur_scope
+        .find('<')
+        .map_or((cur_scope.as_str(), ""), |at| cur_scope.split_at(at));
+    // A local type declaration in this file defines `name`'s canonical
+    // identity; file-aggregated imports from nested `mod tests` or local
+    // function scopes must never override the file's own declaration.
+    if declares_type(store, snapshot, *cur_file, name)? {
+        return Ok(NodeExpansion::Terminal);
     }
-    let imports = imports(store, file, caches)?;
+    let imports = imports(store, *cur_file, caches)?;
     let path = match imports.named.get(name) {
         Some(Some(path)) => Some(path.as_str()),
-        Some(None) => {
-            return Ok(IdentityStep::Done(IdentityOutcome::Resolved {
-                identity: key.clone(),
-                min_back: None,
-            }));
-        }
-        None if imports.globs.is_empty() => {
-            return Ok(IdentityStep::Done(IdentityOutcome::Resolved {
-                identity: key.clone(),
-                min_back: None,
-            }));
-        }
+        Some(None) => return Ok(NodeExpansion::Terminal),
+        None if imports.globs.is_empty() => return Ok(NodeExpansion::Terminal),
         None => None,
     };
-    let Some(source) = snapshot.file_path(file) else {
-        return Ok(IdentityStep::Done(IdentityOutcome::Resolved {
-            identity: key.clone(),
-            min_back: None,
-        }));
+    let Some(source) = snapshot.file_path(*cur_file) else {
+        return Ok(NodeExpansion::Terminal);
     };
     let context = caches
         .rust_types
         .modules
-        .entry(file)
+        .entry(*cur_file)
         .or_insert_with(|| {
             Module::new(
                 source,
@@ -195,59 +158,66 @@ fn step_identity(
             )
         })
         .clone();
-    let Some(path) = path else {
-        let Some(targets) = collect_glob_targets(snapshot, key, &context, &imports.globs) else {
-            return Ok(IdentityStep::Done(IdentityOutcome::Resolved {
-                identity: key.clone(),
-                min_back: None,
-            }));
-        };
-        return match targets.as_slice() {
-            [] => Ok(IdentityStep::Done(IdentityOutcome::Resolved {
-                identity: key.clone(),
-                min_back: None,
-            })),
-            // A single-successor glob chain carries no fan-out; advance
-            // iteratively without consuming `glob_depth`, matching named chains.
-            [only] => Ok(IdentityStep::Next((*only, key.1.clone()))),
-            _ if glob_depth == 0 => Ok(IdentityStep::Done(IdentityOutcome::Truncated)),
-            _ => Ok(IdentityStep::Done(glob_identity(
-                store, snapshot, key, &targets, caches, glob_depth, visiting,
-            )?)),
-        };
+    if let Some(path) = path {
+        return Ok(
+            match named_target(snapshot, *cur_file, path, arguments, &context) {
+                Some(next) => NodeExpansion::Neighbors(vec![next]),
+                None => NodeExpansion::Terminal,
+            },
+        );
+    }
+    let Some(targets) = collect_glob_targets(snapshot, current, &context, &imports.globs) else {
+        return Ok(NodeExpansion::Terminal);
     };
-    let Some((module, original)) = path.rsplit_once("::") else {
-        return Ok(IdentityStep::Done(IdentityOutcome::Resolved {
-            identity: key.clone(),
-            min_back: None,
-        }));
-    };
+    if targets.is_empty() {
+        return Ok(NodeExpansion::Terminal);
+    }
+    Ok(NodeExpansion::Neighbors(
+        targets
+            .into_iter()
+            .map(|target_file| (target_file, cur_scope.clone()))
+            .collect(),
+    ))
+}
+
+fn materialize_identity(cached: &CachedIdentity, root: &(u32, String)) -> (u32, String) {
+    match cached {
+        CachedIdentity::Unique(target) => target.clone(),
+        CachedIdentity::Unresolved | CachedIdentity::Ambiguous => root.clone(),
+    }
+}
+
+fn named_target(
+    snapshot: &ResolutionSnapshot,
+    file: u32,
+    path: &str,
+    arguments: &str,
+    context: &Module,
+) -> Option<(u32, String)> {
+    let (module, original) = path.rsplit_once("::")?;
     let mut targets = context.files(snapshot, file, module);
     if targets.len() > 1 {
         // A package may have both lib.rs and main.rs; the indexed type must
         // select one rather than arbitrarily picking an entry point.
-        targets.retain(|file| {
+        targets.retain(|target_file| {
             snapshot
                 .lookup_candidates(original)
                 .unwrap_or_default()
                 .iter()
                 .any(|hit| {
-                    hit.file_id == *file
+                    hit.file_id == *target_file
                         && hit.qualified_name == original
                         && hit.symbol_type.is_some_and(is_type_scope)
                 })
         });
     }
     if targets.len() == 1 {
-        Ok(IdentityStep::Next((
+        Some((
             *targets.iter().next().expect("one module"),
             format!("{original}{arguments}"),
-        )))
+        ))
     } else {
-        Ok(IdentityStep::Done(IdentityOutcome::Resolved {
-            identity: key.clone(),
-            min_back: None,
-        }))
+        None
     }
 }
 
@@ -306,13 +276,6 @@ fn declares_type(
     }))
 }
 
-fn merge_min_back(current: Option<usize>, next: Option<usize>) -> Option<usize> {
-    match (current, next) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (left, right) => left.or(right),
-    }
-}
-
 /// Collects the deterministic set of indexed candidate files reachable in one
 /// glob step from `key`. Returns `None` when `key`'s name has no indexed
 /// candidates or any glob names an unindexed module that could introduce a
@@ -347,69 +310,6 @@ fn collect_glob_targets(
     }
     targets.sort_unstable();
     Some(targets)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn glob_identity(
-    store: &IndexStore,
-    snapshot: &ResolutionSnapshot,
-    key: &(u32, String),
-    targets: &[u32],
-    caches: &mut RuleCaches,
-    remaining: usize,
-    visiting: &mut HashMap<(u32, String), usize>,
-) -> crate::EngineResult<IdentityOutcome> {
-    let mut target: Option<(u32, String)> = None;
-    let mut min_back: Option<usize> = None;
-    let mut ambiguous = false;
-    for &file in targets {
-        match identity_inner(
-            store,
-            snapshot,
-            file,
-            &key.1,
-            caches,
-            remaining - 1,
-            visiting,
-        )? {
-            IdentityOutcome::Resolved {
-                identity,
-                min_back: child_back,
-            } => {
-                min_back = merge_min_back(min_back, child_back);
-                if target
-                    .as_ref()
-                    .is_some_and(|previous| previous != &identity)
-                {
-                    ambiguous = true;
-                } else {
-                    target = Some(identity);
-                }
-            }
-            IdentityOutcome::CycleOnly {
-                min_back: child_back,
-            } => {
-                min_back = merge_min_back(min_back, Some(child_back));
-            }
-            IdentityOutcome::Truncated => {
-                return Ok(IdentityOutcome::Truncated);
-            }
-        }
-    }
-    if ambiguous {
-        return Ok(IdentityOutcome::Resolved {
-            identity: key.clone(),
-            min_back,
-        });
-    }
-    match (target, min_back) {
-        (Some(identity), min_back) => Ok(IdentityOutcome::Resolved { identity, min_back }),
-        (None, Some(depth)) => Ok(IdentityOutcome::CycleOnly { min_back: depth }),
-        (None, None) => Ok(IdentityOutcome::Resolved {
-            identity: key.clone(),
-            min_back: None,
-        }),
-    }
 }
 
 fn imports(

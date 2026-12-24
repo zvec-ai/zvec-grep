@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::domain::{EdgeProvenance, MemberAlias, PendingRef, SymbolType};
+use crate::domain::{EdgeProvenance, MemberAlias, PendingRef, SymbolType, Visibility};
 
 /// Extensible evidence attached to edges and unresolved references.
 pub(crate) type Metadata = BTreeMap<String, Value>;
@@ -68,6 +68,10 @@ pub(crate) struct NameIndexEntry {
     /// the in-memory snapshot; `false` for other languages and instance
     /// declarations.
     pub is_static: bool,
+    /// Declared Java access modifier (`Public`, `Protected`, `Private`, or
+    /// `Internal` for package-private). Derived for the in-memory snapshot;
+    /// `None` for other languages or missing signatures.
+    pub java_visibility: Option<Visibility>,
     /// The parameter list the declared signature states, whitespace and
     /// pointer/reference spacing normalized; `None` when the signature carries
     /// no parameter list. An equal count can describe a different C++ overload,

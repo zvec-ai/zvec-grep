@@ -20,7 +20,7 @@ use super::{IndexStore, StoreState, graph_disabled, graph_error};
 use crate::{
     EngineError, EngineResult,
     domain::{
-        FileFormat, FileId, FileIndexStatus, FileRecord, GraphEdgeKind, SymbolType,
+        FileFormat, FileId, FileIndexStatus, FileRecord, GraphEdgeKind, SymbolType, Visibility,
         formats_for_path,
     },
     storage::{
@@ -391,6 +391,7 @@ fn build_name_index_entry(
             None
         },
         is_static: is_java && signature.is_some_and(java_is_static_signature),
+        java_visibility: signature.filter(|_| is_java).map(java_signature_visibility),
         parameters: parameter_evidence(signature),
         package: metadata.package.clone(),
         has_internal_linkage: metadata.has_internal_linkage,
@@ -877,12 +878,10 @@ fn csharp_variable_arity(signature: &str) -> Option<(u32, bool)> {
     required.map(|count| (count, false))
 }
 
-/// Whether a Java declaration signature carries the top-level `static` modifier
-/// before its parameter list or initializer.
-fn java_is_static_signature(signature: &str) -> bool {
-    if !signature.contains("static") {
-        return false;
-    }
+/// Scans top-level identifier tokens in a Java declaration header (before its
+/// parameter list or initializer), invoking `visit` for each token outside
+/// annotations, generic brackets, and string/char literals.
+fn scan_java_header_tokens(signature: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
     let header_end = outer_parameter_group(signature)
         .map(|(start, _)| start.saturating_sub(1))
         .or_else(|| signature.find('='))
@@ -919,7 +918,7 @@ fn java_is_static_signature(signature: &str) -> bool {
             continue;
         }
         if !token.is_empty() {
-            if token == "static" {
+            if visit(&token) {
                 return true;
             }
             token.clear();
@@ -933,6 +932,34 @@ fn java_is_static_signature(signature: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a Java declaration signature carries the top-level `static` modifier
+/// before its parameter list or initializer.
+fn java_is_static_signature(signature: &str) -> bool {
+    signature.contains("static") && scan_java_header_tokens(signature, |token| token == "static")
+}
+
+/// Declared access level of a Java signature (`Internal` represents default
+/// package-private access).
+fn java_signature_visibility(signature: &str) -> Visibility {
+    let mut visibility = Visibility::Internal;
+    scan_java_header_tokens(signature, |token| match token {
+        "public" => {
+            visibility = Visibility::Public;
+            true
+        }
+        "protected" => {
+            visibility = Visibility::Protected;
+            true
+        }
+        "private" => {
+            visibility = Visibility::Private;
+            true
+        }
+        _ => false,
+    });
+    visibility
 }
 
 /// Minimum argument count when a Java method or constructor signature declares
@@ -1934,5 +1961,35 @@ mod parameter_evidence_tests {
         assert!(!super::java_is_static_signature(
             r#"public final String X = "static""#
         ));
+    }
+
+    #[test]
+    fn java_signature_visibility_reads_access_modifiers() {
+        use crate::domain::Visibility;
+
+        assert_eq!(
+            super::java_signature_visibility("public static void work()"),
+            Visibility::Public
+        );
+        assert_eq!(
+            super::java_signature_visibility("protected static void work()"),
+            Visibility::Protected
+        );
+        assert_eq!(
+            super::java_signature_visibility("private static void work()"),
+            Visibility::Private
+        );
+        assert_eq!(
+            super::java_signature_visibility("static void work()"),
+            Visibility::Internal
+        );
+        assert_eq!(
+            super::java_signature_visibility(r#"@Desc("private") public void privateHelper()"#),
+            Visibility::Public
+        );
+        assert_eq!(
+            super::java_signature_visibility(r#"static final String X = "private""#),
+            Visibility::Internal
+        );
     }
 }

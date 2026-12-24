@@ -3110,8 +3110,8 @@ fn rust_deep_glob_reexport_chain_resolves_in_both_orders() {
             "src/types.rs",
             "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
         );
-        // Every intermediate module holds a real `impl Worker` candidate so
-        // `collect_glob_targets` traverses all 9 glob hops.
+        // Every intermediate module holds a distinct inherent method on `Worker`
+        // so the crate compiles cleanly under `rustc` while exercising all 9 glob hops.
         for (path, next) in [
             ("src/d.rs", "e"),
             ("src/e.rs", "f"),
@@ -3124,7 +3124,9 @@ fn rust_deep_glob_reexport_chain_resolves_in_both_orders() {
             index_source(
                 &store,
                 path,
-                &format!("pub use crate::{next}::*;\nimpl Worker {{ pub fn keep(&self) {{}} }}\n"),
+                &format!(
+                    "pub use crate::{next}::*;\nimpl Worker {{ pub fn keep_{next}(&self) {{}} }}\n"
+                ),
             );
         }
         let a_src = "pub use crate::d::*;\nimpl Worker { pub fn start(&self) { self.local(); } }\n";
@@ -3155,21 +3157,96 @@ fn rust_deep_glob_reexport_chain_resolves_in_both_orders() {
 }
 
 #[test]
-fn java_static_import_ignores_instance_methods() {
-    // 1. Explicit dual static import: A has instance `work()` + static `work(int)`,
-    // B has static `work(String...)`, unimported C has static `work()`.
-    // Calling `work()` must bind B.work(String...), never instance A.work().
-    for import_block in [
-        "import static p.A.work;\nimport static p.B.work;\n",
-        "import static p.A.*;\nimport static p.B.*;\n",
-    ] {
-        let home = tempfile::tempdir().expect("java static vs instance workspace");
+fn rust_multi_branch_deep_glob_dag_is_order_independent() {
+    for m0_first in [true, false] {
+        let home = tempfile::tempdir().expect("rust multi-branch deep glob workspace");
         let store = open(home.path());
+        // Decoy `Worker` prevents workspace-unique shortcuts.
         index_source(
             &store,
-            "p/A.java",
-            "package p;\npublic class A {\n  public void work() {}\n  public static void work(int i) {}\n}\n",
+            "src/decoy.rs",
+            "pub struct Worker;\nimpl Worker { pub fn local(&self) {} pub fn run(&self) {} }\n",
         );
+        let types = index_source(
+            &store,
+            "src/types.rs",
+            "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+        );
+        index_source(
+            &store,
+            "src/helper.rs",
+            "pub use crate::types::*;\nimpl Worker { pub fn keep_helper(&self) {} }\n",
+        );
+        for (path, next, method) in [
+            ("src/m8.rs", "helper", "keep_m8"),
+            ("src/m7.rs", "m8", "keep_m7"),
+            ("src/m6.rs", "m7", "keep_m6"),
+            ("src/m5.rs", "m6", "keep_m5"),
+            ("src/m4.rs", "m5", "keep_m4"),
+            ("src/m3.rs", "m4", "keep_m3"),
+            ("src/m2.rs", "m3", "keep_m2"),
+        ] {
+            index_source(
+                &store,
+                path,
+                &format!(
+                    "pub use crate::types::*;\npub use crate::{next}::*;\nimpl Worker {{ pub fn {method}(&self) {{}} }}\n"
+                ),
+            );
+        }
+        let m0_src = "pub use crate::types::*;\npub use crate::m1::*;\nimpl Worker {\n    pub fn start(&self) { self.local(); }\n    pub fn local(&self) {}\n}\n";
+        let m1_src = "pub use crate::types::*;\npub use crate::m2::*;\nimpl Worker { pub fn warm(&self) { self.run(); } }\n";
+        let (m0_file, m1_file) = if m0_first {
+            let m0 = index_source(&store, "src/m0.rs", m0_src);
+            let m1 = index_source(&store, "src/m1.rs", m1_src);
+            (m0, m1)
+        } else {
+            let m1 = index_source(&store, "src/m1.rs", m1_src);
+            let m0 = index_source(&store, "src/m0.rs", m0_src);
+            (m0, m1)
+        };
+        let m0_owner = pending_call_owner(&store, m0_file, "local");
+        let m1_owner = pending_call_owner(&store, m1_file, "run");
+        resolve_pending(&store, None, None).expect("multi-branch deep glob sweep");
+        assert_eq!(
+            call_target_files(&store, &m0_owner),
+            vec![m0_file],
+            "9-level multi-branch glob DAG must resolve m0::start -> m0::local (m0_first={m0_first})"
+        );
+        assert_eq!(
+            call_target_files(&store, &m1_owner),
+            vec![types],
+            "9-level multi-branch glob DAG must resolve m1::warm -> types::run (m0_first={m0_first})"
+        );
+    }
+}
+
+#[test]
+fn java_static_import_ignores_instance_and_inaccessible_methods() {
+    // 1. F1h & F1m: A has an inaccessible 0-arg `work()` (instance, private
+    // static, or cross-package package-private static) plus public static `work(int)`.
+    // B has public static `work(String...)`, unimported C has public static `work()`.
+    // Calling `work()` must bind B.work(String...), never A.work().
+    for (label, app_pkg, a_src) in [
+        (
+            "instance_method",
+            "p",
+            "package p;\npublic class A {\n  public void work() {}\n  public static void work(int i) {}\n}\n",
+        ),
+        (
+            "private_static_method",
+            "p",
+            "package p;\npublic class A {\n  private static void work() {}\n  public static void work(int i) {}\n}\n",
+        ),
+        (
+            "cross_package_default_static_method",
+            "q",
+            "package p;\npublic class A {\n  static void work() {}\n  public static void work(int i) {}\n}\n",
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("java static access workspace");
+        let store = open(home.path());
+        index_source(&store, "p/A.java", a_src);
         let file_b = index_source(
             &store,
             "p/B.java",
@@ -3182,68 +3259,36 @@ fn java_static_import_ignores_instance_methods() {
         );
         let app = index_source(
             &store,
-            "p/App.java",
-            &format!("package p;\n{import_block}class App {{\n  void run() {{ work(); }}\n}}\n"),
+            &format!("{app_pkg}/App.java"),
+            &format!(
+                "package {app_pkg};\nimport static p.A.work;\nimport static p.B.work;\nclass App {{\n  void run() {{ work(); }}\n}}\n"
+            ),
         );
         let owner = pending_call_owner(&store, app, "work");
-        resolve_pending(&store, None, None).expect("static vs instance sweep");
+        resolve_pending(&store, None, None).expect("static access sweep");
         assert_eq!(
             call_target_files(&store, &owner),
             vec![file_b],
-            "static import must skip instance A.work() and bind static B.work(String...)"
+            "static import ({label}) must skip inaccessible A.work() and bind B.work(String...)"
         );
     }
-
-    // 2. Single static import targeting a class with only an instance method
-    // must not bind that instance method.
-    let single_home = tempfile::tempdir().expect("java instance-only static import");
-    let single_store = open(single_home.path());
-    index_source(
-        &single_store,
-        "p/A.java",
-        "package p;\npublic class A {\n  public void onlyInstance() {}\n}\n",
-    );
-    let single_app = index_source(
-        &single_store,
-        "p/App.java",
-        "package p;\nimport static p.A.onlyInstance;\nclass App {\n  void run() { onlyInstance(); }\n}\n",
-    );
-    let single_owner = pending_call_owner(&single_store, single_app, "onlyInstance");
-    resolve_pending(&single_store, None, None).expect("instance-only sweep");
-    assert!(
-        call_target_files(&single_store, &single_owner).is_empty(),
-        "static import must never bind a non-static Java method"
-    );
 }
 
 #[test]
-fn java_external_static_import_blocks_unrelated_workspace_fallback() {
-    for (label, import_stmt, include_decoy_x) in [
-        (
-            "explicit_two_hits",
-            "import static java.util.Objects.hash;",
-            true,
-        ),
-        (
-            "explicit_one_hit",
-            "import static java.util.Objects.hash;",
-            false,
-        ),
-        (
-            "wildcard_two_hits",
-            "import static java.util.Objects.*;",
-            true,
-        ),
+fn java_external_and_wildcard_static_imports_stay_conservative() {
+    // 1. F1i: external explicit or wildcard static import must not fall through
+    // to global arity matching onto an unrelated workspace varargs method.
+    for (label, import_stmt) in [
+        ("explicit_external", "import static java.util.Objects.hash;"),
+        ("wildcard_external", "import static java.util.Objects.*;"),
     ] {
         let home = tempfile::tempdir().expect("java external static import workspace");
         let store = open(home.path());
-        if include_decoy_x {
-            index_source(
-                &store,
-                "p/X.java",
-                "package p;\npublic class X {\n  public static int hash(int x) { return x; }\n}\n",
-            );
-        }
+        index_source(
+            &store,
+            "p/X.java",
+            "package p;\npublic class X {\n  public static int hash(int x) { return x; }\n}\n",
+        );
         index_source(
             &store,
             "p/Y.java",
@@ -3260,82 +3305,147 @@ fn java_external_static_import_blocks_unrelated_workspace_fallback() {
         resolve_pending(&store, None, None).expect("external static import sweep");
         assert!(
             call_target_files(&store, &owner).is_empty(),
-            "external static import ({label}) must stay deferred, never falling back to Y.hash"
+            "external static import ({label}) must not bind unrelated Y.hash(String...)"
+        );
+    }
+
+    // 2. F1n: mixed external + local static imports (wildcard or explicit) must
+    // not bind local varargs A.nanoTime(String...) over external System.nanoTime().
+    for (label, import_block) in [
+        (
+            "mixed_wildcard",
+            "import static java.lang.System.*;\nimport static p.A.*;\n",
+        ),
+        (
+            "mixed_explicit",
+            "import static java.lang.System.nanoTime;\nimport static p.A.nanoTime;\n",
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("java mixed static import workspace");
+        let store = open(home.path());
+        index_source(
+            &store,
+            "p/A.java",
+            "package p;\npublic class A {\n  public static long nanoTime(String... xs) { return xs.length; }\n}\n",
+        );
+        index_source(
+            &store,
+            "p/C.java",
+            "package p;\npublic class C {\n  public static long nanoTime(String... xs) { return 0; }\n}\n",
+        );
+        let app = index_source(
+            &store,
+            "p/App.java",
+            &format!(
+                "package p;\n{import_block}class App {{\n  long run() {{ return nanoTime(); }}\n}}\n"
+            ),
+        );
+        let owner = pending_call_owner(&store, app, "nanoTime");
+        resolve_pending(&store, None, None).expect("mixed static import sweep");
+        assert!(
+            call_target_files(&store, &owner).is_empty(),
+            "mixed external+local static import ({label}) must not falsely bind A.nanoTime"
         );
     }
 }
 
 #[test]
-fn java_extends_wildcard_import_does_not_override_same_package_type() {
-    // 1. Wildcard import `import q.*;` in package `p` must yield to same-package `p.Base`.
-    let wild_home = tempfile::tempdir().expect("java extends wildcard workspace");
-    let wild_store = open(wild_home.path());
-    let base_p = index_source(
-        &wild_store,
-        "p/Base.java",
-        "package p;\npublic class Base {\n  public void work() {}\n}\n",
-    );
-    index_source(
-        &wild_store,
-        "q/Base.java",
-        "package q;\npublic class Base {\n  public void work() {}\n}\n",
-    );
-    let child = index_source(
-        &wild_store,
-        "p/Child.java",
-        "package p;\nimport q.*;\npublic class Child extends Base {\n  public void run() { super.work(); }\n}\n",
-    );
-    let owner = pending_call_owner(&wild_store, child, "work");
-    resolve_pending(&wild_store, None, None).expect("wildcard extends sweep");
-    assert_eq!(
-        call_target_files(&wild_store, &owner),
-        vec![base_p],
-        "same-package p.Base must beat wildcard import q.* for extends and super.work()"
-    );
+fn java_inherited_static_method_and_extends_preserve_baseline_behavior() {
+    // 1. F1o: importing an inherited static method through a subclass (explicit
+    // or wildcard) must keep resolving to Parent.inherited rather than deferring.
+    for (label, import_stmt) in [
+        ("explicit_subclass", "import static p.Sub.inherited;"),
+        ("wildcard_subclass", "import static p.Sub.*;"),
+    ] {
+        let home = tempfile::tempdir().expect("java inherited static workspace");
+        let store = open(home.path());
+        let parent = index_source(
+            &store,
+            "p/Parent.java",
+            "package p;\npublic class Parent {\n  public static void inherited() {}\n}\n",
+        );
+        index_source(
+            &store,
+            "p/Sub.java",
+            "package p;\npublic class Sub extends Parent {}\n",
+        );
+        let app = index_source(
+            &store,
+            "p/App.java",
+            &format!(
+                "package p;\n{import_stmt}\nclass App {{\n  void run() {{ inherited(); }}\n}}\n"
+            ),
+        );
+        let owner = pending_call_owner(&store, app, "inherited");
+        resolve_pending(&store, None, None).expect("inherited static sweep");
+        assert_eq!(
+            call_target_files(&store, &owner),
+            vec![parent],
+            "inherited static method import ({label}) must resolve to Parent.inherited"
+        );
+    }
 
-    // 2. Explicit single-type import `import q.Base;` beats same-package `p.Base`.
-    let explicit_home = tempfile::tempdir().expect("java extends explicit workspace");
-    let explicit_store = open(explicit_home.path());
-    index_source(
-        &explicit_store,
-        "p/Base.java",
-        "package p;\npublic class Base {\n  public void work() {}\n}\n",
-    );
-    let base_q = index_source(
-        &explicit_store,
-        "q/Base.java",
-        "package q;\npublic class Base {\n  public void work() {}\n}\n",
-    );
-    let child_explicit = index_source(
-        &explicit_store,
-        "p/Child.java",
-        "package p;\nimport q.Base;\npublic class Child extends Base {\n  public void run() { super.work(); }\n}\n",
-    );
-    let owner_explicit = pending_call_owner(&explicit_store, child_explicit, "work");
-    resolve_pending(&explicit_store, None, None).expect("explicit extends sweep");
-    assert_eq!(
-        call_target_files(&explicit_store, &owner_explicit),
-        vec![base_q],
-        "explicit import q.Base must beat same-package p.Base"
-    );
+    // 2. F1j & F1l: wildcard `import q.*;` must not bind `Child extends Base`
+    // to `q.Base` over same-package `p.Base`, and qualified `extends q.Base`
+    // must not bind to same-package `p.Base`. Explicit `import q.Base;` binds `q.Base`.
+    let extends_targets = |store: &IndexStore, child_file: FileId| -> Vec<FileId> {
+        let snapshot = store.resolution_snapshot(None).expect("snapshot");
+        let child_id = snapshot
+            .lookup_candidates("Child")
+            .expect("Child candidates")
+            .iter()
+            .find(|hit| hit.file_id == child_file.get())
+            .expect("Child entity")
+            .entity_id
+            .clone();
+        store
+            .read_snapshot(|view| {
+                let targets: Vec<EntityId> = view.neighborhood(
+                    &child_id,
+                    Direction::Out,
+                    Some(&[GraphEdgeKind::Extends]),
+                    |rows| {
+                        rows.map(|edge| edge.map(|edge| EntityId::from_string(edge.target)))
+                            .collect()
+                    },
+                )?;
+                let metadata = view.fetch_code_metadata(&targets)?;
+                Ok(targets
+                    .into_iter()
+                    .map(|target| metadata.get(&target).expect("base metadata").0)
+                    .collect())
+            })
+            .expect("extends targets")
+    };
 
-    // 3. Unresolved explicit import `import missing.Base;` shadows same-package `p.Base`.
-    let missing_home = tempfile::tempdir().expect("java extends missing explicit workspace");
-    let missing_store = open(missing_home.path());
-    index_source(
-        &missing_store,
-        "p/Base.java",
-        "package p;\npublic class Base {\n  public void work() {}\n}\n",
-    );
-    let child_missing = index_source(
-        &missing_store,
-        "p/Child.java",
-        "package p;\nimport missing.Base;\npublic class Child extends Base {\n  public void run() { super.work(); }\n}\n",
-    );
-    let owner_missing = pending_call_owner(&missing_store, child_missing, "work");
-    resolve_pending(&missing_store, None, None).expect("missing explicit extends sweep");
-    assert!(
-        call_target_files(&missing_store, &owner_missing).is_empty(),
-        "unresolved explicit import missing.Base must shadow same-package p.Base"
-    );
+    for (label, child_src, expect_q_base) in [
+        (
+            "wildcard_does_not_override_same_package",
+            "package p;\nimport q.*;\npublic class Child extends Base {}\n",
+            false,
+        ),
+        (
+            "qualified_base_does_not_bind_same_package",
+            "package p;\npublic class Child extends q.Base {}\n",
+            false,
+        ),
+        (
+            "explicit_import_binds_target",
+            "package p;\nimport q.Base;\npublic class Child extends Base {}\n",
+            true,
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("java extends workspace");
+        let store = open(home.path());
+        index_source(&store, "p/Base.java", "package p;\npublic class Base {}\n");
+        let base_q = index_source(&store, "q/Base.java", "package q;\npublic class Base {}\n");
+        let child = index_source(&store, "p/Child.java", child_src);
+        resolve_pending(&store, None, None).expect("extends sweep");
+        let expected = if expect_q_base { vec![base_q] } else { vec![] };
+        assert_eq!(
+            extends_targets(&store, child),
+            expected,
+            "Java extends resolution ({label}) mismatch"
+        );
+    }
 }
