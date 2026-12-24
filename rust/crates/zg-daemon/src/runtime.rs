@@ -29,6 +29,9 @@ use crate::{
     workspace_runtime::WorkspaceRuntimeManager,
 };
 
+// A 10 MiB image query expands to about 13.4 MiB in a base64 JSON request.
+const MAX_IMAGE_REQUEST_BODY: usize = 16 * 1024 * 1024;
+
 #[derive(Clone)]
 struct ControlState {
     shutdown: CancellationToken,
@@ -118,7 +121,7 @@ pub(crate) async fn run_server(
             "::1".to_owned(),
             config.listen.socket_addr().to_string(),
         ])
-        .with_max_request_body_bytes(1024 * 1024);
+        .with_max_request_body_bytes(MAX_IMAGE_REQUEST_BODY);
     let mcp_service = StreamableHttpService::new(
         move || Ok(mcp_server.clone()),
         Arc::new(crate::mcp_sessions::BoundedSessionManager::default()),
@@ -127,7 +130,11 @@ pub(crate) async fn run_server(
     let app = Router::new()
         .route("/healthz", get(health))
         .route("/control/shutdown", post(request_shutdown))
-        .route("/admin/execute", post(execute_command))
+        .route(
+            "/admin/execute",
+            post(execute_command)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_IMAGE_REQUEST_BODY)),
+        )
         .route("/admin/index", post(stream_index))
         .nest_service("/mcp", mcp_service)
         .layer(axum::middleware::from_fn_with_state(
@@ -253,9 +260,9 @@ async fn stream_index(
             embedding: None,
         };
         let _ = sender.send(IndexStreamEvent::Progress(initial)).await;
-        let operation = execute_command(State(state), headers, Json(DaemonCommand::Index(options)));
+        let operation = execute_index(&state, options);
         tokio::pin!(operation);
-        let (_, Json(result)) = tokio::select! {
+        let result = tokio::select! {
             result = &mut operation => result,
             () = sender.closed() => {
                 // Cancelling an exclusive foreground request must reach its engine job.
@@ -306,14 +313,24 @@ async fn execute_command(
                 .await
                 .map(DaemonReply::IndexSetup),
         ),
-        DaemonCommand::QueryAuthorization(request) => engine_execution(
-            zg_engine::authorization::query_authorizations(&request)
-                .map(DaemonReply::QueryAuthorization),
-        ),
-        DaemonCommand::IndexAuthorization(request) => engine_execution(
-            zg_engine::authorization::index_authorizations(&request)
-                .map(DaemonReply::IndexAuthorization),
-        ),
+        DaemonCommand::QueryAuthorization(mut request) => {
+            request.signal = Some(state.shutdown.child_token());
+            engine_execution(
+                state
+                    .runtimes
+                    .query_authorizations(request)
+                    .await
+                    .map(DaemonReply::QueryAuthorization),
+            )
+        }
+        DaemonCommand::IndexAuthorization(mut request) => {
+            authorization_preflight(&state.shutdown, move |signal| {
+                request.signal = Some(signal);
+                zg_engine::authorization::index_authorizations(&request)
+                    .map(DaemonReply::IndexAuthorization)
+            })
+            .await
+        }
         DaemonCommand::GrantIndexAuthorization(target) => engine_execution(
             zg_engine::authorization::grant_index(&target)
                 .map(|()| DaemonReply::GrantIndexAuthorization),
@@ -332,32 +349,25 @@ async fn execute_command(
                     .map(|reply| DaemonReply::Context(Box::new(reply))),
             )
         }
+        DaemonCommand::FindDefinition(mut request) => {
+            let signal = state.shutdown.child_token();
+            let _guard = signal.clone().drop_guard();
+            request.signal = Some(signal);
+            engine_execution(
+                state
+                    .runtimes
+                    .find_definition(&state.engine, request)
+                    .await
+                    .map(DaemonReply::FindDefinition),
+            )
+        }
         DaemonCommand::Callers(request) => {
             execute_relationships(&state, Direction::In, request, DaemonReply::Callers).await
         }
         DaemonCommand::Callees(request) => {
             execute_relationships(&state, Direction::Out, request, DaemonReply::Callees).await
         }
-        DaemonCommand::Index(request) => match state.runtimes.submit_index(request, true).await {
-            Ok(submitted) if submitted.job.state == JobState::Succeeded => {
-                submitted.result.map_or_else(
-                    || internal_failure("successful daemon index job had no result"),
-                    |reply| ExecutionResult::Success(DaemonReply::Index(Box::new(reply))),
-                )
-            }
-            Ok(submitted) => ExecutionResult::Failure(submitted.job.error.map_or_else(
-                || {
-                    error_reply(zg_engine::EngineError::internal(
-                        "daemon index job ended without an error",
-                    ))
-                },
-                |error| ErrorReply {
-                    report: error.report,
-                    retryable: error.retryable,
-                },
-            )),
-            Err(error) => engine_execution(Err(error.into_engine_error())),
-        },
+        DaemonCommand::Index(request) => execute_index(&state, request).await,
         DaemonCommand::DropIndex(request) => engine_execution(
             state
                 .runtimes
@@ -375,6 +385,46 @@ async fn execute_command(
         ),
     };
     (StatusCode::OK, Json(result))
+}
+
+async fn execute_index(
+    state: &ControlState,
+    request: zg_engine::api::index::IndexOptions,
+) -> ExecutionResult {
+    match state.runtimes.submit_index(request, true).await {
+        Ok(submitted) if submitted.job.state == JobState::Succeeded => {
+            submitted.result.map_or_else(
+                || internal_failure("successful daemon index job had no result"),
+                |reply| ExecutionResult::Success(DaemonReply::Index(Box::new(reply))),
+            )
+        }
+        Ok(submitted) => ExecutionResult::Failure(submitted.job.error.map_or_else(
+            || {
+                error_reply(zg_engine::EngineError::internal(
+                    "daemon index job ended without an error",
+                ))
+            },
+            |error| ErrorReply {
+                report: error.report,
+                retryable: error.retryable,
+            },
+        )),
+        Err(error) => engine_execution(Err(error.into_engine_error())),
+    }
+}
+
+async fn authorization_preflight(
+    shutdown: &CancellationToken,
+    resolve: impl FnOnce(CancellationToken) -> Result<DaemonReply, zg_engine::EngineError>
+    + Send
+    + 'static,
+) -> ExecutionResult {
+    let signal = shutdown.child_token();
+    let _guard = signal.clone().drop_guard();
+    match tokio::task::spawn_blocking(move || resolve(signal)).await {
+        Ok(result) => engine_execution(result),
+        Err(error) => internal_failure(&format!("Authorization worker failed: {error}")),
+    }
 }
 
 fn engine_execution(result: Result<DaemonReply, zg_engine::EngineError>) -> ExecutionResult {

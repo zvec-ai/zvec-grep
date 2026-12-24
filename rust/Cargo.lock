@@ -5725,6 +5725,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-kotlin-ng"
+version = "1.1.0"
+source = "git+https://github.com/tree-sitter-grammars/tree-sitter-kotlin.git?rev=dbefdc7727b0fa8981749d519e725f7033f2d4c9#dbefdc7727b0fa8981749d519e725f7033f2d4c9"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-language"
 version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6780,6 +6789,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-width",
+ "url",
  "zg-engine",
 ]
 
@@ -6793,6 +6803,7 @@ dependencies = [
  "llama-cpp-sys-2",
  "ripgrep",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -6804,8 +6815,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
+ "url",
  "uuid",
  "winapi-util",
+ "windows-sys 0.61.2",
  "zg-app",
  "zg-daemon",
  "zg-daemon-protocol",
@@ -6872,6 +6885,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "image",
  "jsonc-parser",
  "liteparse",
  "llama-cpp-2",
@@ -6906,11 +6920,13 @@ dependencies = [
  "tree-sitter-go",
  "tree-sitter-java",
  "tree-sitter-javascript",
+ "tree-sitter-kotlin-ng",
  "tree-sitter-php",
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "uuid",
+ "windows-sys 0.61.2",
  "zg-engine-macros",
  "zg-host-native",
  "zg-llama-native",
@@ -6956,8 +6972,14 @@ dependencies = [
 name = "zg-llama-native"
 version = "0.3.1"
 dependencies = [
+ "cc",
+ "flate2",
  "libloading 0.8.9",
+ "llama-cpp-2",
  "llama-cpp-sys-2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
 ]
 

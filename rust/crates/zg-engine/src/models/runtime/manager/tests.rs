@@ -36,7 +36,7 @@ fn layout_leases_share_sessions_without_evicting_the_embedding_slot() {
     drop(embedding);
     assert!(
         weak.upgrade().is_some(),
-        "one idle model per task is retained"
+        "an idle embedding runtime does not evict the layout model"
     );
     assert_eq!(manager.snapshot().cached_runtimes, 2);
     let lease = manager.acquire_layout(config).expect("reuse");
@@ -44,9 +44,17 @@ fn layout_leases_share_sessions_without_evicting_the_embedding_slot() {
         &weak.upgrade().expect("cached"),
         &lease.inner.entry
     ));
-    manager.close();
     drop(lease);
-    assert!(weak.upgrade().is_none());
+    let other_cache = tempfile::tempdir().expect("other layout cache");
+    let other = manager
+        .acquire_layout(LayoutModelConfig {
+            cache_dir: Some(other_cache.path().to_owned()),
+        })
+        .expect("different layout");
+    assert!(weak.upgrade().is_none(), "only one layout slot");
+    assert_eq!(manager.snapshot().cached_runtimes, 2);
+    drop(other);
+    manager.close();
     assert!(
         std::fs::read_dir(cache.path())
             .expect("cache")
@@ -734,7 +742,7 @@ fn reap_at(manager: &ModelRuntimeManager, now: Instant) {
 }
 
 fn idle_since(manager: &ModelRuntimeManager, reference: &str) -> Instant {
-    let key = ModelRuntimeKey::for_request(&ModelRuntimeRequest::new(
+    let key = ModelRuntimeKey::for_embedding(&ModelRuntimeRequest::new(
         reference,
         ModelConfig::default(),
         None,
@@ -790,10 +798,7 @@ fn idle_ttl_starts_at_final_release_and_reacquisition_resets_it() {
 #[test]
 fn maintenance_waits_for_native_completion_instead_of_polling_its_idle_deadline() {
     for expired in [false, true] {
-        let (manager, _) = fixture_cache(CachePolicy {
-            capacity: 2,
-            ..CachePolicy::default()
-        });
+        let (manager, _) = fixture_cache(CachePolicy::default());
         let lease = acquire_fixture(&manager, "native");
         let model = Arc::downgrade(lease.inner.entry.runtime.model.embedding());
         let work = ActiveOperationGuard::new(
@@ -846,7 +851,10 @@ fn maintenance_waits_for_native_completion_instead_of_polling_its_idle_deadline(
 
 #[test]
 fn capacity_is_soft_for_active_models_and_trims_on_acquisition_and_release() {
-    let (manager, creations) = fixture_cache(CachePolicy::default());
+    let (manager, creations) = fixture_cache(CachePolicy {
+        remote_embeddings: 1,
+        ..CachePolicy::default()
+    });
     let first = acquire_fixture(&manager, "first");
     let first_model = Arc::downgrade(first.inner.entry.runtime.model.embedding());
     let second = acquire_fixture(&manager, "second");
@@ -872,11 +880,50 @@ fn capacity_is_soft_for_active_models_and_trims_on_acquisition_and_release() {
 }
 
 #[test]
+fn local_and_remote_embeddings_have_independent_capacity() {
+    let (manager, creations) = fixture_cache(CachePolicy::default());
+    let local = ["local/potion-code-16m-v2", "local/embeddinggemma-2"];
+    let remote = ["qwen/qwen3-vl-embedding", "http/company"];
+    for _ in 0..2 {
+        for (text, image) in local.into_iter().zip(remote) {
+            let text = acquire_fixture(&manager, text);
+            let image = acquire_fixture(&manager, image);
+            drop((text, image));
+        }
+    }
+    assert_eq!(creations.load(Ordering::Acquire), 4, "all four are reused");
+
+    // Keep one model active to make the eviction victim unambiguous.
+    let active_remote = acquire_fixture(&manager, remote[0]);
+    drop(acquire_fixture(&manager, "qwen/text-embedding-v4"));
+    for model in local {
+        drop(acquire_fixture(&manager, model));
+    }
+    assert_eq!(
+        creations.load(Ordering::Acquire),
+        5,
+        "both local models survived"
+    );
+    drop(active_remote);
+    let active_local = acquire_fixture(&manager, local[0]);
+    drop(acquire_fixture(&manager, "local/all-minilm-l6-v2"));
+    for model in [remote[0], "qwen/text-embedding-v4"] {
+        drop(acquire_fixture(&manager, model));
+    }
+    assert_eq!(
+        creations.load(Ordering::Acquire),
+        6,
+        "both remote clients survived"
+    );
+    assert_eq!(manager.snapshot().cached_runtimes, 4);
+    drop(active_local);
+    reap_at(&manager, Instant::now() + Duration::from_mins(15));
+    assert_eq!(manager.snapshot().cached_runtimes, 0);
+}
+
+#[test]
 fn capacity_retires_the_least_recently_used_idle_model() {
-    let (manager, _) = fixture_cache(CachePolicy {
-        capacity: 2,
-        ..CachePolicy::default()
-    });
+    let (manager, _) = fixture_cache(CachePolicy::default());
     let first = acquire_fixture(&manager, "first");
     let first_model = Arc::downgrade(first.inner.entry.runtime.model.embedding());
     drop(first);
@@ -901,7 +948,7 @@ fn shared_lease_owners_remain_protected_until_the_last_owner_releases() {
             ..CachePolicy::default()
         },
         CachePolicy {
-            capacity: 0,
+            remote_embeddings: 0,
             ..CachePolicy::default()
         },
     ] {
@@ -1026,6 +1073,7 @@ fn slow_model_disposal_does_not_hold_the_cache_lock() {
             }),
         }))
     });
+    let _active = acquire_fixture(&manager, "active");
     drop(acquire_fixture(&manager, "first"));
     let evicting = manager.clone();
     let eviction = std::thread::spawn(move || acquire_fixture(&evicting, "second"));
@@ -1413,11 +1461,15 @@ async fn user_concurrency_limits_tasks_without_splitting_the_shared_runtime() {
         }
         assert_eq!(fixture.started.load(Ordering::Acquire), 2);
         assert_eq!(fixture.maximum_active.load(Ordering::Acquire), 2);
-        let pressure = acquire_fixture(&manager, "other-model");
+        let first = acquire_fixture(&manager, "local/second");
+        let second = acquire_fixture(&manager, "local/third");
         reap_at(&manager, Instant::now() + Duration::from_secs(3600));
-        assert_eq!(manager.snapshot().cached_runtimes, 2);
+        assert_eq!(manager.snapshot().cached_runtimes, 3);
         assert_eq!(manager.snapshot().active_embeddings, 2);
-        drop(pressure);
+        drop(first);
+        assert_eq!(manager.snapshot().cached_runtimes, 2);
+        drop(second);
+        reap_at(&manager, Instant::now() + Duration::from_secs(3600));
         assert_eq!(manager.snapshot().cached_runtimes, 1);
         fixture.release.add_permits(4);
     };
@@ -1489,14 +1541,17 @@ async fn dropping_an_embedding_future_releases_activity_but_keeps_its_model_leas
         _ = &mut embedding => panic!("embedding is gated"),
         () = std::future::ready(()) => {},
     }
-    let pressure = acquire_fixture(&manager, "second");
+    let pressure = (
+        acquire_fixture(&manager, "second"),
+        acquire_fixture(&manager, "third"),
+    );
     assert_eq!(manager.snapshot().active_embeddings, 1);
     drop(embedding);
     assert_eq!(manager.snapshot().active_embeddings, 0);
     reap_at(&manager, Instant::now() + Duration::from_secs(3600));
-    assert_eq!(manager.snapshot().cached_runtimes, 2);
+    assert_eq!(manager.snapshot().cached_runtimes, 3);
     drop(lease);
-    assert_eq!(manager.snapshot().cached_runtimes, 1);
+    assert_eq!(manager.snapshot().cached_runtimes, 2);
     drop(pressure);
     manager.close();
 }
@@ -1802,7 +1857,7 @@ fn runtime_key_separates_resource_affecting_options_without_storing_api_keys() {
             device: Some(Device::Cpu),
             headers: crate::domain::model::HttpHeaders::default(),
         };
-        ModelRuntimeKey::for_request(&ModelRuntimeRequest::new("local/fixture", config, None))
+        ModelRuntimeKey::for_embedding(&ModelRuntimeRequest::new("local/fixture", config, None))
     };
     let base = key("secret-a");
     let same = key("secret-a");
@@ -1821,7 +1876,7 @@ fn runtime_key_separates_http_headers() {
         for (name, value) in headers {
             assert!(config.headers.insert(name, value));
         }
-        ModelRuntimeKey::for_request(&ModelRuntimeRequest::new("http/fixture", config, None))
+        ModelRuntimeKey::for_embedding(&ModelRuntimeRequest::new("http/fixture", config, None))
     };
     let base = key(&[("X-Route", "route-a"), ("X-Tenant", "team-a")]);
 
@@ -1830,7 +1885,7 @@ fn runtime_key_separates_http_headers() {
 }
 
 #[test]
-fn embedding_runtimes_are_shared_only_for_the_same_cache_dir() {
+fn local_embedding_runtimes_are_shared_only_for_the_same_cache_dir() {
     let (manager, creations) = fixture_cache(CachePolicy::default());
     let request = |cache_dir: &str| {
         ModelRuntimeRequest::new("local/fixture", ModelConfig::default(), None)
@@ -1847,6 +1902,33 @@ fn embedding_runtimes_are_shared_only_for_the_same_cache_dir() {
     assert!(Arc::ptr_eq(&first.inner.entry, &same.inner.entry));
     assert!(!Arc::ptr_eq(&first.inner.entry, &different.inner.entry));
     assert_eq!(creations.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn remote_client_reuse_ignores_local_artifact_paths_but_respects_credentials_and_endpoints() {
+    let (manager, creations) = fixture_cache(CachePolicy::default());
+    let acquire = |cache_dir: &str, endpoint: &str, key: &str| {
+        let config = ModelConfig {
+            endpoint: Some(endpoint.into()),
+            api_key: Some(key.into()),
+            ..Default::default()
+        };
+        manager
+            .acquire(
+                ModelRuntimeRequest::new("qwen/text-embedding-v4", config, None)
+                    .with_cache_dir(Some(cache_dir.into())),
+            )
+            .expect("remote client")
+    };
+    let endpoint = "https://example.test/v1/embeddings";
+    let first = acquire("cache-a", endpoint, "key-a");
+    let same = acquire("cache-b", endpoint, "key-a");
+    assert!(Arc::ptr_eq(&first.inner.entry, &same.inner.entry));
+    let changed_key = acquire("cache-b", endpoint, "key-b");
+    let changed_url = acquire("cache-a", "https://other.test/v1/embeddings", "key-a");
+    assert!(!Arc::ptr_eq(&first.inner.entry, &changed_key.inner.entry));
+    assert!(!Arc::ptr_eq(&first.inner.entry, &changed_url.inner.entry));
+    assert_eq!(creations.load(Ordering::Acquire), 3);
 }
 
 #[test]

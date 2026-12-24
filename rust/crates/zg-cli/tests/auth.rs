@@ -1,3 +1,6 @@
+#[path = "support/embedding.rs"]
+mod embedding;
+
 use std::{
     fs,
     process::{Command, Output},
@@ -58,8 +61,6 @@ impl Fixture {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
         ]);
     }
 }
@@ -85,7 +86,8 @@ fn grants_are_workspace_local_scoped_and_revocable_without_remote_requests() {
     let status = fixture.success(&["--auth", "status", ".", "--color", "never"]);
     assert!(status.starts_with("✓ Remote Embedding is authorized\n  "));
     assert!(status.contains("\n\nAuthorization\n  Scope       Workspace\n"));
-    assert!(status.contains("  Target      qwen/text-embedding-v4\n"));
+    assert!(status.contains("  Target      All remote embedding models and endpoints\n"));
+    assert!(status.contains("Queries, text, code and images, including future watcher updates"));
     assert!(status.contains("\n\nStorage\n  Grant       "));
     assert!(!status.contains("https://") && !status.contains("\x1b["));
     assert!(
@@ -119,14 +121,17 @@ fn grants_are_workspace_local_scoped_and_revocable_without_remote_requests() {
     );
     let mut value: serde_json::Value =
         serde_json::from_slice(&original).expect("authorization test fixture operation");
-    assert_eq!(value[0]["username"], "zg-auth-test-user");
+    assert_eq!(value["version"], 2);
+    assert_eq!(value["username"], "zg-auth-test-user");
+    assert!(value.get("model").is_none());
+    assert!(value.get("endpoint").is_none());
     assert!(
         fs::read_dir(fixture.state.path())
             .expect("user home")
             .next()
             .is_none()
     );
-    value[0]["scope"] = "once".into();
+    value["scope"] = "once".into();
     fs::write(
         &path,
         serde_json::to_vec(&value).expect("authorization test fixture operation"),
@@ -168,34 +173,34 @@ fn malformed_grants_can_be_revoked_without_claiming_a_record_count() {
 }
 
 #[test]
-fn remembered_model_grants_coexist_and_remain_scoped_to_each_destination() {
+fn one_workspace_grant_covers_model_and_endpoint_changes() {
     let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
     fixture.grant();
-    fixture.success(&[
-        "--auth",
-        "grant",
-        ".",
-        "--capability",
-        "embedding",
-        "--scope",
-        "workspace",
-        "--embedding",
-        "qwen/qwen3-vl-embedding",
-    ]);
     fixture.grant();
-    let path = fixture.root.path().join(".zvec-grep/authorization.json");
-    let grants: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).expect("grants")).expect("grant list");
-    assert_eq!(grants.as_array().expect("two destinations").len(), 2);
-    for model in ["qwen/text-embedding-v4", "qwen/qwen3-vl-embedding"] {
-        let status = fixture.success(&["--auth", "status"]);
-        assert!(status.contains(model));
-        let output = fixture.run(&["--index", "--mode", "direct", "--embedding", model]);
-        assert!(String::from_utf8_lossy(&output.stderr).contains("requires an API key"));
+    for model in ["qwen/text-embedding-v4", "qwen/qwen3.7-text-embedding"] {
+        let provider = embedding::EmbeddingServer::start().expect("embedding provider");
+        let endpoint = format!("http://{}/embeddings", provider.address);
+        fixture.success(&[
+            "--index",
+            "--mode",
+            "direct",
+            "--rebuild",
+            "--embedding",
+            model,
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "test-key",
+        ]);
+        assert_eq!(
+            provider.requests.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
     }
     assert_eq!(
         fixture.success(&["--auth", "revoke"]),
-        "Revoked 2 Remote Embedding Workspace grant(s).\n",
+        "Revoked 1 Remote Embedding Workspace grant(s).\n",
     );
     assert!(
         fixture
@@ -205,8 +210,78 @@ fn remembered_model_grants_coexist_and_remain_scoped_to_each_destination() {
 }
 
 #[test]
-fn indexing_requires_matching_consent_before_credentials_or_network() {
+fn rebuilding_a_v2_index_requires_fresh_consent_even_for_the_same_destination() {
     let fixture = Fixture::new();
+    let provider = embedding::EmbeddingServer::start().expect("embedding provider");
+    let endpoint = format!("http://{}/embeddings", provider.address);
+    let args = [
+        "--index",
+        "--mode",
+        "direct",
+        "--rebuild",
+        "--embedding",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &endpoint,
+        "--api-key",
+        "test-key",
+    ];
+    fixture.success(&args);
+    fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
+    let home = fixture.root.path().join(".zvec-grep");
+    let manifest = home.join("manifest.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("JSON");
+    saved["indexVersion"] = 2.into();
+    let v2 = serde_json::to_vec(&saved).expect("v2 manifest");
+    fs::write(&manifest, &v2).expect("v2 manifest");
+    let path = home.join("authorization.json");
+    let original = serde_json::to_vec(&serde_json::json!([{
+        "version": 1,
+        "root": fs::canonicalize(fixture.root.path()).expect("root"),
+        "username": "zg-auth-test-user",
+        "capability": "embedding",
+        "scope": "workspace",
+        "model": "qwen/text-embedding-v4",
+        "endpoint": endpoint
+    }]))
+    .expect("old grant");
+    fs::write(&path, &original).expect("authorization");
+    assert!(
+        fixture
+            .success(&["--auth", "status"])
+            .contains("not authorized")
+    );
+    let denied = fixture.run(&args);
+    assert!(!denied.status.success());
+    let message = String::from_utf8_lossy(&denied.stderr);
+    assert!(message.contains("authorization required"), "{message}");
+    assert_eq!(
+        provider.requests.load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+    assert_eq!(fs::read(&manifest).expect("unchanged manifest"), v2);
+    assert_eq!(fs::read(&path).expect("unchanged grant"), original);
+    fixture.grant();
+    fixture.success(&args);
+    assert_eq!(
+        provider.requests.load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+    let rebuilt: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("JSON");
+    assert_eq!(rebuilt["indexVersion"], 3);
+    assert!(
+        fixture
+            .success(&["--auth", "status"])
+            .contains("is authorized")
+    );
+}
+
+#[test]
+fn indexing_requires_consent_before_credentials_or_network() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
     let args = [
         "--index",
         "--mode",
@@ -228,7 +303,7 @@ fn indexing_requires_matching_consent_before_credentials_or_network() {
         "--endpoint",
         "https://example.test/embeddings",
     ]);
-    assert!(String::from_utf8_lossy(&changed.stderr).contains("authorization required"));
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("requires an API key"));
     fixture.success(&["--auth", "revoke"]);
     let once = fixture.run(&[
         "--index",
@@ -248,7 +323,7 @@ fn indexing_requires_matching_consent_before_credentials_or_network() {
 }
 
 #[test]
-fn rejects_unsupported_scope_capability_and_local_models() {
+fn rejects_unsupported_scope_capability_and_destination_specific_flags() {
     let fixture = Fixture::new();
     for args in [
         vec![
@@ -275,10 +350,27 @@ fn rejects_unsupported_scope_capability_and_local_models() {
             "--scope",
             "workspace",
             "--embedding",
-            "local/potion-code-16m-v2",
+            "qwen/text-embedding-v4",
+        ],
+        vec![
+            "--auth",
+            "grant",
+            "--capability",
+            "embedding",
+            "--scope",
+            "workspace",
+            "--endpoint",
+            "https://example.test/embeddings",
         ],
     ] {
         assert!(!fixture.run(&args).status.success());
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join(".zvec-grep/authorization.json")
+                .exists()
+        );
     }
     assert!(
         fs::read_dir(fixture.state.path())
@@ -291,6 +383,10 @@ fn rejects_unsupported_scope_capability_and_local_models() {
 #[test]
 fn resident_server_observes_grant_and_revoke_without_restart() {
     let fixture = Fixture::new();
+    let provider = embedding::EmbeddingServer::start().expect("embedding provider");
+    let endpoint = format!("http://{}/embeddings", provider.address);
+    let requests = || provider.requests.load(std::sync::atomic::Ordering::Acquire);
+    fs::write(fixture.root.path().join("sample.txt"), "needle").expect("document");
     let socket =
         std::net::TcpListener::bind("127.0.0.1:0").expect("authorization test fixture operation");
     let address = socket
@@ -306,45 +402,50 @@ fn resident_server_observes_grant_and_revoke_without_restart() {
         "server",
         "--embedding",
         "qwen/text-embedding-v4",
+        "--endpoint",
+        &endpoint,
         "--api-key",
         "test-key",
     ];
     assert!(String::from_utf8_lossy(&fixture.run(&args).stderr).contains("authorization required"));
+    assert_eq!(requests(), 0);
     fixture.grant();
-    // An empty workspace initializes the remote runtime without sending content.
     fixture.success(&args);
+    assert_eq!(requests(), 1);
     let search = ["--mode", "server", "--vector", "needle", "--refresh", "off"];
     fixture.success(&["--index", "--mode", "server"]);
     fixture.success(&["--auth", "revoke"]);
+    // An unchanged index needs no provider calls, even after revocation.
+    fixture.success(&args);
     assert!(
         String::from_utf8_lossy(&fixture.run(&search).stderr).contains("authorization required")
     );
-    assert!(String::from_utf8_lossy(&fixture.run(&args).stderr).contains("authorization required"));
-    fixture.success(&[
-        "--index",
-        "--mode",
-        "server",
-        "--embedding",
-        "qwen/text-embedding-v4",
-        "--api-key",
-        "test-key",
-        "--allow-remote",
-    ]);
+    let rebuild = ["--index", "--mode", "server", "--rebuild"];
+    assert!(
+        String::from_utf8_lossy(&fixture.run(&rebuild).stderr).contains("authorization required")
+    );
+    assert_eq!(requests(), 1);
+    fixture.success(&[rebuild.as_slice(), &["--allow-remote"]].concat());
+    assert_eq!(requests(), 2);
     assert!(
         fixture
             .success(&["--auth", "status"])
             .contains("not authorized")
     );
-    assert!(String::from_utf8_lossy(&fixture.run(&args).stderr).contains("authorization required"));
+    assert!(
+        String::from_utf8_lossy(&fixture.run(&rebuild).stderr).contains("authorization required")
+    );
 }
 
 #[test]
-fn api_base_url_grants_match_resolved_index_endpoints() {
+fn workspace_grants_cover_resolved_api_base_urls() {
     let model = "qwen/qwen3.7-text-embedding";
-    let base = "https://example.test/compatible-mode/v1/";
-    let endpoint = "https://example.test/compatible-mode/v1/embeddings";
     for mode in ["direct", "server"] {
+        let provider = embedding::EmbeddingServer::start().expect("embedding provider");
+        let base = format!("http://{}/compatible-mode/v1/", provider.address);
+        let endpoint = format!("{base}embeddings");
         let fixture = Fixture::new();
+        fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
         let _stop = Stop(&fixture);
         if mode == "server" {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("available port");
@@ -352,31 +453,12 @@ fn api_base_url_grants_match_resolved_index_endpoints() {
             drop(listener);
             fixture.success(&["--server", "on", "--listen", &address]);
         }
-        fixture.success(&[
-            "--auth",
-            "grant",
-            ".",
-            "--capability",
-            "embedding",
-            "--scope",
-            "workspace",
-            "--embedding",
-            model,
-            "--endpoint",
-            base,
-        ]);
-        let grant: serde_json::Value = serde_json::from_slice(
-            &fs::read(fixture.root.path().join(".zvec-grep/authorization.json"))
-                .expect("authorization"),
-        )
-        .expect("grant list");
-        assert_eq!(grant[0]["endpoint"], endpoint);
-
-        // Empty workspaces resolve and persist the runtime without network I/O.
-        // Both spellings must reuse the grant for the actual request URL.
-        for requested in [base, endpoint] {
+        fixture.grant();
+        // Force a real request for both spellings of the endpoint.
+        for requested in [&base, &endpoint] {
             fixture.success(&[
                 "--index",
+                "--rebuild",
                 "--mode",
                 mode,
                 "--embedding",
@@ -395,6 +477,10 @@ fn api_base_url_grants_match_resolved_index_endpoints() {
                 endpoint
             );
         }
+        assert_eq!(
+            provider.requests.load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
     }
 }
 
@@ -423,8 +509,6 @@ fn changed_user_requires_consent_without_blocking_reauthorization() {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
         ])
         .env("USER", "another-user")
         .env("USERNAME", "another-user")
@@ -475,6 +559,7 @@ fn matching_path_and_username_reuse_grants_without_user_home_state() {
 #[test]
 fn missing_username_requires_explicit_single_request_authorization() {
     let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
     fixture.grant();
     let grant_path = fixture.root.path().join(".zvec-grep/authorization.json");
     let original = fs::read(&grant_path).expect("original grant");
@@ -495,8 +580,6 @@ fn missing_username_requires_explicit_single_request_authorization() {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
         ])
         .env_remove("USER")
         .env_remove("USERNAME")
@@ -551,7 +634,7 @@ fn external_storage_auth_grant_status_and_revoke_use_registered_index_dir() {
     assert!(before.contains("not authorized"), "{before}");
     assert!(!fixture.root.path().join(".zvec-grep").exists());
 
-    // Grant from a nested directory without --embedding/--endpoint to verify external manifest lookup.
+    // Grant from a nested directory to verify external storage lookup.
     let grant = fixture
         .command(&[
             "--auth",
@@ -573,8 +656,10 @@ fn external_storage_auth_grant_status_and_revoke_use_registered_index_dir() {
     );
     let grant_out = String::from_utf8(grant.stdout).expect("UTF-8 grant output");
     assert!(grant_out.contains("is authorized"), "{grant_out}");
-    assert!(grant_out.contains("qwen/text-embedding-v4"), "{grant_out}");
-    assert!(grant_out.contains("provider.test"), "{grant_out}");
+    assert!(
+        grant_out.contains("All remote embedding models and endpoints"),
+        "{grant_out}"
+    );
     let reported_grant = grant_out
         .lines()
         .find_map(|line| line.strip_prefix("  Grant       "))
@@ -584,9 +669,6 @@ fn external_storage_auth_grant_status_and_revoke_use_registered_index_dir() {
         target.join("authorization.json"),
         "{grant_out}"
     );
-    assert!(target.join("authorization.json").is_file());
-    assert!(!fixture.root.path().join(".zvec-grep").exists());
-
     // Subsequent indexing without --allow-remote uses the persisted external grant.
     fixture.success(&["--index", "--mode", "direct"]);
 
@@ -626,6 +708,7 @@ fn external_storage_auth_grant_status_and_revoke_use_registered_index_dir() {
     );
 
     // Revoking must block subsequent non-interactive remote indexing without --allow-remote.
+    fs::write(nested.join("guide.txt"), "pending document").expect("document");
     let denied = fixture.run(&["--index", "--mode", "direct"]);
     assert!(!denied.status.success());
     assert!(
@@ -695,10 +778,6 @@ fn empty_registered_external_child_isolates_parent_grants_and_drop_clears_extern
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
-            "--endpoint",
-            "https://provider.test/embeddings",
         ])
         .current_dir(&child_nested)
         .output()
@@ -742,6 +821,7 @@ fn assert_drop_clears_and_reuses_external_storage(
 
     // Reusing the same unregistered directory for the same root must not resurrect old consent,
     // and its error must not suggest `zg --auth grant`.
+    fs::write(child.join("guide.txt"), "pending document").expect("document");
     let denied = fixture
         .command(&[
             "--index",

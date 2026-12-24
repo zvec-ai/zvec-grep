@@ -128,6 +128,15 @@ export function validateQaPair(task, pair) {
   }
 }
 
+export function validLineRange(start, end) {
+  return (
+    Number.isSafeInteger(start) &&
+    start > 0 &&
+    Number.isSafeInteger(end) &&
+    end >= start
+  );
+}
+
 function validateItems(items) {
   assert.ok(Array.isArray(items), "QA scoring requires public items");
   for (const [index, item] of items.entries()) {
@@ -142,10 +151,7 @@ function validateItems(items) {
     );
     if (item.range?.kind === "text") {
       assert.ok(
-        Number.isSafeInteger(item.range.start_line) &&
-          item.range.start_line > 0 &&
-          Number.isSafeInteger(item.range.end_line) &&
-          item.range.end_line >= item.range.start_line,
+        validLineRange(item.range.start_line, item.range.end_line),
         "invalid public source range",
       );
     }
@@ -154,7 +160,10 @@ function validateItems(items) {
 
 export function entityMatch(item, targets, entityByteRanges) {
   const sameFile = targets.filter((target) => target.path === item.path);
-  if (item.range?.kind !== "text")
+  if (
+    item.range?.kind !== "text" ||
+    !validLineRange(item.range.start_line, item.range.end_line)
+  )
     return { hits: [], possible: sameFile.map((target) => target.id) };
   const { start_line: start, end_line: end } = item.range;
   const hits = [],
@@ -179,14 +188,9 @@ export function entityMatch(item, targets, entityByteRanges) {
       }
       continue;
     }
-    // Public ranges identify the Entity in the pinned source, not its preview.
-    // A single-line target on a boundary needs columns that this output omits.
-    if (
-      target.start_line === target.end_line &&
-      (start === target.start_line || end === target.end_line)
-    )
-      possible.push(target.id);
-    else hits.push(target.id);
+    // Code uses inclusive public line ranges, including single-line definitions.
+    // Source columns and preview text do not affect code localization.
+    hits.push(target.id);
   }
   return { hits, possible };
 }
@@ -285,10 +289,7 @@ function evidenceSetMetrics(items, targets, entityByteRanges, ndcg) {
       );
       return set.spans.map((span, spanIndex) => {
         assert.ok(
-          Number.isSafeInteger(span?.start_line) &&
-            span.start_line > 0 &&
-            Number.isSafeInteger(span.end_line) &&
-            span.end_line >= span.start_line,
+          validLineRange(span?.start_line, span?.end_line),
           "invalid Entity evidence lines",
         );
         if (entityByteRanges)

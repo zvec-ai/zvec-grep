@@ -20,6 +20,7 @@ fn base_command(action: &str, root: &Path) -> Command {
         .current_dir(root)
         .env("HOME", root)
         .env("USERPROFILE", root)
+        .env_remove("KIRO_HOME")
         .env("PI_CODING_AGENT_DIR", root.join("pi"))
         .env("ZVEC_GREP_HOME", root.join("runtime"))
         .env("ZVEC_GREP_INSTALL_SKIP_SERVER", "1")
@@ -219,6 +220,47 @@ fn inactive_invalid_guidance_does_not_block_installation_or_uninstall() {
         );
         assert_eq!(fs::read(&invalid_path).expect("inactive guidance"), invalid);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unwritable_old_context_does_not_block_other_cleanup() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temporary = TempDir::new().expect("tempdir");
+    let root = temporary.path();
+    let home = root.join("pi");
+    run_ok(&mut command("--install", root));
+    let active = home.join("AGENTS.md");
+    let locked = root.join("locked");
+    fs::create_dir(&locked).expect("directory");
+    let old = locked.join("previous.md");
+    let original = fs::read(&active).expect("installed guidance");
+    fs::write(&old, &original).expect("previous guidance");
+    let link = home.join("CLAUDE.md");
+    symlink(&old, &link).expect("link");
+    let permissions = fs::metadata(&locked).expect("directory").permissions();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).expect("lock");
+    let can_write = fs::File::create_new(locked.join("probe")).is_ok();
+    let output = command("--uninstall", root).output().expect("run zg");
+    fs::set_permissions(&locked, permissions).expect("restore permissions");
+    if can_write {
+        return;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Warning:") && stderr.contains("CLAUDE.md"),
+        "{stderr}"
+    );
+    assert!(read_json(&home.join("mcp.json"))["mcpServers"]["zvec_grep"].is_null());
+    assert!(
+        !fs::read_to_string(active)
+            .expect("guidance")
+            .contains("ZVEC_GREP_START")
+    );
+    assert_eq!(fs::read(&link).expect("old guidance"), original);
+    assert!(link.is_symlink());
 }
 
 #[cfg(unix)]

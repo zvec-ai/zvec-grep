@@ -67,14 +67,18 @@ struct ManagerState {
 #[derive(Clone, Copy)]
 struct CachePolicy {
     idle_timeout: Duration,
-    capacity: usize,
+    local_embeddings: usize,
+    remote_embeddings: usize,
+    layouts: usize,
 }
 
 impl Default for CachePolicy {
     fn default() -> Self {
         Self {
             idle_timeout: Duration::from_mins(15),
-            capacity: 1,
+            local_embeddings: 2,
+            remote_embeddings: 2,
+            layouts: 1,
         }
     }
 }
@@ -144,9 +148,20 @@ impl RuntimeModel {
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum ModelTask {
-    Embedding,
+enum RuntimeKind {
+    LocalEmbedding,
+    RemoteEmbedding,
     Layout,
+}
+
+impl CachePolicy {
+    fn capacity(self, kind: RuntimeKind) -> usize {
+        match kind {
+            RuntimeKind::LocalEmbedding => self.local_embeddings,
+            RuntimeKind::RemoteEmbedding => self.remote_embeddings,
+            RuntimeKind::Layout => self.layouts,
+        }
+    }
 }
 
 /// Configuration that determines whether two callers may share one model.
@@ -179,7 +194,7 @@ impl ModelRuntimeRequest {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct ModelRuntimeKey {
-    task: ModelTask,
+    kind: RuntimeKind,
     reference: String,
     api_key_fingerprint: Option<u64>,
     headers_fingerprint: Option<u64>,
@@ -303,7 +318,8 @@ impl ModelRuntimeManager {
         &self,
         request: ModelRuntimeRequest,
     ) -> Result<ModelRuntimeLease, ModelError> {
-        self.acquire_for_task(request, ModelTask::Embedding)
+        let key = ModelRuntimeKey::for_embedding(&request);
+        self.acquire_runtime(request, key)
             .map(|inner| ModelRuntimeLease { inner })
     }
 
@@ -320,20 +336,19 @@ impl ModelRuntimeManager {
             Some(1),
         )
         .with_cache_dir(config.cache_dir);
-        self.acquire_for_task(request, ModelTask::Layout)
+        let key = ModelRuntimeKey::new(&request, RuntimeKind::Layout);
+        self.acquire_runtime(request, key)
             .map(|inner| LayoutRuntimeLease { inner })
     }
 
-    fn acquire_for_task(
+    fn acquire_runtime(
         &self,
         request: ModelRuntimeRequest,
-        task: ModelTask,
+        mut key: ModelRuntimeKey,
     ) -> Result<RuntimeLease, ModelError> {
         let embedding_concurrency = request.embedding_concurrency;
         validate_embedding_concurrency(embedding_concurrency)?;
-        let mut key = ModelRuntimeKey::for_request(&request);
-        key.task = task;
-        if task == ModelTask::Layout {
+        if key.kind == RuntimeKind::Layout {
             key.local_limit = Some(1);
         }
         // Declare retired handles before the guard so even an error releases the
@@ -363,14 +378,16 @@ impl ModelRuntimeManager {
             // Model construction is intentionally performed while holding the
             // short-lived manager lock. Backends load heavy resources lazily,
             // so this guarantees a single instance without blocking on I/O.
-            let model = match task {
-                ModelTask::Embedding => RuntimeModel::Embedding((self.inner.factory)(
-                    request,
-                    self.inner.compute_runtime.clone(),
-                    key.ort_sessions.unwrap_or(1),
-                    llama,
-                )?),
-                ModelTask::Layout => RuntimeModel::Layout(create_layout_model(
+            let model = match key.kind {
+                RuntimeKind::LocalEmbedding | RuntimeKind::RemoteEmbedding => {
+                    RuntimeModel::Embedding((self.inner.factory)(
+                        request,
+                        self.inner.compute_runtime.clone(),
+                        key.ort_sessions.unwrap_or(1),
+                        llama,
+                    )?)
+                }
+                RuntimeKind::Layout => RuntimeModel::Layout(create_layout_model(
                     &key.reference,
                     LayoutModelConfig {
                         cache_dir: request.cache_dir,
@@ -498,9 +515,9 @@ impl ManagerState {
                 && self
                     .entries
                     .keys()
-                    .filter(|candidate| candidate.task == key.task)
+                    .filter(|candidate| candidate.kind == key.kind)
                     .count()
-                    <= policy.capacity
+                    <= policy.capacity(key.kind)
             {
                 continue;
             }
@@ -609,17 +626,19 @@ impl fmt::Debug for ModelRuntimeManager {
 
 impl ModelRuntimeLease {
     /// Endpoint supplied when acquiring this runtime, after caller-side resolution.
+    #[cfg(test)]
     pub(crate) fn configured_endpoint(&self) -> Option<&str> {
         self.inner.key.endpoint.as_deref()
     }
 
+    #[cfg(test)]
     pub(crate) fn configured_http(&self) -> Option<&HttpEmbeddingConfig> {
         self.inner.key.http.as_ref()
     }
 
     pub(crate) fn matches_query_request(&self, request: &ModelRuntimeRequest) -> bool {
         // Queries may borrow writer storage while using a separate native budget.
-        let mut key = ModelRuntimeKey::for_request(request);
+        let mut key = ModelRuntimeKey::for_embedding(request);
         key.local_limit = self.inner.key.local_limit;
         key.ort_sessions = self.inner.key.ort_sessions;
         key.llama_contexts = self.inner.key.llama_contexts;
@@ -868,16 +887,29 @@ impl Drop for ActiveOperationGuard {
 }
 
 impl ModelRuntimeKey {
-    fn for_request(request: &ModelRuntimeRequest) -> Self {
+    fn for_embedding(request: &ModelRuntimeRequest) -> Self {
+        let kind = if request.reference.starts_with("local/") {
+            RuntimeKind::LocalEmbedding
+        } else {
+            RuntimeKind::RemoteEmbedding
+        };
+        Self::new(request, kind)
+    }
+
+    fn new(request: &ModelRuntimeRequest, kind: RuntimeKind) -> Self {
         let options = &request.options;
         Self {
-            task: ModelTask::Embedding,
+            kind,
             reference: request.reference.clone(),
             api_key_fingerprint: options.api_key.as_deref().map(secret_fingerprint),
             headers_fingerprint: headers_fingerprint(options.headers.header_map()),
             endpoint: options.endpoint.clone(),
             http: options.http.clone(),
-            model_cache_dir: request.cache_dir.clone(),
+            // Remote clients have no local model artifacts.
+            model_cache_dir: match kind {
+                RuntimeKind::RemoteEmbedding => None,
+                RuntimeKind::LocalEmbedding | RuntimeKind::Layout => request.cache_dir.clone(),
+            },
             device: options.device,
             local_limit: (!is_transformers(&request.reference))
                 .then(|| local_runtime_limit(&request.reference, request.embedding_concurrency))

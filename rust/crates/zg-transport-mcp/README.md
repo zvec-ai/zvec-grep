@@ -12,9 +12,13 @@ before submitting a background build. Acceptance returns a job ID; later
 requests report progress without repeatedly asking for setup. One-operation
 consent covers that build only, not a later search.
 
-Credentials must already be configured for MCP model selection. Existing
-workspace consent is reused. Otherwise the host must support an explicit user
-decision before remote indexing, search or refresh sends data. Unsupported
+Configure remote services and credentials on the server before using MCP.
+The index tool no longer accepts `apiKey`. Its `endpoint` must match the
+model's locally configured or default URL. A saved workspace endpoint alone
+cannot authorize a new service, even with a workspace grant.
+
+MCP reuses workspace consent. Otherwise the host must support an explicit
+user decision before remote indexing, search or refresh sends data. Unsupported
 clients, cancellation, invalid responses and timeouts never grant consent.
 A local-search choice disables vector retrieval and refresh.
 
@@ -31,9 +35,24 @@ Search filters narrow a request; they do not rewrite persisted scan policy.
 Index requests own scan-policy updates. Reject unknown inputs and preserve the
 distinction between omission and an explicit reset.
 
+On `zvec_grep_index`, a multimodal `embedding` can index both text and images.
+Set `embeddingRoutes.text` or `embeddingRoutes.image` to override one collection.
+Use `"default"` in a route to inherit again. Set `imageIndexing` to `"auto"`
+(new workspace default), `"enabled"` (require an image model) or `"disabled"`
+(skip workspace images and clear the image override). Omitted settings persist.
+Disabling image indexing still allows explicit `queryImage` input.
+See [embedding models](../zg-engine/README.md#embedding-models) for rebuild rules.
+
+For `zvec_grep_search`, set `kinds` to `["image"]` to search images by description
+or supply `queryImage` with an absolute path inside `root`. Paths that resolve
+outside the workspace are rejected. Send external images as Base64 data.
+When requesting permission to send a query image, zg shows the workspace-relative
+path or identifies inline data, along with the byte count.
+Image results report the path, format and byte count.
+
 Preview changes presentation, not retrieval or ranking. Use the engine's
 `content_range` and match coordinates for source numbering and highlighting;
-do not infer source ranges from rendered text. Indexed full previews contain
+do not infer source ranges from rendered text. Indexed full text previews contain
 the complete stored entity, not the whole file. Freshness and diagnostics are
 part of the MCP text response, whereas CLI diagnostics use stderr.
 

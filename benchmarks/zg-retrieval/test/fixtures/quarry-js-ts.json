@@ -1,0 +1,300 @@
+{
+  "source": "BrokkAI, Quarry (preimage), https://huggingface.co/datasets/brokkai/Quarry/tree/d3f033b2984fe7ac2d41a484c67bc1ceb2a15c87",
+  "license": "CC BY 4.0, https://creativecommons.org/licenses/by/4.0/",
+  "changes": "Eight original queries with compacted Gold ranges, computed byte offsets and expected first matching scoring version. Paths use zero-based indices.",
+  "capture": "bf322e40fe65f6ac0181ab122d0829aeb7d41171, local/potion-code-16m-v2, CPU, Hybrid, full preview. Five identical ranked range lists per query stored once.",
+  "targets": [
+    "path_index",
+    "symbol",
+    "start_line",
+    "end_line",
+    "start_byte",
+    "end_byte",
+    "first_hit_version"
+  ],
+  "top10": ["path_index", "start_line", "end_line", "start_byte", "end_byte"],
+  "cases": [
+    {
+      "query_id": "5a0bfc755fb9daaedb195e01b18e87ecb14228ba-1::q1",
+      "query": "Where is the local provider dashboard action list configured so the import action with key 'import', route '/local/threatmodel/import', and icon 'file-import' appears first while the broken Open Existing action is removed without changing other providers?",
+      "revision": "a292f66438c567ec37ebbb91f342845d90927ffe",
+      "paths": [
+        "td.vue/src/service/provider/local.provider.js",
+        "td.vue/src/i18n/en.js",
+        "td.vue/src/service/provider/github.provider.js",
+        "td.vue/src/service/provider/providers.js",
+        "td.vue/src/router/local.js",
+        "td.vue/src/store/modules/provider.js",
+        "td.vue/src/router/index.js",
+        "td.vue/tests/unit/service/provider/local.provider.spec.js",
+        "td.vue/src/main.js",
+        "td.vue/tests/unit/service/provider/github.provider.spec.js"
+      ],
+      "targets": [[0, "getDashboardActions", 5, 27, 96, 592, "v3"]],
+      "top10": [
+        [0, 5, 27, 102, 591],
+        [1, 1, 169, 6, 5995],
+        [2, 5, 22, 100, 496],
+        [3, 41, 53, 1099, 1498],
+        [4, 5, 31, 127, 1209],
+        [5, 22, 26, 418, 642],
+        [6, 10, 33, 206, 848],
+        [7, 1, 55, 0, 1615],
+        [8, 1, 20, 0, 488],
+        [9, 1, 55, 0, 1644]
+      ]
+    },
+    {
+      "query_id": "f145d647f8b3fb6554a781e7b3623f6d8d57df43-1::q1",
+      "query": "Where are Notebook's public methods documented with JSDoc, especially tab shifting, repaint, clearing, and fullscreen methods with their return types?",
+      "revision": "d9ec54afc71d92ad80332f326bd7156b6e2ea1c6",
+      "paths": [
+        "src/wirecloud/commons/static/js/StyledElements/Notebook.js",
+        "src/wirecloud/platform/static/js/opManager/Workspace.js",
+        "src/wirecloud/platform/static/iphone/opManager/Workspace.js",
+        "src/wirecloud/platform/static/js/opManager/Tab.js",
+        "src/wirecloud/platform/static/iphone/opManager/Tab.js",
+        "src/wirecloud/commons/static/js/StyledElements/Tab.js",
+        "src/wirecloud/commons/static/js/StyledElements/Form.js"
+      ],
+      "targets": [
+        [0, "exitFullscreen", 711, 725, 26145, 26675, "v2"],
+        [0, "clear", 670, 680, 24740, 25038, "v2"],
+        [0, "requestFullscreen", 699, 709, 25566, 26139, "v2"],
+        [0, "shiftLeftTabs", 300, 302, 11812, 11943, null],
+        [0, "shiftRightTabs", 307, 309, 12009, 12143, null],
+        [0, "repaint", 610, 631, 22997, 23583, null]
+      ],
+      "top10": [
+        [1, 27, 735, 1010, 28258],
+        [0, 691, 738, 25354, 26964],
+        [2, 31, 295, 1332, 10086],
+        [0, 177, 215, 7421, 9242],
+        [3, 82, 130, 2988, 4793],
+        [4, 31, 98, 1221, 3624],
+        [0, 642, 700, 23876, 25693],
+        [5, 136, 181, 4492, 5826],
+        [3, 279, 327, 10402, 11801],
+        [6, 161, 212, 5901, 7708]
+      ]
+    },
+    {
+      "query_id": "f145d647f8b3fb6554a781e7b3623f6d8d57df43-1::q2",
+      "query": "Where is Notebook disabled-state behavior implemented through setDisabled and the disabled layer, and is the isDisabled method obsolete?",
+      "revision": "d9ec54afc71d92ad80332f326bd7156b6e2ea1c6",
+      "paths": [
+        "src/wirecloud/commons/static/js/StyledElements/Notebook.js",
+        "src/wirecloud/platform/static/js/wirecloud/ui/ParametrizedTextInputInterface.js",
+        "src/wirecloud/commons/static/js/StyledElements/Container.js",
+        "src/wirecloud/platform/static/js/dragboard/iGadget.js",
+        "src/wirecloud/commons/static/js/StyledElements/InputInterface.js",
+        "src/wirecloud/platform/static/js/wirecloud/ui/LayoutInputInterface.js",
+        "src/wirecloud/commons/static/js/StyledElements/SubMenuItem.js",
+        "src/wirecloud/commons/static/js/StyledElements/StyledElements.js",
+        "src/wirecloud/commons/static/js/StyledElements/Addon.js"
+      ],
+      "targets": [
+        [0, "setDisabled", 645, 660, 24000, 24547, "v2"],
+        [0, "isDisabled", 636, 638, 23679, 23784, "v2"],
+        [0, "disable", 666, 668, 24646, 24734, "v2"],
+        [0, "enable", 662, 664, 24553, 24640, "v2"]
+      ],
+      "top10": [
+        [0, 642, 700, 23876, 25693],
+        [1, 233, 253, 8742, 9403],
+        [2, 157, 204, 5982, 7764],
+        [3, 352, 359, 11778, 12069],
+        [4, 198, 263, 5906, 7614],
+        [5, 179, 226, 7391, 8932],
+        [6, 94, 122, 3041, 3775],
+        [7, 45, 101, 1531, 3290],
+        [0, 600, 651, 22400, 24194],
+        [8, 48, 100, 1480, 3143]
+      ]
+    },
+    {
+      "query_id": "1d39825a355d031cb14bc8bc3eb71dd0020419dd-1::q1",
+      "query": "Where are tmux-dependent feature gates for team orchestration, rate-limit pane scanning, and auto-resume implemented, especially guards that reject win32 before checking tmux capability?",
+      "revision": "73998a73c500d3566e27b4832a9dd810503e2b58",
+      "paths": [
+        "src/features/rate-limit-wait/tmux-detector.ts",
+        "src/features/rate-limit-wait/daemon.ts",
+        "src/cli/tmux-utils.ts",
+        "src/team/tmux-session.ts",
+        "src/cli/win32-warning.ts",
+        "src/features/rate-limit-wait/types.ts",
+        "src/features/rate-limit-wait/index.ts",
+        "src/team/runtime.ts",
+        "src/__tests__/rate-limit-wait/tmux-detector.test.ts"
+      ],
+      "targets": [
+        [0, "isTmuxAvailable", 73, 86, 1858, 2220, "v3"],
+        [1, "pollLoop", 337, 437, 9179, 12789, "v2"],
+        [2, "isTmuxAvailable", 20, 27, 424, 584, null],
+        [1, "startDaemon", 442, 522, 12819, 15393, null],
+        [3, "validateTmux", 185, 197, 6010, 6401, null],
+        [0, "capturePaneContent", 147, 172, 3826, 4571, null],
+        [2, "resolveLaunchPolicy", 47, 52, 1030, 1232, null],
+        [0, "listTmuxPanes", 98, 139, 2407, 3658, null],
+        [1, "detectBlockedPanes", 642, 671, 17935, 18679, "v3"],
+        [0, "sendResumeSequence", 267, 291, 7061, 7774, "v3"],
+        [0, "scanForBlockedPanes", 237, 256, 6309, 6777, null],
+        [3, "createTeamSession", 308, 454, 10754, 16175, "v3"],
+        [0, "isInsideTmux", 91, 93, 2282, 2354, null],
+        [0, "analyzePaneContent", 177, 230, 4665, 6180, null],
+        [4, "warnIfWin32", 7, 15, 159, 684, null]
+      ],
+      "top10": [
+        [5, 61, 70, 1724, 2056],
+        [0, 267, 291, 7068, 7774],
+        [6, 1, 56, 0, 1146],
+        [1, 337, 437, 9179, 12789],
+        [0, 73, 86, 1865, 2220],
+        [3, 308, 454, 10761, 16175],
+        [7, 974, 1031, 33342, 35394],
+        [5, 41, 41, 1146, 1163],
+        [1, 642, 671, 17942, 18679],
+        [8, 1, 68, 0, 1829]
+      ]
+    },
+    {
+      "query_id": "1d39825a355d031cb14bc8bc3eb71dd0020419dd-1::q2",
+      "query": "Where is the startup warning for native Windows or unavailable tmux emitted, so it appears only when no working tmux is found and recommends winget install psmux alongside WSL2?",
+      "revision": "73998a73c500d3566e27b4832a9dd810503e2b58",
+      "paths": [
+        "src/cli/win32-warning.ts",
+        "src/cli/tmux-utils.ts",
+        "src/team/tmux-session.ts",
+        "src/features/rate-limit-wait/tmux-detector.ts",
+        "src/cli/interop.ts",
+        "src/installer/index.ts",
+        "src/notifications/tmux.ts",
+        "src/cli/commands/wait.ts"
+      ],
+      "targets": [
+        [0, "warnIfWin32", 7, 15, 159, 684, "v3"],
+        [1, "isTmuxAvailable", 20, 27, 424, 584, null]
+      ],
+      "top10": [
+        [2, 185, 197, 6017, 6401],
+        [3, 73, 86, 1865, 2220],
+        [0, 7, 15, 166, 684],
+        [4, 60, 161, 1815, 5448],
+        [2, 27, 30, 803, 944],
+        [1, 118, 126, 3300, 3759],
+        [5, 540, 1001, 18776, 38298],
+        [2, 308, 454, 10761, 16175],
+        [6, 13, 45, 277, 1326],
+        [7, 59, 118, 1464, 3644]
+      ]
+    },
+    {
+      "query_id": "1d39825a355d031cb14bc8bc3eb71dd0020419dd-1::q3",
+      "query": "Where does CLI executable detection invoke which or otherwise resolve the tmux binary, so it can use where on Windows?",
+      "revision": "73998a73c500d3566e27b4832a9dd810503e2b58",
+      "paths": [
+        "src/features/rate-limit-wait/tmux-detector.ts",
+        "src/cli/tmux-utils.ts",
+        "src/team/tmux-session.ts",
+        "src/team/cli-detection.ts",
+        "src/team/model-contract.ts",
+        "src/mcp/cli-detection.ts",
+        "src/utils/resolve-node.ts",
+        "src/cli/win32-warning.ts",
+        "src/installer/index.ts"
+      ],
+      "targets": [
+        [0, "isTmuxAvailable", 73, 86, 1858, 2220, null],
+        [1, "isTmuxAvailable", 20, 27, 424, 584, null],
+        [2, "validateTmux", 185, 197, 6010, 6401, null],
+        [3, "detectCli", 12, 27, 347, 847, "v3"],
+        [4, "resolveCliBinaryPath", 89, 125, 2409, 3632, "v3"],
+        [4, "resolveBinaryPath", 227, 247, 6924, 7605, "v2"]
+      ],
+      "top10": [
+        [4, 89, 125, 2416, 3632],
+        [5, 21, 48, 524, 1402],
+        [3, 12, 27, 354, 847],
+        [6, 24, 92, 1008, 3019],
+        [4, 227, 247, 6924, 7605],
+        [7, 7, 15, 166, 684],
+        [2, 27, 30, 803, 944],
+        [5, 53, 80, 1502, 2445],
+        [8, 271, 279, 8771, 8999],
+        [1, 47, 52, 1037, 1232]
+      ]
+    },
+    {
+      "query_id": "1d39825a355d031cb14bc8bc3eb71dd0020419dd-1::q4",
+      "query": "Where are list-panes, capture-pane, and related tmux command strings built with single-quoted pane identifiers or formats that should use double quotes for cross-shell compatibility?",
+      "revision": "73998a73c500d3566e27b4832a9dd810503e2b58",
+      "paths": [
+        "src/features/rate-limit-wait/tmux-detector.ts",
+        "src/team/tmux-session.ts",
+        "src/cli/tmux-utils.ts",
+        "src/team/idle-nudge.ts",
+        "src/hooks/permission-handler/index.ts",
+        "src/hooks/non-interactive-env/index.ts",
+        "src/notifications/tmux.ts"
+      ],
+      "targets": [
+        [0, "capturePaneContent", 147, 172, 3826, 4571, "v3"],
+        [0, "listTmuxPanes", 98, 139, 2407, 3658, "v3"],
+        [0, "sendResumeSequence", 267, 291, 7061, 7774, null],
+        [0, "sendToPane", 296, 324, 7819, 8707, null],
+        [1, "listActiveSessions", 259, 274, 8810, 9469, null],
+        [1, "capturePaneAsync", 484, 491, 17037, 17346, null],
+        [1, "tmuxAsync", 37, 43, 1139, 1441, null],
+        [2, "listHudWatchPaneIdsInCurrentWindow", 178, 189, 5218, 5595, "v3"],
+        [0, "sanitizeForTmux", 27, 30, 729, 900, null]
+      ],
+      "top10": [
+        [0, 98, 139, 2414, 3658],
+        [2, 178, 189, 5225, 5595],
+        [1, 600, 714, 21212, 25019],
+        [3, 41, 48, 1429, 1689],
+        [0, 147, 172, 3833, 4571],
+        [2, 139, 153, 4034, 4520],
+        [4, 52, 52, 1432, 1490],
+        [5, 25, 33, 757, 1062],
+        [2, 132, 134, 3868, 3965],
+        [6, 87, 105, 2365, 2943]
+      ]
+    },
+    {
+      "query_id": "d3b26b2953c7e780abaa49f422c53fd4cda08e47-1::q1",
+      "query": "Where is the React Compiler configuration schema, default, and option plumbing for an opt-in `validateNoDerivedComputationsInEffects` validation flag?",
+      "revision": "b211d7023c2f142aa21296bccba1de212d700c09",
+      "paths": [
+        "compiler/packages/babel-plugin-react-compiler/src/HIR/Environment.ts",
+        "compiler/packages/babel-plugin-react-compiler/src/Entrypoint/Options.ts",
+        "compiler/packages/babel-plugin-react-compiler/src/Entrypoint/Pipeline.ts",
+        "compiler/packages/babel-plugin-react-compiler/src/Validation/ValidateMemoizedEffectDependencies.ts",
+        "compiler/packages/eslint-plugin-react-compiler/src/rules/ReactCompilerRule.ts",
+        "packages/eslint-plugin-react-hooks/src/rules/ReactCompiler.ts",
+        "compiler/packages/babel-plugin-react-compiler/src/Validation/ValidateNoFreezingKnownMutableFunctions.ts",
+        "compiler/packages/babel-plugin-react-compiler/src/Entrypoint/Program.ts",
+        "compiler/packages/babel-plugin-react-compiler/src/Utils/TestUtils.ts",
+        "compiler/packages/babel-plugin-react-compiler/src/Validation/ValidateNoImpureFunctionsInRender.ts"
+      ],
+      "targets": [
+        [0, "validateEnvironmentConfig", 1093, 1108, 37750, 38217, null],
+        [1, "parsePluginOptions", 299, 378, 9280, 11962, null],
+        [2, "runWithEnvironment", 153, 587, 5328, 16347, null],
+        [0, "parseEnvironmentConfig", 1082, 1091, 37433, 37748, null]
+      ],
+      "top10": [
+        [0, 153, 645, 4523, 23165],
+        [1, 54, 164, 1734, 5132],
+        [3, 51, 57, 1781, 2002],
+        [4, 98, 113, 2982, 3541],
+        [5, 100, 115, 3007, 3566],
+        [6, 47, 192, 1545, 6898],
+        [7, 553, 663, 16025, 19401],
+        [8, 172, 177, 4751, 4920],
+        [3, 59, 121, 2004, 4187],
+        [9, 22, 58, 936, 2425]
+      ]
+    }
+  ]
+}

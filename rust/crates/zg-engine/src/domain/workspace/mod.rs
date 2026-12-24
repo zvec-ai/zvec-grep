@@ -424,6 +424,7 @@ mod tests {
             BTreeMap::new(),
             embedding,
             false,
+            crate::domain::ImageIndexing::Auto,
         )
         .expect("index descriptor");
         Workspace::new(
