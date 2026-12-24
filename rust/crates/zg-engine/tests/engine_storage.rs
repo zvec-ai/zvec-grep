@@ -386,6 +386,64 @@ async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResul
 }
 
 #[tokio::test]
+async fn find_definition_keeps_ruby_scopes_with_and_without_an_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    fs::write(
+        root.join("jobs.rb"),
+        r"module Jobs
+  class Queue::Worker
+    def self.run; end
+  end
+  module ::Root::Tools
+    def build; end
+  end
+end
+class << A
+  def enqueue(job); end
+end
+class << B
+  def enqueue(job); end
+end
+def A.flush; end
+def B.flush; end
+",
+    )?;
+    let engine = ZvecGrep::new();
+    let server = EmbeddingServer::start()?;
+    for indexed in [false, true] {
+        if indexed {
+            configure_remote_model(root, server.address)?;
+            engine.index(index_options(root)).await?;
+        }
+        for (query, name, line) in [
+            ("Worker", "Jobs::Queue::Worker", 2),
+            ("Jobs::Queue::Worker", "Jobs::Queue::Worker", 2),
+            ("Jobs::Queue::Worker::run", "Jobs::Queue::Worker::run", 3),
+            ("Tools", "Root::Tools", 5),
+            ("Root::Tools::build", "Root::Tools::build", 6),
+            ("A::enqueue", "A::enqueue", 10),
+            ("B::enqueue", "B::enqueue", 13),
+            ("A::flush", "A::flush", 15),
+            ("B::flush", "B::flush", 16),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: query.into(),
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            assert_eq!(result.matches.len(), 1, "{query}, indexed={indexed}");
+            let symbol = &result.matches[0].symbol;
+            assert_eq!(symbol.name, name);
+            assert_eq!(symbol.start_line, line);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn find_definition_keeps_cpp_scopes_with_and_without_an_index() -> TestResult {
     let temporary = tempdir()?;
     let root = temporary.path();

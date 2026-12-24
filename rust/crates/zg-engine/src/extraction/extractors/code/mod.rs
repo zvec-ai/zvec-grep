@@ -1011,7 +1011,11 @@ fn walk_code_node_inner<'tree>(
         let scope_entity_index = scope_entity_index.flatten();
         if is_scope {
             let name = adapter.extract_name(child, source);
-            let mut child_breadcrumb = breadcrumb.to_vec();
+            let mut child_breadcrumb = if format == FileFormat::Ruby {
+                adapter.scope_breadcrumb(child, source, &breadcrumb)
+            } else {
+                breadcrumb.to_vec()
+            };
             // Static initializers own their direct calls; nested functions
             // retain the class-qualified names used by call hierarchy clients.
             if let Some(name) = name

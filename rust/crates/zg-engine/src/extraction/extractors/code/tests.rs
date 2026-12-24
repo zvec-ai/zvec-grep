@@ -3157,20 +3157,14 @@ end",
     );
     let output = extract_for_indexing(source, ChunkOptions::default()).expect("Ruby extraction");
     let entities = &output.fragments;
-    for (name, kind) in [
-        ("Jobs", SymbolType::Module),
-        ("Queue::Worker", SymbolType::Class),
-    ] {
+    for (name, kind) in [("Jobs", SymbolType::Module), ("Worker", SymbolType::Class)] {
         let Some(EntityMetadata::Code(code)) = test_metadata(named(entities, name)) else {
             panic!("missing metadata for {name}");
         };
         assert_eq!(code.symbol_type, Some(kind));
         assert_eq!(code.language, Some(CodeLanguage::Ruby));
     }
-    assert_eq!(
-        signature(entities, "Queue::Worker"),
-        "class Queue::Worker < Base"
-    );
+    assert_eq!(signature(entities, "Worker"), "class Queue::Worker < Base");
     assert_eq!(signature(entities, "ready?"), "def ready?");
     assert_eq!(signature(entities, "value="), "def value=(x)");
     let runs = entities

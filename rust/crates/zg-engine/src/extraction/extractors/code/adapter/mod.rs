@@ -143,7 +143,7 @@ const PYTHON: LanguageAdapter = LanguageAdapter {
 const RUBY: LanguageAdapter = LanguageAdapter {
     kind: Language::Ruby,
     entity_types: &["module", "class", "method", "singleton_method"],
-    scope_types: &["module", "class"],
+    scope_types: &["module", "class", "singleton_class"],
 };
 const RUST: LanguageAdapter = LanguageAdapter {
     kind: Language::Rust,
@@ -281,7 +281,15 @@ impl LanguageAdapter {
             Language::C | Language::Cpp => nested_type_specifier(node)
                 .and_then(|specifier| extract_c_family_name(specifier, source))
                 .or_else(|| extract_c_family_name(node, source)),
-            Language::Go | Language::Ruby => field_text(node, "name", source),
+            Language::Go => field_text(node, "name", source),
+            Language::Ruby => {
+                let name = node.child_by_field_name("name")?;
+                if name.kind() == "scope_resolution" {
+                    field_text(name, "name", source)
+                } else {
+                    Some(text(name, source).to_owned())
+                }
+            }
             Language::CSharp => csharp::extract_name(node, source),
             Language::Java
                 if matches!(node.kind(), "field_declaration" | "constant_declaration") =>
@@ -320,6 +328,7 @@ impl LanguageAdapter {
         breadcrumb: &[String],
     ) -> Vec<String> {
         match self.kind {
+            Language::Ruby => ruby_scope(node, source, breadcrumb),
             Language::C | Language::Cpp if is_c_function_type(node.kind()) => {
                 let Some(name) = extract_raw_c_function_name(node, source) else {
                     return breadcrumb.to_vec();
@@ -918,6 +927,46 @@ fn is_receiver_parameter(kind: Language, parameter: Node<'_>, source: &[u8]) -> 
         }
         _ => false,
     }
+}
+
+fn ruby_scope(node: Node<'_>, source: &[u8], breadcrumb: &[String]) -> Vec<String> {
+    let mut path = match node.kind() {
+        // The final constant is the symbol name, so only its parent qualifies it.
+        "class" | "module" => {
+            let Some(name) = node
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "scope_resolution")
+            else {
+                return breadcrumb.to_vec();
+            };
+            name.child_by_field_name("scope")
+        }
+        "singleton_class" => node.child_by_field_name("value"),
+        "singleton_method" => node.child_by_field_name("object"),
+        _ => return breadcrumb.to_vec(),
+    };
+    let mut parts = Vec::new();
+    while let Some(current) = path {
+        match current.kind() {
+            "scope_resolution" => {
+                parts.extend(field_text(current, "name", source));
+                path = current.child_by_field_name("scope");
+            }
+            "constant" => {
+                parts.push(text(current, source).to_owned());
+                break;
+            }
+            // Keep the enclosing scope for self and dynamic receivers.
+            _ => return breadcrumb.to_vec(),
+        }
+    }
+    // A missing parent in a qualified constant means a leading ::.
+    let enclosing = if path.is_none() { &[] } else { breadcrumb };
+    enclosing
+        .iter()
+        .cloned()
+        .chain(parts.into_iter().rev())
+        .collect()
 }
 
 fn field_text(node: Node<'_>, field: &str, source: &[u8]) -> Option<String> {
