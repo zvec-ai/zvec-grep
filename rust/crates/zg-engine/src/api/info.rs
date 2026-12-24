@@ -3,6 +3,33 @@
 pub use options::InfoOptions;
 pub use result::InfoResult;
 
+/// Outcome of dropping index data and its storage registration.
+#[derive(Clone, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DropResult {
+    pub removed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed_data: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed_mapping: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_dir: Option<std::path::PathBuf>,
+}
+
+impl From<bool> for DropResult {
+    fn from(removed: bool) -> Self {
+        Self {
+            removed,
+            removed_data: removed,
+            ..Self::default()
+        }
+    }
+}
+
 pub mod options {
     use std::path::PathBuf;
 
@@ -165,6 +192,12 @@ pub mod result {
         pub policy: WorkspaceIndexPolicy,
         /// The workspace's text embedding model.
         pub embedding: Option<WorkspaceIndexEmbedding>,
+        /// The saved image indexing policy, independent of the active embedding model.
+        #[serde(default)]
+        pub image_indexing: crate::api::index::options::ImageIndexing,
+        /// Present only when the image collection is active.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub image_embedding: Option<WorkspaceIndexEmbedding>,
         pub fts: Option<WorkspaceIndexFts>,
         pub index_version: Option<u32>,
         pub created_epoch_ms: u64,
@@ -258,7 +291,17 @@ impl result::WorkspaceIndexInfo {
             embedding: workspace
                 .index()
                 .descriptor()
-                .map(|index| index.default_embedding_model().into()),
+                .map(|index| index.text_embedding_model().into()),
+            image_indexing: workspace
+                .index()
+                .descriptor()
+                .map(crate::domain::IndexDescriptor::image_indexing)
+                .unwrap_or_default(),
+            image_embedding: workspace
+                .index()
+                .descriptor()
+                .and_then(|index| index.embedding_model_for(crate::domain::ContentKind::Image))
+                .map(Into::into),
             fts: workspace
                 .index()
                 .descriptor()

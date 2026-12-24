@@ -731,9 +731,10 @@ class ZvecGrepMixin:
     def _authorization_command(embedding_model: str) -> str | None:
         if embedding_model.startswith("local/"):
             return None
+        # Released CLI versions select the grant's model from the environment.
         return (
-            "zg --auth grant --capability embedding --scope workspace "
-            f"--embedding {shlex.quote(embedding_model)}"
+            f"ZVEC_GREP_EMBEDDING={shlex.quote(embedding_model)} "
+            "zg --auth grant --capability embedding --scope workspace"
         )
 
     async def _resolve_workdir(self, environment: BaseEnvironment) -> str:

@@ -8,7 +8,7 @@ use rmcp::{
     ServiceExt,
     model::{CallToolRequestParams, ContentBlock},
 };
-use zg_cli::{
+use zg_app::{
     ColorMode, OutputOptions, PreviewMode, write_context_status, write_context_with_options,
 };
 use zg_engine::{
@@ -463,7 +463,10 @@ impl IndexOperationProvider for FixedSearch {
         panic!("preview must not submit an index operation");
     }
 
-    async fn drop_index(&self, _options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _options: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("preview must not drop an index");
     }
 

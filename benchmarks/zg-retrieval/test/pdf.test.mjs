@@ -14,7 +14,7 @@ const context = {
   ],
 };
 const detail = `${head}File: a.pdf\n${detailHit(1, 1)}${detailHit(3, 2)}\nFile: b.pdf\n${detailHit(2, 1)}`;
-// Matches the current native CLI fixture in zg-cli/src/render.rs.
+// Matches the current native CLI fixture in zg-app/src/render.rs.
 const pointDetail = `Context: /tmp/corpus workspace index
 Coverage: ranked_sample
 Files: 1
@@ -50,6 +50,105 @@ test("detail with workspace status hidden preserves the same PDF result", () => 
     /missing PDF pages/,
   );
 });
+test("only native locations are required for PDF page ranking", () => {
+  const text = [
+    "# Search results",
+    "File: manual.pdf",
+    "  #1",
+    "  Pages:  2, 4",
+    "  Matched: pages: 4, 2",
+    "  Extra metadata: value",
+    "  Boxes: new display format",
+    "    Region on page 1",
+    "  Source:",
+    "    Matched: pages:1",
+  ].join("\r\n");
+  const [hit] = parseDetail(text, pointContext);
+  assert.equal(hit.rank, 1);
+  assert.equal(hit.path, "manual.pdf");
+  assert.deepEqual(hit.pages, [2, 4]);
+  assert.deepEqual(hit.matched_pages, [4, 2]);
+  assert.deepEqual(parseDetail("Reason: No matches\n", context), []);
+  assert.deepEqual(
+    parseDetail(detail.replace(head, ""), context),
+    parseDetail(detail, context),
+  );
+});
+
+test("PDF fields tolerate padding and ignore unrelated statistics", () => {
+  const decorated = pointDetail
+    .replace("File:", "FILE :")
+    .replace(
+      "  Pages: 2,4",
+      "  Pages scanned: 100\n  pages : 2, 4\n  Matched terms: 3",
+    )
+    .replace("  Boxes:", "  BOXES :");
+  const [original] = parseDetail(pointDetail, pointContext);
+  assert.deepEqual(parseDetail(decorated, pointContext), [original]);
+  const matched = decorated.replace(
+    "  Status:",
+    "  MATCHED : Pages : 4\n  Status:",
+  );
+  assert.deepEqual(parseDetail(matched, pointContext), [
+    { ...original, matched_pages: [4] },
+  ]);
+  assert.deepEqual(parseDetail("REASON : No matches.", context), []);
+});
+
+test("field spacing and case cannot hide contradictory PDF evidence", () => {
+  for (const [field, changed, error] of [
+    [
+      "Coverage: ranked_sample",
+      "Coverage : rg_exhaustive",
+      /unexpected search coverage/,
+    ],
+    [
+      "Coverage: ranked_sample",
+      "coverage:\tRG_TRUNCATED",
+      /unexpected search coverage/,
+    ],
+    ["Files: 1", "FILES : 2", /file count mismatch/],
+    ["Status: fresh", "status : possibly_stale", /stale PDF status/],
+  ]) {
+    assert.throws(
+      () => parseDetail(pointDetail.replace(field, changed), pointContext),
+      error,
+      changed,
+    );
+  }
+});
+
+test("PDF replay prefers exact file names over display padding", () => {
+  const documents = [
+    ...pointContext.documents,
+    { path: " manual.pdf", pages: 4 },
+  ];
+  const parse = (value) =>
+    parseDetail(pointDetail.replace("File: manual.pdf", `File: ${value}`), {
+      ...pointContext,
+      documents,
+    });
+  const [plain] = parseDetail(pointDetail, pointContext);
+  const spaced = { ...plain, path: " manual.pdf" };
+  assert.deepEqual(parse(" manual.pdf"), [spaced]);
+  assert.deepEqual(parse("   manual.pdf"), [plain]);
+  assert.deepEqual(parse("   /tmp/corpus/ manual.pdf"), [spaced]);
+});
+
+test("PDF replay preserves the original summary whitespace and normalized boxes", () => {
+  const [hit] = parseDetail(
+    detail.replace("#1 paragraph score=0.5", "#1  paragraph "),
+    context,
+  );
+  assert.deepEqual(hit, {
+    rank: 1,
+    path: "a.pdf",
+    summary: " paragraph ",
+    pages: [1],
+    boxes: [{ page: 1, block: 1, box: [0.1, 0.1, 0.2, 0.2] }],
+  });
+});
+
 test("Matched pages stay separate from full entity pages and geometry", () => {
   const [original] = parseDetail(pointDetail, pointContext);
   assert.equal(Object.hasOwn(original, "matched_pages"), false);
@@ -75,11 +174,13 @@ test("Matched pages stay separate from full entity pages and geometry", () => {
 });
 test("Matched metadata rejects malformed, duplicate, and invalid page references", () => {
   const cases = [
+    ["  Matched", /invalid matched page metadata/],
+    ["  Matched :", /invalid matched page metadata/],
+    ["  Matched : 2", /invalid matched page metadata/],
     ["  Matched: pages:", /invalid matched page metadata/],
     ["  Matched: pages:2,", /invalid matched page metadata/],
     ["  Matched: pages:,2", /invalid matched page metadata/],
     ["  Matched: pages:2,,4", /invalid matched page metadata/],
-    ["  Matched: pages:2, 4", /invalid matched page metadata/],
     ["  Matched: pages:2-4", /invalid matched page metadata/],
     ["  Matched: pages:2.5", /invalid matched page metadata/],
     ["  Matched: pages:-1", /invalid matched page metadata/],
@@ -191,77 +292,28 @@ test("current native detail preserves raw point boxes without normalizing or inv
     height: 0,
   });
 });
-test("point box metadata rejects malformed records and invalid page associations", () => {
-  const cases = [
-    [
-      "missing page dimensions",
-      pointDetail.replace("    Page 2: width: 612  height: 792\n", ""),
-      /without page dimensions/,
-    ],
-    [
-      "zero page dimension",
-      pointDetail.replace("width: 612", "width: 0"),
-      /page dimensions/,
-    ],
-    [
-      "nonfinite page dimension",
-      pointDetail.replace("width: 612", "width: 1e999"),
-      /page dimensions/,
-    ],
-    [
-      "negative rectangle width",
-      pointDetail.replace("width: 640.875", "width: -1"),
-      /point box coordinates/,
-    ],
-    [
-      "negative rectangle height",
-      pointDetail.replace("height: 15.125", "height: -1"),
-      /point box coordinates/,
-    ],
-    [
-      "nonfinite rectangle coordinate",
-      pointDetail.replace("x: -0.125", "x: 1e999"),
-      /point box coordinates/,
-    ],
-    [
-      "malformed rectangle coordinate",
-      pointDetail.replace("x: -0.125", "x: unknown"),
-      /unrecognized box record/,
-    ],
-    [
-      "page not cited by entity",
-      pointDetail.replace("Page 4:", "Page 3:"),
-      /box page outside entity range/,
-    ],
-    [
-      "duplicate page group",
-      pointDetail.replace("Page 4:", "Page 2:"),
-      /duplicate box page/,
-    ],
-    [
-      "empty page group",
-      pointDetail.replace("      x: 10  y: 20  width: 500  height: 40\n", ""),
-      /box page without rectangles/,
-    ],
-    [
-      "empty points section",
-      pointDetail.replace(
-        / {2}Boxes:\n[\s\S]*? {2}Source:/,
-        "  Boxes:\n  Source:",
-      ),
-      /empty points metadata section/,
-    ],
-    [
-      "points under normalized header",
-      pointDetail.replace(
-        "  Boxes:\n",
-        "  Boxes: [x0, y0, x1, y1]; top-left; normalized 0..1\n",
-      ),
-      /outside points metadata section/,
-    ],
-  ];
-  for (const [label, stdout, expected] of cases) {
-    assert.throws(() => parseDetail(stdout, pointContext), expected, label);
+test("unrecognized geometry cannot change PDF ranking or supply page references", () => {
+  for (const stdout of [
+    pointDetail.replace("width: 612", "width: 0"),
+    pointDetail.replace("x: -0.125", "x: unknown"),
+    pointDetail.replace("Page 4:", "Page 3:"),
+    pointDetail.replace("  Boxes:", "  Boxes: regions"),
+    pointDetail.replace(
+      / {2}Boxes:\n[\s\S]*? {2}Source:/,
+      "  Boxes:\n  Source:",
+    ),
+  ]) {
+    const [hit] = parseDetail(stdout, pointContext);
+    assert.deepEqual(hit.pages, [2, 4]);
+    assert.equal(hit.point_boxes, undefined);
+  }
+  for (const box of ["[-1, 0, 1, 1]", "[unknown]", "new format"]) {
+    const [hit] = parseDetail(
+      detail.replace("[0.1, 0.1, 0.2, 0.2]", box),
+      context,
+    );
+    assert.deepEqual(hit.pages, [1]);
+    assert.deepEqual(hit.boxes, []);
   }
 });
 test("Source text cannot add point boxes, page dimensions, or result metadata", () => {
@@ -304,14 +356,18 @@ test("Source presence does not change parsed result metadata", () => {
   );
 });
 test("parser rejects malformed or stale evidence instead of scoring zero", () => {
-  assert.throws(
-    () =>
-      parseDetail(
-        detail.replace("page: 1  block: 1", "page: unknown  block: 1"),
-        context,
-      ),
-    /unrecognized box record/,
-  );
+  for (const invalid of [
+    "Files: 0",
+    "File: a.pdf\n  #1\n  Pages: 1\n  #2broken",
+    "File: a.pdf\n  #1\n  Pages: 1\nFile: b.pdf",
+    "File: a.pdf\n  #1\n  Pages: 1\nFile:\n  #2\n  Pages: 2",
+    "File: a.pdf\n  #1\n  Pages: 1\nReason: No matches",
+    "File: a.pdf\n  #1\n  Pages: 1\n  Pages: malformed",
+    "File: unknown.pdf\n  #1\n  Pages: 1",
+    detail.replace("Files: 2", "Files: 4"),
+    detail.replace("ranked_sample", "rg_exhaustive"),
+  ])
+    assert.throws(() => parseDetail(invalid, context));
   assert.throws(
     () => parseDetail(detail.replace("#3", "#2"), context),
     /ranks/,
@@ -328,17 +384,5 @@ test("parser rejects malformed or stale evidence instead of scoring zero", () =>
       ),
     /stale/,
   );
-  assert.throws(
-    () => parseDetail(detail.replace("Status: fresh", "Status fresh"), context),
-    /status/i,
-  );
-  assert.throws(() => parseDetail("", context), /header/);
-  assert.throws(
-    () =>
-      parseDetail(
-        detail.replace("[0.1, 0.1, 0.2, 0.2]", "[-1, 0, 1, 1]"),
-        context,
-      ),
-    /outside/,
-  );
+  assert.throws(() => parseDetail("", context), /unexplained empty/);
 });

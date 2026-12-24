@@ -60,7 +60,7 @@ fn declaration_at(
         .cloned())
 }
 
-fn declared(
+pub(super) fn declared(
     store: &IndexStore,
     caches: &mut RuleCaches,
     owner: &str,

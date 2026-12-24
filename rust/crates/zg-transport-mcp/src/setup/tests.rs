@@ -22,7 +22,10 @@ impl IndexOperationProvider for ExistingIndex {
         panic!("existing indexes must never trigger initialization");
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("unexpected drop");
     }
 
@@ -122,7 +125,10 @@ impl IndexOperationProvider for Jobs {
         })
     }
 
-    async fn drop_index(&self, _: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(
+        &self,
+        _: InfoOptions,
+    ) -> Result<zg_engine::api::info::DropResult, EngineError> {
         panic!("setup must never drop an index")
     }
 
@@ -182,7 +188,25 @@ impl ClientHandler for Client {
         };
         let schema = json!(requested_schema);
         let properties = schema["properties"].as_object().expect("form properties");
-        for property in properties.values() {
+        for (name, property) in properties {
+            if name == "autoCodeFilter" {
+                assert_eq!(property["type"], "boolean");
+                assert_eq!(property["default"], true);
+                assert_eq!(
+                    property["title"],
+                    "Enable code identifier splitting (Recommended)"
+                );
+                let description = property["description"]
+                    .as_str()
+                    .expect("filter description");
+                assert!(
+                    description.contains("getUserName") && description.contains("get_user_name")
+                );
+                assert!(description.contains(
+                    "⚠️ This adds 'code' to the workspace FTS filters [code, lowercase]."
+                ));
+                continue;
+            }
             if self.version < ProtocolVersion::V_2025_11_25 {
                 assert!(property["enum"].is_array(), "legacy choices: {property}");
                 assert!(
@@ -268,10 +292,14 @@ fn in_isolated_model_cache(test_name: &str) -> bool {
     // The MCP request has no model-cache override. Set it only in a child
     // process so parallel tests never mutate or scan the real CI model cache.
     let cache = tempfile::tempdir().expect("isolated model cache");
+    let home = tempfile::tempdir().expect("isolated configuration");
     let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", test_name, "--nocapture"])
         .env(FIXTURE_ENV, cache.path())
         .env("ZVEC_GREP_MODEL_CACHE", cache.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("ZVEC_GREP_EMBEDDING")
         .output()
         .expect("isolated setup test");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -308,20 +336,20 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
         supports_embedding_defaults: true,
         selection: None,
     };
-    let model = Phase::Model {
-        root: root.clone(),
-        setup: setup.clone(),
-    };
+    let model_form = ModelForm::new(root.clone(), setup).expect("model form");
+    let model = Phase::Model(model_form.clone());
     let authorization = Phase::Authorization {
         options: Box::default(),
         target: IndexAuthorization {
+            images: false,
+            index_dir: None,
             workspace_roots: vec![root.clone()],
             root,
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://embedding.example.test/v1".into(),
             endpoint_host: "embedding.example.test".into(),
         },
-        setup,
+        model_form,
     };
     for version in [
         None,
@@ -348,6 +376,10 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
             ),
         ] {
             let (message, schema) = form(phase, version.as_ref());
+            if field == "decision" {
+                assert!(message.contains("any remote embedding model at any endpoint"));
+                assert!(message.contains("future watcher updates"));
+            }
             let request = ElicitRequestParams::FormElicitationParams {
                 meta: None,
                 message,
@@ -360,20 +392,14 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
                 .is_some_and(|version| *version >= ProtocolVersion::V_2025_11_25)
             {
                 let choices = property["oneOf"].as_array().expect("titled choices");
-                assert_eq!(
+                let fields = |key: &str| {
                     choices
                         .iter()
-                        .map(|choice| choice["const"].clone())
-                        .collect::<Value>(),
-                    values
-                );
-                assert_eq!(
-                    choices
-                        .iter()
-                        .map(|choice| choice["title"].clone())
-                        .collect::<Value>(),
-                    titles
-                );
+                        .map(|choice| choice[key].clone())
+                        .collect::<Value>()
+                };
+                assert_eq!(fields("const"), values);
+                assert_eq!(fields("title"), titles);
                 assert!(property.get("enumNames").is_none());
             } else {
                 assert_eq!(property["enum"], values);
@@ -382,9 +408,57 @@ fn model_and_authorization_forms_follow_the_negotiated_protocol() {
             }
             if field == "model" {
                 assert_eq!(property["default"], "qwen/text-embedding-v4");
+                assert!(property.get("description").is_none());
+                assert!(
+                    wire["requestedSchema"]["properties"]
+                        .get("autoCodeFilter")
+                        .is_none()
+                );
             }
         }
     }
+}
+
+#[tokio::test]
+async fn code_filter_choice_is_validated_and_preserved_when_revisiting_the_form() {
+    if !in_isolated_model_cache(
+        "setup::tests::code_filter_choice_is_validated_and_preserved_when_revisiting_the_form",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().expect("workspace");
+    std::fs::write(root.path().join("lib.rs"), "fn example() {}").expect("code");
+    let setup = ZvecGrep::new()
+        .index_setup(IndexSetupOptions {
+            root: Some(root.path().into()),
+            ..Default::default()
+        })
+        .await
+        .expect("setup");
+    let mut model = ModelForm::new(root.path().into(), setup).expect("model form");
+    let omitted = json!({"model": "local/potion-code-16m-v2"});
+    assert_eq!(
+        model.apply_code_choice(&omitted).expect("default"),
+        Some(true)
+    );
+    assert!(
+        model
+            .apply_code_choice(&json!({"autoCodeFilter": "false"}))
+            .is_err()
+    );
+    let choice = model
+        .apply_code_choice(&json!({"autoCodeFilter": false}))
+        .expect("opt out");
+    assert_eq!(choice, Some(false));
+    let (_, schema) = form(
+        &Phase::Model(model.clone()),
+        Some(&ProtocolVersion::V_2026_07_28),
+    );
+    assert_eq!(schema["properties"]["autoCodeFilter"]["default"], false);
+    assert_eq!(
+        model.apply_code_choice(&omitted).expect("revisited"),
+        Some(false)
+    );
 }
 
 #[tokio::test]
@@ -667,6 +741,7 @@ async fn legacy_forms_can_select_models_and_unsupported_clients_receive_instruct
             (ProtocolVersion::V_2025_11_25, false),
         ] {
             let root = tempfile::tempdir().expect("workspace");
+            std::fs::write(root.path().join("lib.rs"), "fn example() {}").expect("code");
             let jobs = Arc::new(Jobs::default());
             let server = ZvecGrepMcpServer::build_with_index_operations(
                 Arc::new(ZvecGrep::new()),
@@ -684,7 +759,8 @@ async fn legacy_forms_can_select_models_and_unsupported_clients_receive_instruct
                     .await
             });
             let mut selection = ElicitResult::new(ElicitationAction::Accept);
-            selection.content = Some(json!({"model": "local/potion-code-16m-v2"}));
+            selection.content =
+                Some(json!({"model": "local/potion-code-16m-v2", "autoCodeFilter": false}));
             let client = Client {
                 version,
                 answers: Mutex::new(VecDeque::from([selection])),
@@ -699,7 +775,9 @@ async fn legacy_forms_can_select_models_and_unsupported_clients_receive_instruct
                 .expect("search");
             if forms {
                 assert_eq!(value(response)["status"], "indexing");
-                assert_eq!(jobs.0.lock().expect("jobs").len(), 1);
+                let submitted = jobs.0.lock().expect("jobs");
+                assert_eq!(submitted.len(), 1);
+                assert_eq!(submitted[0].auto_code_filter, Some(false));
             } else {
                 let CallToolResponse::Complete(result) = response else {
                     panic!("instructions");
@@ -761,10 +839,7 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
         .expect("valid test fixture");
     let root = tempfile::tempdir().expect("valid test fixture");
     let (_, schema) = form(
-        &Phase::Model {
-            root: root.path().into(),
-            setup,
-        },
+        &Phase::Model(ModelForm::new(root.path().into(), setup).expect("model form")),
         Some(&ProtocolVersion::V_2026_07_28),
     );
     assert_eq!(schema["properties"]["model"]["default"], "http/anonymous");
@@ -786,6 +861,7 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
             .iter()
             .any(|c| c.reference == "http/private" && c.available())
     );
+    std::fs::write(root.path().join("document.txt"), "pending text").expect("document");
     let options = IndexOptions {
         root: Some(root.path().into()),
         embedding: Some(EmbeddingModelSpec {
@@ -801,10 +877,15 @@ async fn http_setup_selects_and_authorizes_without_generic_credentials() {
         .expect("valid test fixture")
         .expect("valid test fixture");
     assert_eq!(target.endpoint, "http://127.0.0.1:8080/v1/embeddings");
-    let approved =
-        SetupState::approve(&engine, options, target, &json!({"decision": "allow_once"}))
-            .await
-            .expect("valid test fixture");
+    let approved = SetupState::approve(
+        &engine,
+        options,
+        target,
+        &json!({"decision": "allow_once"}),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("valid test fixture");
     assert_eq!(approved.authorized_remote.len(), 1);
     assert!(approved.api_key.is_none());
     assert!(

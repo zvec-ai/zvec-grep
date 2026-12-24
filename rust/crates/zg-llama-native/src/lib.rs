@@ -1,4 +1,4 @@
-//! Selective CPU plugin loading, without ggml's all-backend directory scan or
+//! Image embedding and selective CPU plugin loading, without ggml's all-backend directory scan or
 //! `GGML_BACKEND_PATH` override, plus an optional CUDA driver preflight used only
 //! for GPU requests. Registry access is coordinated by the engine with its
 //! model/context initialization; plugins stay registered for process life.
@@ -10,7 +10,9 @@ use std::{
 };
 
 mod cuda;
+mod vision;
 pub use cuda::{check_cuda12_driver, check_cuda13_driver};
+pub use vision::{VisionContext, VisionError};
 
 /// Directory containing the backend plugins selected by the llama.cpp build.
 pub use llama_cpp_sys_2::BACKENDS_DIR;

@@ -29,6 +29,9 @@ use crate::{
     workspace_runtime::WorkspaceRuntimeManager,
 };
 
+// A 10 MiB image query expands to about 13.4 MiB in a base64 JSON request.
+const MAX_IMAGE_REQUEST_BODY: usize = 16 * 1024 * 1024;
+
 #[derive(Clone)]
 struct ControlState {
     shutdown: CancellationToken,
@@ -118,7 +121,7 @@ pub(crate) async fn run_server(
             "::1".to_owned(),
             config.listen.socket_addr().to_string(),
         ])
-        .with_max_request_body_bytes(1024 * 1024);
+        .with_max_request_body_bytes(MAX_IMAGE_REQUEST_BODY);
     let mcp_service = StreamableHttpService::new(
         move || Ok(mcp_server.clone()),
         Arc::new(crate::mcp_sessions::BoundedSessionManager::default()),
@@ -127,7 +130,11 @@ pub(crate) async fn run_server(
     let app = Router::new()
         .route("/healthz", get(health))
         .route("/control/shutdown", post(request_shutdown))
-        .route("/admin/execute", post(execute_command))
+        .route(
+            "/admin/execute",
+            post(execute_command)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_IMAGE_REQUEST_BODY)),
+        )
         .route("/admin/index", post(stream_index))
         .nest_service("/mcp", mcp_service)
         .layer(axum::middleware::from_fn_with_state(
@@ -245,6 +252,7 @@ async fn stream_index(
         let _guard = signal.clone().drop_guard();
         let initial = zg_engine::api::index::progress::IndexProgress {
             phase: zg_engine::api::index::progress::IndexProgressPhase::Indexing,
+            setup_warning: None,
             files_total: None,
             files_indexed: None,
             files_failed: None,
@@ -252,9 +260,9 @@ async fn stream_index(
             embedding: None,
         };
         let _ = sender.send(IndexStreamEvent::Progress(initial)).await;
-        let operation = execute_command(State(state), headers, Json(DaemonCommand::Index(options)));
+        let operation = execute_index(&state, options);
         tokio::pin!(operation);
-        let (_, Json(result)) = tokio::select! {
+        let result = tokio::select! {
             result = &mut operation => result,
             () = sender.closed() => {
                 // Cancelling an exclusive foreground request must reach its engine job.
@@ -305,14 +313,24 @@ async fn execute_command(
                 .await
                 .map(DaemonReply::IndexSetup),
         ),
-        DaemonCommand::QueryAuthorization(request) => engine_execution(
-            zg_engine::authorization::query_authorizations(&request)
-                .map(DaemonReply::QueryAuthorization),
-        ),
-        DaemonCommand::IndexAuthorization(request) => engine_execution(
-            zg_engine::authorization::index_authorizations(&request)
-                .map(DaemonReply::IndexAuthorization),
-        ),
+        DaemonCommand::QueryAuthorization(mut request) => {
+            request.signal = Some(state.shutdown.child_token());
+            engine_execution(
+                state
+                    .runtimes
+                    .query_authorizations(request)
+                    .await
+                    .map(DaemonReply::QueryAuthorization),
+            )
+        }
+        DaemonCommand::IndexAuthorization(mut request) => {
+            authorization_preflight(&state.shutdown, move |signal| {
+                request.signal = Some(signal);
+                zg_engine::authorization::index_authorizations(&request)
+                    .map(DaemonReply::IndexAuthorization)
+            })
+            .await
+        }
         DaemonCommand::GrantIndexAuthorization(target) => engine_execution(
             zg_engine::authorization::grant_index(&target)
                 .map(|()| DaemonReply::GrantIndexAuthorization),
@@ -331,32 +349,25 @@ async fn execute_command(
                     .map(|reply| DaemonReply::Context(Box::new(reply))),
             )
         }
+        DaemonCommand::FindDefinition(mut request) => {
+            let signal = state.shutdown.child_token();
+            let _guard = signal.clone().drop_guard();
+            request.signal = Some(signal);
+            engine_execution(
+                state
+                    .runtimes
+                    .find_definition(&state.engine, request)
+                    .await
+                    .map(DaemonReply::FindDefinition),
+            )
+        }
         DaemonCommand::Callers(request) => {
             execute_relationships(&state, Direction::In, request, DaemonReply::Callers).await
         }
         DaemonCommand::Callees(request) => {
             execute_relationships(&state, Direction::Out, request, DaemonReply::Callees).await
         }
-        DaemonCommand::Index(request) => match state.runtimes.submit_index(request, true).await {
-            Ok(submitted) if submitted.job.state == JobState::Succeeded => {
-                submitted.result.map_or_else(
-                    || internal_failure("successful daemon index job had no result"),
-                    |reply| ExecutionResult::Success(DaemonReply::Index(Box::new(reply))),
-                )
-            }
-            Ok(submitted) => ExecutionResult::Failure(submitted.job.error.map_or_else(
-                || {
-                    error_reply(zg_engine::EngineError::internal(
-                        "daemon index job ended without an error",
-                    ))
-                },
-                |error| ErrorReply {
-                    report: error.report,
-                    retryable: error.retryable,
-                },
-            )),
-            Err(error) => engine_execution(Err(error.into_engine_error())),
-        },
+        DaemonCommand::Index(request) => execute_index(&state, request).await,
         DaemonCommand::DropIndex(request) => engine_execution(
             state
                 .runtimes
@@ -374,6 +385,46 @@ async fn execute_command(
         ),
     };
     (StatusCode::OK, Json(result))
+}
+
+async fn execute_index(
+    state: &ControlState,
+    request: zg_engine::api::index::IndexOptions,
+) -> ExecutionResult {
+    match state.runtimes.submit_index(request, true).await {
+        Ok(submitted) if submitted.job.state == JobState::Succeeded => {
+            submitted.result.map_or_else(
+                || internal_failure("successful daemon index job had no result"),
+                |reply| ExecutionResult::Success(DaemonReply::Index(Box::new(reply))),
+            )
+        }
+        Ok(submitted) => ExecutionResult::Failure(submitted.job.error.map_or_else(
+            || {
+                error_reply(zg_engine::EngineError::internal(
+                    "daemon index job ended without an error",
+                ))
+            },
+            |error| ErrorReply {
+                report: error.report,
+                retryable: error.retryable,
+            },
+        )),
+        Err(error) => engine_execution(Err(error.into_engine_error())),
+    }
+}
+
+async fn authorization_preflight(
+    shutdown: &CancellationToken,
+    resolve: impl FnOnce(CancellationToken) -> Result<DaemonReply, zg_engine::EngineError>
+    + Send
+    + 'static,
+) -> ExecutionResult {
+    let signal = shutdown.child_token();
+    let _guard = signal.clone().drop_guard();
+    match tokio::task::spawn_blocking(move || resolve(signal)).await {
+        Ok(result) => engine_execution(result),
+        Err(error) => internal_failure(&format!("Authorization worker failed: {error}")),
+    }
 }
 
 fn engine_execution(result: Result<DaemonReply, zg_engine::EngineError>) -> ExecutionResult {
@@ -399,7 +450,10 @@ fn has_loopback_host(headers: &HeaderMap) -> bool {
         .get(HOST)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<Authority>().ok())
-        .is_some_and(|authority| matches!(authority.host(), "localhost" | "127.0.0.1" | "::1"))
+        .is_some_and(|authority| {
+            let host = authority.host();
+            host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]" | "::1")
+        })
 }
 
 fn valid_shutdown_origin(headers: &HeaderMap, listen_port: u16) -> bool {
@@ -461,9 +515,10 @@ fn parse_loopback_origin(value: &str) -> Option<LoopbackOrigin> {
     } else {
         return None;
     };
-    let has_explicit_port = authority_text
-        .rfind(':')
-        .is_some_and(|colon| !authority_text[colon..].starts_with("::"));
+    let has_explicit_port = authority_text.rsplit_once(']').map_or_else(
+        || authority_text.contains(':'),
+        |(_, rest)| rest.starts_with(':'),
+    );
     let port = match authority.port() {
         Some(port) => port.as_str().parse::<u16>().ok()?,
         None if has_explicit_port => return None,
@@ -534,6 +589,8 @@ mod tests {
             ("127.0.0.1:7999", Vec::new(), 7999),
             ("127.0.0.1:7999", vec!["http://127.0.0.1:7999"], 7999),
             ("[::1]:7999", vec!["http://[::1]:7999"], 7999),
+            ("[::1]", Vec::new(), 80),
+            ("[::1]", vec!["http://[::1]"], 80),
             ("LOCALHOST:7999", vec!["HTTP://LOCALHOST:7999"], 7999),
             ("localhost:80", Vec::new(), 80),
             ("localhost:80", vec!["http://localhost:80"], 80),
@@ -571,6 +628,8 @@ mod tests {
             ("localhost:bogus", None, 80),
             ("localhost:99999", None, 80),
             ("127.0.0.1:bogus", None, 80),
+            ("[::1]:bogus", None, 80),
+            ("[::1]:", None, 80),
             // Invalid explicit port in Origin must be rejected.
             ("localhost:80", Some("http://localhost:bogus"), 80),
         ] {
@@ -593,6 +652,22 @@ mod tests {
             &["http://localhost:7999", "http://localhost:7999"],
         );
         assert!(!valid_shutdown_origin(&duplicate_origin, 7999));
+    }
+
+    #[test]
+    fn admin_host_check_accepts_ipv6_and_case_insensitive_loopback() {
+        for host in [
+            "127.0.0.1:7999",
+            "localhost:7999",
+            "LOCALHOST:7999",
+            "[::1]:7999",
+            "[::1]",
+        ] {
+            assert!(has_loopback_host(&headers(host, &[])), "host={host}");
+        }
+        for host in ["example.com:7999", "[2001:db8::1]:7999", "192.0.2.1:7999"] {
+            assert!(!has_loopback_host(&headers(host, &[])), "host={host}");
+        }
     }
 
     fn headers(host: &str, origins: &[&str]) -> HeaderMap {

@@ -7,6 +7,7 @@ use std::{
 
 use zg_engine::{
     api::index::{IndexResult, options::ScanRules},
+    api::info::DropResult,
     authorization::AuthorizationStatus,
 };
 
@@ -244,12 +245,15 @@ fn format_duration(milliseconds: u64) -> String {
 pub fn write_index_drop_result(
     mut writer: impl Write,
     root: &Path,
-    removed: bool,
+    result: &DropResult,
 ) -> io::Result<()> {
+    if let Some(notice) = zg_app::drop_cleanup_notice(root, result) {
+        return writeln!(writer, "{notice}");
+    }
     writeln!(
         writer,
         "{} {}",
-        if removed {
+        if result.removed {
             "Dropped index for"
         } else {
             "No index found for"
@@ -264,21 +268,57 @@ pub fn write_index_drop_result(
 pub fn write_index_drop_with_options(
     mut writer: impl Write,
     root: &Path,
-    removed: bool,
+    result: &DropResult,
     color: ColorMode,
     terminal: bool,
 ) -> io::Result<()> {
     if !terminal {
-        return write_index_drop_result(writer, root, removed);
+        return write_index_drop_result(writer, root, result);
+    }
+    if result.removed_mapping && (result.missing_source || !result.removed_data) {
+        let resolved_root = result.root.as_deref().unwrap_or(root);
+        let title = if result.removed_data {
+            "Index and mapping removed"
+        } else {
+            "Index mapping removed"
+        };
+        let mut details = vec![if result.missing_source {
+            format!(
+                "Source directory '{}' does not exist.",
+                display_path(resolved_root)
+            )
+        } else {
+            display_path(resolved_root)
+        }];
+        if let Some(storage) = result.storage_dir.as_deref() {
+            details.push(format!(
+                "{} '{}'.",
+                if result.removed_data {
+                    "Removed index data at"
+                } else {
+                    "No index data found at"
+                },
+                display_path(storage),
+            ));
+        }
+        let refs = details.iter().map(String::as_str).collect::<Vec<_>>();
+        return crate::write_message(
+            &mut writer,
+            crate::MessageKind::Success,
+            title,
+            &refs,
+            color,
+            terminal,
+        );
     }
     crate::write_message(
         &mut writer,
-        if removed {
+        if result.removed {
             crate::MessageKind::Success
         } else {
             crate::MessageKind::Info
         },
-        if removed {
+        if result.removed {
             "Index removed"
         } else {
             "No index found"
@@ -299,38 +339,29 @@ pub fn write_authorization_status(
     color: ColorMode,
     terminal: bool,
 ) -> io::Result<()> {
+    const TARGET: &str = "All remote embedding models and endpoints";
+    const DATA: &str = "Queries, text, code and images, including future watcher updates";
     let theme = StatusTheme::new(color, terminal);
     if terminal {
         crate::write_message(
             &mut writer,
-            if status.grants.is_empty() {
-                crate::MessageKind::Warning
-            } else {
+            if status.granted {
                 crate::MessageKind::Success
-            },
-            if status.grants.is_empty() {
-                "Remote embedding is not authorized"
             } else {
+                crate::MessageKind::Warning
+            },
+            if status.granted {
                 "Remote embedding authorized"
+            } else {
+                "Remote embedding is not authorized"
             },
             &[&display_path(&status.root)],
             color,
             terminal,
         )?;
-        if status.grants.is_empty() {
-            writeln!(
-                writer,
-                "  Run: zg --auth grant --capability embedding --scope workspace"
-            )?;
-        } else {
-            for grant in &status.grants {
-                writeln!(
-                    writer,
-                    "  {} · {}",
-                    clean(&grant.model),
-                    clean(&grant.endpoint_host)
-                )?;
-            }
+        if status.granted {
+            writeln!(writer, "  {TARGET}")?;
+            writeln!(writer, "  {DATA}")?;
             writeln!(
                 writer,
                 "  {}",
@@ -339,21 +370,26 @@ pub fn write_authorization_status(
                     clean(&storage_path(&status.path, &status.root))
                 ))
             )?;
+        } else {
+            writeln!(
+                writer,
+                "  Run: zg --auth grant --capability embedding --scope workspace"
+            )?;
         }
         return Ok(());
     }
     writeln!(
         writer,
         "{}",
-        if status.grants.is_empty() {
-            theme.warning("○ Remote Embedding is not authorized")
-        } else {
+        if status.granted {
             theme.success("✓ Remote Embedding is authorized")
+        } else {
+            theme.warning("○ Remote Embedding is not authorized")
         },
     )?;
     writeln!(writer, "  {}", theme.path(&display_path(&status.root)))?;
     writeln!(writer)?;
-    if status.grants.is_empty() {
+    if !status.granted {
         writeln!(writer, "{}", StatusTheme::accent("Run"))?;
         return writeln!(
             writer,
@@ -362,24 +398,9 @@ pub fn write_authorization_status(
         );
     }
     writeln!(writer, "{}", StatusTheme::accent("Authorization"))?;
-    for (index, grant) in status.grants.iter().enumerate() {
-        if index > 0 {
-            writeln!(writer)?;
-        }
-        write_status_field(&mut writer, theme, "Scope", &[theme.success("Workspace")])?;
-        write_status_field(
-            &mut writer,
-            theme,
-            "Target",
-            std::slice::from_ref(&grant.model),
-        )?;
-        write_status_field(
-            &mut writer,
-            theme,
-            "Endpoint",
-            std::slice::from_ref(&grant.endpoint_host),
-        )?;
-    }
+    write_status_field(&mut writer, theme, "Scope", &[theme.success("Workspace")])?;
+    write_status_field(&mut writer, theme, "Target", &[TARGET.into()])?;
+    write_status_field(&mut writer, theme, "Data", &[DATA.into()])?;
     writeln!(writer)?;
     writeln!(writer, "{}", StatusTheme::accent("Storage"))?;
     write_status_field(
@@ -468,7 +489,34 @@ pub fn write_config_result(
 mod tests {
     use super::*;
     use unicode_width::UnicodeWidthChar;
-    use zg_engine::authorization::AuthorizationGrantStatus;
+
+    #[test]
+    fn drop_terminal_output_renders_structured_cleanup_and_strips_controls() {
+        let result = DropResult {
+            removed: true,
+            removed_data: false,
+            removed_mapping: true,
+            missing_source: true,
+            root: Some(std::path::PathBuf::from("/work/\x1b[2Japp")),
+            storage_dir: Some(std::path::PathBuf::from("/cache/app-index")),
+        };
+        let mut bytes = Vec::new();
+        write_index_drop_with_options(
+            &mut bytes,
+            Path::new("/work/app"),
+            &result,
+            ColorMode::Never,
+            true,
+        )
+        .expect("terminal drop output");
+        let text = String::from_utf8(bytes).expect("UTF-8");
+        assert!(text.contains("Index mapping removed"), "{text}");
+        assert!(text.contains("No index data found at"), "{text}");
+        assert!(
+            !text.contains('\x1b'),
+            "must strip terminal controls: {text:?}"
+        );
+    }
 
     #[test]
     fn pdf_warnings_are_visible_in_terminal_and_pipe_output() {
@@ -564,7 +612,7 @@ mod tests {
                 .contains(&format!("roots\t{expected}\n"))
         );
         let mut bytes = Vec::new();
-        write_index_drop_result(&mut bytes, root, true).expect("drop output");
+        write_index_drop_result(&mut bytes, root, &true.into()).expect("drop output");
         assert_eq!(
             String::from_utf8(bytes).expect("UTF-8"),
             format!("Dropped index for {expected}\n")
@@ -648,15 +696,11 @@ mod tests {
     }
 
     #[test]
-    fn authorization_groups_verified_destinations_and_relative_storage() {
+    fn authorization_shows_workspace_scope_and_relative_storage() {
         let status = AuthorizationStatus {
             root: "/workspace".into(),
             path: "/workspace/.zvec-grep/authorization.json".into(),
-            grants: vec![AuthorizationGrantStatus {
-                model: "qwen/text-embedding-v4".into(),
-                endpoint: "https://provider.test:8443/v1/embeddings".into(),
-                endpoint_host: "provider.test:8443".into(),
-            }],
+            granted: true,
         };
         let mut bytes = Vec::new();
         write_authorization_status(&mut bytes, &status, ColorMode::Never, true)
@@ -664,8 +708,8 @@ mod tests {
         let output = String::from_utf8(bytes).expect("render output");
         assert!(output.contains("Remote embedding authorized\n  /workspace\n"));
         assert!(output.contains("Workspace"));
-        assert!(output.contains("qwen/text-embedding-v4"));
-        assert!(output.contains("provider.test:8443"));
+        assert!(output.contains("All remote embedding models and endpoints"));
+        assert!(output.contains("images, including future watcher updates"));
         assert!(!output.contains("https://"));
         assert!(output.contains("Workspace scope · .zvec-grep/authorization.json"));
         assert!(output.contains(".zvec-grep/authorization.json"));
@@ -677,7 +721,7 @@ mod tests {
         let status = AuthorizationStatus {
             root: "/workspace".into(),
             path: "/workspace/.zvec-grep/authorization.json".into(),
-            grants: Vec::new(),
+            granted: false,
         };
         let mut bytes = Vec::new();
         write_authorization_status(&mut bytes, &status, ColorMode::Never, false)

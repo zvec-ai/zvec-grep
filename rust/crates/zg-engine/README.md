@@ -88,9 +88,22 @@ or replace a built-in one, give its complete configuration in
 on the caller before dispatch to Direct or Server mode. MCP expands `ftsLang`
 using the server user's mappings. zvec validates the resolved analyzer.
 
-Indexes persist the three resolved fields. Queries, watcher refreshes, and
-ordinary rebuilds use the saved analysis even after defaults or mappings
-change. After an index version mismatch, a rebuild uses the current FTS defaults.
+On first build and rebuild, code-dominant workspaces automatically prepend
+`code` to the resolved filters, including explicit lists and language presets.
+Splitting identifiers before lowercasing preserves camel-case boundaries.
+The same scan rules and weights apply to embedding recommendations. Code
+must account for at least 60% of combined code and document bytes, capped at
+64 KiB per file. An existing `code` filter keeps its position. Automatic
+insertion emits a warning and leaves global defaults unchanged.
+Use `--no-auto-code-filter` (MCP `autoCodeFilter: false`) to skip insertion.
+To remove the filter, supply a replacement list when rebuilding, for example
+`zg --index --rebuild --fts-filter lowercase --no-auto-code-filter`. An empty
+list together with the opt-out disables all filters.
+
+Indexes persist the three resolved fields. Queries and refreshes use the saved
+analysis even after defaults or mappings change. Rebuilds of compatible indexes
+start from the saved analysis. After an index version mismatch, a rebuild uses
+the current FTS defaults.
 To change an index, supply the new analysis on the rebuild request, for example
 `zg --index /path/to/docs --rebuild --fts-lang en`. Use `zg --status` to see
 the saved analysis.
@@ -112,7 +125,80 @@ Embedding vectors are stored as IEEE binary16. The engine keeps embeddings and q
 
 ### Embedding models
 
-Each workspace uses an embedding model for semantic search. Local models run on your machine and may need an initial download; remote models send content or queries to an external service and require authorization. Changing the model or encountering an incompatible index format requires rebuilding the index.
+Documents and code share the `text` collection. Images use a separate
+`image` collection. Each inherits `--embedding MODEL` when the model supports
+it. Without that flag, zg uses the saved default, `ZVEC_GREP_EMBEDDING`,
+the configured default or an automatic local choice, in that order. The
+automatic local models index only text and code.
+
+On a new workspace, use a single model for both collections or override one.
+
+```sh
+# Index and search entirely on device
+zg --index --embedding local/embeddinggemma-2
+zg "red bicycle" --kind image
+zg --input bike.jpg --kind text --category code
+
+# Share a remote multimodal model
+zg --index --embedding qwen/qwen3-vl-embedding
+
+# Keep text and code local
+zg --index --embedding qwen/qwen3-vl-embedding --embedding text=local/potion-code-16m-v2
+
+# Assign a model specifically to images
+zg --index --embedding local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding
+
+# Search code by screenshot without indexing workspace images
+zg --index --embedding local/embeddinggemma-2 --image=false
+zg --input screenshot.png --kind text --category code
+```
+
+EmbeddingGemma 2 uses the same local model for text, code and images.
+Its first text or code input needs only the base weights (310 MB).
+The first image input downloads an additional 555 MB of vision weights.
+After that, both indexing and search work offline.
+
+The workspace saves the image indexing policy and model overrides. Omitting a
+setting keeps its saved value. Use `--embedding text=default` or
+`--embedding image=default` to resume model inheritance.
+
+| Index option | Workspace image files |
+| --- | --- |
+| `--image=auto` (new workspace default) | Index when the default model supports images or an image model is set. |
+| `--image` or `--image=true` | Require an image-capable default or image model. If neither is available, indexing fails. |
+| `--image=false` | Skip images on builds and refreshes, including watcher updates. Clear the saved image model override. |
+
+To set an image model after disabling indexing, include `--image=auto` or
+`--image` in the same command. `zg --status` shows non-default policies.
+Adding or removing a collection, changing its effective model or changing
+the index format requires `zg --index --rebuild`. A policy change alone
+can reuse the index when the active collections and models stay the same.
+
+For standalone PNG, JPEG and WebP files, the index stores the path, format,
+byte count and embedding. The index keeps no copy of the image or its
+embedded metadata. Local image embeddings respect EXIF orientation.
+
+For supported image filenames, zg detects the format from the file contents.
+Indexing skips animations and images that exceed 10 MiB encoded, 40 megapixels,
+16,384 pixels per side or 256 MiB of decoded pixels. Explicit image queries
+reject these inputs. Corrupt images still count as indexing failures.
+
+The CLI lists each image hit on one line with its rank and path. Use
+`--preview detail` or `--preview full` to see the format and byte count.
+Search checks the source size and modification time without loading the
+original image. A timestamp change alone can mark a hit as possibly stale.
+
+Use `zg "red bicycle" --kind image` to search by description or
+`zg --input bike.jpg` to search by example. Without `--kind`, vector queries
+go to every compatible collection. A remote image model can receive text
+queries, and a remote multimodal text model can receive reference images.
+Use `--kind` to select the local collection and `--refresh off` to avoid
+remote indexing during search. A shared model produces one ranking. Different
+models have separate rankings and limits. Full-text search uses only `text`.
+A full-text-only query rejects `--kind image` even when combined with
+`--kind text`.
+
+Local models may require an initial download. Remote models require authorization.
 
 Model selection runs at the shared engine boundary for Direct, Server and MCP.
 An existing compatible index keeps its stored model unless a replacement is
@@ -120,7 +206,16 @@ explicitly requested. Resolve the final selection after acquiring the writer
 lock so an index published while a request was queued takes precedence over
 the caller's default.
 
-Runtime HTTP models use `http/<alias>` entries in the global `models` configuration, specifying the endpoint, served model, vector shape, limits, authentication, and query/document prefixes alongside each other. For `bearer` authentication, `--api-key` takes precedence over `apiKeyEnv` and follows the workspace's encrypted indexing and temporary query credential policy. The workspace saves the resolved descriptor and authorized endpoint for subsequent indexing and search; global edits do not silently change an existing index's embedding space. HTTP models retain the same content-transfer authorization and runtime concurrency/cancellation boundaries as built-in remote models. See the [embedding model guide](https://zvec.org/en/docs/zvec-grep/embedding-models/) for configuration.
+Runtime HTTP models use `http/<alias>` entries in the global `models`
+configuration. Each entry defines the endpoint, served model, vector shape,
+limits, authentication and query/document prefixes. With `bearer`
+authentication, `--api-key` takes precedence over `apiKeyEnv` and follows
+the workspace's encrypted indexing and temporary query credential policy.
+The workspace saves the resolved descriptor and endpoint for indexing and
+search, so global edits cannot silently change the index's embedding space.
+HTTP models follow the same transfer authorization, concurrency and
+cancellation rules as built-in remote models. See the
+[embedding model guide](https://zvec.org/en/docs/zvec-grep/embedding-models/).
 
 ## Resource ownership
 
@@ -202,13 +297,27 @@ For llama.cpp, C is the concurrent context limit on CPU, Metal and CUDA:
 
 The public [authorization module](src/authorization.rs) supports consent
 preflight independently of engine operations. Inspecting or granting consent
-does not load models, open index storage or send remote requests.
+does not load models or send remote requests. Preflight may read the index
+and inspect changed files. Indexing skips the prompt when there is nothing
+to embed. A remote query still needs permission to send its input.
 
-API credentials and permission to send data are separate. CLI, daemon and MCP
-check the same workspace grants for the effective destination on each operation;
-revocation affects new operations without restarting the daemon. Grant scope
-and credential persistence are described under
-[workspace consent](src/workspace/README.md#credentials-and-consent).
+Use `--allow-remote` for one command. To let all remote embedding models and
+endpoints receive this workspace's queries, text, code and original images,
+including future watcher updates, run
+
+```sh
+zg --auth grant --capability embedding --scope workspace
+```
+
+Rebuild v2 indexes with `zg --index --rebuild`, supplying any custom settings
+again. Previous model-specific grants do not carry over. Review scripts that
+run `zg --auth grant` because they now approve all destinations. The command
+no longer accepts `--embedding` or `--endpoint`.
+
+CLI, daemon and MCP share the grant for the same workspace and user.
+Use `zg --auth status` to check it or `zg --auth revoke` to withdraw it for
+new operations. [API credentials](src/workspace/README.md#credentials-and-consent)
+remain separate.
 
 Single-operation consent covers that operation and its synchronous refresh,
 not later watcher jobs. Background work needs consent covering its own scope.
@@ -222,7 +331,7 @@ this boundary when setup submits a background build.
 | [API](src/api/mod.rs) and [service](src/service.rs) | Public options and results; operation dispatch behind `ZvecGrep`. |
 | [Domain](src/domain/README.md) | defines shared data types for workspaces, sources, content, entities, and metadata. |
 | [File selection](src/file_selection/README.md) | Scan/watch policies and query filters. |
-| [Extraction](src/extraction/mod.rs) and [lexical search](src/lexical/mod.rs) | File preparation, source-preserving extraction and direct ripgrep search; [PDF](src/extraction/extractors/pdf/README.md) conversion and provenance. |
+| [Extraction](src/extraction/mod.rs) and [pattern search](pattern/src/lib.rs) | File preparation, source-preserving extraction and direct ripgrep search; [PDF](src/extraction/extractors/pdf/README.md) conversion and provenance. |
 | [Pipelines](src/pipelines/README.md) | Indexing, indexed retrieval, and direct search; [ranking](src/pipelines/indexed_search/ranking/README.md) combines retrieval evidence. |
 | [Models](src/models/mod.rs) | Model catalogs, embedding and layout backends, downloads, and reusable runtimes. |
 | [Storage](src/storage/mod.rs) and [workspace](src/workspace/README.md) | Collection schemas and operations; workspace discovery, manifests, locks, and publication. |

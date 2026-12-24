@@ -35,40 +35,50 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use zg_cli::{ParsedRgArgs, files_options, output_path, parse_rg_args};
+use zg_app::{ParsedRgArgs, files_options, output_path, parse_rg_args};
 use zg_engine::{
     EngineError, ErrorReport, ErrorSite, ZvecGrep,
     api::{
         context::{
             ContextOptions, ContextResult,
             options::{
-                ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter,
-                RefreshPolicy, SymbolType,
+                CollectionKind, ContextRoute, ContextRouteMode, FileCategory, FileFormat,
+                QueryFilter, QueryImage, RefreshPolicy, SymbolType,
             },
+        },
+        definitions::{
+            DefinitionOptions, DefinitionPreview, DefinitionResult, MAX_DEFINITION_LIMIT,
         },
         index::{
             IndexOptions,
             options::{
-                Device, EmbeddingModelSpec, GlobRule, ScanRules, ScanRulesUpdate,
+                Device, EmbeddingModelSpec, GlobRule, ImageIndexing, ScanRules, ScanRulesUpdate,
                 deserialize_optional_update,
             },
         },
         info::{
-            InfoOptions, InfoResult,
+            DropResult, InfoOptions, InfoResult,
             result::{IndexCompatibility, InfoSource, WorkspaceIndexPolicy},
         },
         relationships::{
             Direction, MAX_RELATIONSHIP_EDGES, MAX_RELATIONSHIP_SYMBOL_CHARS, MAX_SYMBOL_MATCHES,
             RelationshipOptions, RelationshipResult,
         },
+        symbols::MAX_SYMBOL_CHARS,
     },
 };
 
 pub const AGENT_TOOL_NAME: &str = "zvec_grep_search";
-pub const AGENT_TOOL_NAMES: [&str; 3] = ["zvec_grep_callees", "zvec_grep_callers", AGENT_TOOL_NAME];
-pub const FULL_TOOL_NAMES: [&str; 8] = [
+pub const AGENT_TOOL_NAMES: [&str; 4] = [
     "zvec_grep_callees",
     "zvec_grep_callers",
+    "zvec_grep_find_definition",
+    AGENT_TOOL_NAME,
+];
+pub const FULL_TOOL_NAMES: [&str; 9] = [
+    "zvec_grep_callees",
+    "zvec_grep_callers",
+    "zvec_grep_find_definition",
     "zvec_grep_index",
     "zvec_grep_index_drop",
     "zvec_grep_index_status",
@@ -87,12 +97,14 @@ macro_rules! workspace_evidence_rules {
 
 macro_rules! search_routing_rules {
     ($exact:literal, $focused:literal) => { concat!(
-        "- Use ", $exact, " first only when exact lookup alone is sufficient, such as locating one definition, literal, filename, configuration key, error message, regex match, or exhaustive occurrence list.\n",
+        "- Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature.\n",
+        "- Use ", $exact, " first only when exact lookup alone is sufficient, such as locating a literal, filename, configuration key, error message, regex match, or exhaustive occurrence list.\n",
         "- Use zvec_grep_search first when wording or location is unknown, or when the answer requires architecture, lifecycle, call relationships, dependencies, data or control flow, design rationale, comparison, or synthesis across files or components.\n",
         "- When user-provided or verified exact symbols are present but the answer spans multiple files, components, stages, implementations, or relationships, treat the task as mixed: call zvec_grep_search with the semantic intent and those anchors, then use ", $focused, " for focused verification.\n",
         "- For a semantic or mixed workspace task, start discovery with focused zvec_grep_search before broad file discovery.\n",
         "- Preserve the question's concepts, relationships, and constraints from the user request and established context in semantic queries. Treat inferred names as supplemental hypotheses, not replacements for or constraints on the stated intent.\n",
         "- `query` creates one primary hybrid FTS-plus-vector group; `queries` creates one or more primary hybrid groups; `fts` and `vector` add supplemental lexical-only or semantic-only route groups. These are retrieval routes, not hard constraints. Without `fuse`, each query group keeps its ranked results; set `fuse: true` to collapse every group into one ranked search plan.\n",
+        "- Use `queryImage` alone for visual similarity. Select `kinds` to restrict results to text (including code) or images. Each embedding model has its own ranking and `limit`.\n",
         "- For a fused mixed search, use arguments such as {\"root\":\"/absolute/workspace\",\"query\":\"how are results ranked and fused\",\"fts\":[\"RRF\",\"score\"],\"fuse\":true}.\n",
         "- Search results include bounded source snippets by default. Set preview: \"full\" for each complete stored entity; this does not expand to the entire file or change ranking. Treat sufficient returned content as already-read evidence, and open only the cited file or range when a required detail falls outside it.\n",
         "- If semantic retrieval remains irrelevant, fall back to ", $exact, ".\n",
@@ -105,7 +117,7 @@ pub const AGENT_INSTRUCTIONS: &str = concat!(
     "Use zvec-grep with these workspace retrieval rules:\n",
     workspace_evidence_rules!(),
     search_routing_rules!("native Grep or rg", "Read, Grep, or rg"),
-    "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for known symbols. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
+    "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for resolved calls to or from a known symbol. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
     "- Every workspace operation requires an absolute root path visible to the daemon.\n",
     "- Respect declined or cancelled index setup; do not repeat it without a renewed user request.\n",
     "- Use returned search evidence without a status preflight.\n",
@@ -117,14 +129,14 @@ pub const FULL_INSTRUCTIONS: &str = concat!(
     "Use zvec-grep with these workspace retrieval and lifecycle rules:\n",
     workspace_evidence_rules!(),
     search_routing_rules!("zvec_grep_rg", "Read or zvec_grep_rg"),
-    "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for known symbols. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
+    "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for resolved calls to or from a known symbol. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
     "- Every workspace operation requires an absolute root path visible to the daemon.\n",
     "- Respect declined or cancelled index setup; do not repeat it without a renewed user request.\n",
     "- Use the zvec_grep_* tools directly for workspace search, status, indexing, deletion, and exhaustive lexical search.\n",
     "- Use returned search evidence without a status preflight; call zvec_grep_index_status only for a missing index, failed or cancelled indexing, diagnostics, or explicit progress monitoring.\n",
     "- Use sufficient returned evidence immediately; do not call status merely because the index may refresh in the background.\n",
     "- Call zvec_grep_index only when persistent indexing or index deletion is explicitly requested. Never silently create, rebuild, or drop an index.\n",
-    "- For a new index, use a user-selected embedding or omit it only when a server default model is known; never guess a model.\n",
+    "- Use a user-selected embedding or a known default. With imageIndexing set to auto, a multimodal default indexes text, code and images. Use enabled to require image indexing or disabled to skip it. Override individual models with embeddingRoutes.text or embeddingRoutes.image. Use \"default\" to restore inheritance.\n",
     "- zvec_grep_index wait defaults to false; poll zvec_grep_index_status for background progress and set wait to true only when completion is required before continuing.\n",
     "- Use zvec_grep_index with drop: true, or zvec_grep_index_drop, only when index deletion is explicitly requested.\n",
     "- Call zvec_grep_server_status only for daemon diagnostics, not before ordinary searches.",
@@ -134,14 +146,15 @@ macro_rules! compact_workspace_rules {
     ($exact:literal, $focused:literal) => {
         concat!(
             "Use zvec-grep for workspace evidence.\n",
-            "- Search local code, docs, config, or data when the request or prior context calls for local evidence, including questions about how this project works. Use external sources for unrelated questions.\n",
-            "- Use ", $exact, " for exact-only lookups. Use zvec_grep_search for unknown wording or locations and for architecture, relationships, or cross-file synthesis. For mixed tasks search the intent with known anchors, then verify with ", $focused, ".\n",
-            "- For questions about whether related local material exists without an exact anchor, try one focused semantic search. If irrelevant, report insufficient indexed evidence. For exact-only tasks, fall back to ", $exact, " if the index is missing or search fails.\n",
-            "- Use sufficient snippets as evidence. Open cited ranges for missing details, stop when evidence suffices, and avoid delegating solely to locate material.\n",
+            "- Search local code, docs, config or data for project questions or when context calls for it. Use external sources for unrelated questions.\n",
+            "- Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature.\n",
+            "- Use ", $exact, " for other exact-only lookups. Use zvec_grep_search for unknown wording or locations and for architecture, relationships, or cross-file synthesis. For mixed tasks search the intent with known anchors, then verify with ", $focused, ".\n",
+            "- To check for local material without an exact anchor, try one semantic search. If irrelevant, report insufficient indexed evidence. For exact tasks, use ", $exact, " if the index is missing or search fails.\n",
+            "- Use snippets as evidence. Open cited ranges for missing details. Stop when evidence suffices. Avoid delegating lookup alone.\n",
             "- Pass an absolute root visible to the daemon. Read freshness and background_refresh without a status preflight. Use sufficient served_from_current_index results immediately.\n",
-            "- Use zvec_grep_callers or zvec_grep_callees for known symbols in graph-enabled indexes. Empty results are inconclusive. Enable with zg --index --graph (add --rebuild for an existing index).\n",
+            "- Use zvec_grep_callers or zvec_grep_callees for resolved calls in graph-enabled indexes. Empty results are inconclusive. Enable with zg --index --graph (add --rebuild for an existing index).\n",
             "- Combine hybrid query with supplemental fts or vector as needed. Groups rank separately unless fused. Example: {\"root\":\"/absolute/workspace\",\"query\":\"how are results ranked\",\"fts\":[\"RRF\"],\"fuse\":true}.\n",
-            "- Require explicit user authorization to create, rebuild, or drop an index. For missing-index setup, retry search after the approved build completes. Respect declined or cancelled setup."
+            "- Require explicit user authorization to create, rebuild, or drop an index. Retry after an approved build finishes. Respect declined or cancelled setup."
         )
     };
 }
@@ -150,7 +163,7 @@ const CLAUDE_AGENT_INSTRUCTIONS: &str =
     compact_workspace_rules!("native Grep or rg", "Read, Grep, or rg");
 const CLAUDE_FULL_INSTRUCTIONS: &str = concat!(
     compact_workspace_rules!("zvec_grep_rg", "Read or zvec_grep_rg"),
-    "\n- Use zvec_grep_index only for requested indexing or deletion. Use a user-selected embedding or a known default. wait defaults to false. Use zvec_grep_index_status for missing indexes, failures, or progress, and zvec_grep_server_status for daemon diagnostics.",
+    "\n- Use zvec_grep_index only for requested indexing or deletion. Use a selected or default embedding, imageIndexing for image policy and embeddingRoutes.text or embeddingRoutes.image for model overrides. wait defaults to false. Use zvec_grep_index_status for missing indexes, failures, or progress, and zvec_grep_server_status for daemon diagnostics.",
 );
 
 const MAX_QUERY_GROUPS: usize = 32;
@@ -241,7 +254,7 @@ pub trait IndexOperationProvider: Send + Sync {
         wait: bool,
     ) -> Result<IndexOperationResult, EngineError>;
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError>;
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError>;
 
     async fn info(
         &self,
@@ -251,12 +264,27 @@ pub trait IndexOperationProvider: Send + Sync {
         engine.info(options).await
     }
 
+    async fn query_authorizations(
+        &self,
+        request: ContextOptions,
+    ) -> Result<Vec<zg_engine::authorization::QueryAuthorization>, EngineError> {
+        zg_engine::authorization::preflight_query(request).await
+    }
+
     async fn search(
         &self,
         engine: &ZvecGrep,
         request: ContextOptions,
     ) -> Result<ContextResult, EngineError> {
         engine.context(request).await
+    }
+
+    async fn find_definition(
+        &self,
+        engine: &ZvecGrep,
+        request: DefinitionOptions,
+    ) -> Result<DefinitionResult, EngineError> {
+        engine.find_definition(request).await
     }
 
     async fn relationships(
@@ -269,6 +297,11 @@ pub trait IndexOperationProvider: Send + Sync {
     }
 
     fn runtime_snapshot(&self, _root: &Path) -> Option<IndexRuntimeSnapshot> {
+        None
+    }
+
+    /// Only explicit status polls need the last manual job's warning payload.
+    fn index_warnings(&self, _root: &Path) -> Option<(String, Vec<String>)> {
         None
     }
 }
@@ -296,7 +329,7 @@ impl IndexOperationProvider for DirectIndexOperationProvider {
         })
     }
 
-    async fn drop_index(&self, options: InfoOptions) -> Result<bool, EngineError> {
+    async fn drop_index(&self, options: InfoOptions) -> Result<DropResult, EngineError> {
         self.engine.drop_index(options).await
     }
 }
@@ -439,6 +472,44 @@ impl ZvecGrepMcpServer {
 #[tool_router]
 impl ZvecGrepMcpServer {
     #[tool(
+        name = "zvec_grep_find_definition",
+        description = "Find definitions and declarations of a known symbol. Returns workspace-relative paths, one-based lines and bounded source previews for up to two definitions by default. Other matches show signatures when available (up to 512 characters). Use name, scope::name or scope.name, including Java packages. Use ::name for top-level only. Narrow ambiguous names with globs. Indexed source comes from the stored snapshot without refreshing or requiring a graph. Without an index, scans up to 128 matching source files (2 MiB each). Incomplete scans are marked. A miss does not prove absence.",
+        annotations(
+            title = "Find symbol definitions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn find_definition(
+        &self,
+        Parameters(input): Parameters<DefinitionInput>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut request = input
+            .into_request()
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
+        let result = request::run(&context, |_, signal| async move {
+            request.signal = Some(signal);
+            self.index_operations
+                .find_definition(&self.engine, request)
+                .await
+        })
+        .await;
+        let matches = match result {
+            Ok(matches) => matches,
+            Err(error) => return Ok(error_result(&error)),
+        };
+        let mut bytes = Vec::new();
+        zg_app::write_definitions(&mut bytes, &matches, zg_app::ColorMode::Never, false)
+            .expect("writing definitions to a byte buffer cannot fail");
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            String::from_utf8(bytes).expect("definition output is UTF-8"),
+        )]))
+    }
+
+    #[tool(
         name = "zvec_grep_callers",
         description = "Incoming call sites for a symbol. Shows caller definitions and call-site locations in the caller files.",
         annotations(
@@ -479,7 +550,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use native Grep or rg instead when exact lookup alone is sufficient. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -494,9 +565,15 @@ impl ZvecGrepMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let preview = input.preview;
-        let mut request = input
-            .into_request()
-            .map_err(|message| ErrorData::invalid_params(message, None))?;
+        let image_path = input.relative_query_image_path();
+        let mut context = context;
+        let mut request = match context.extensions.remove::<ImageSearch>() {
+            Some(ImageSearch(options)) => options,
+            None => input
+                .into_provider_request(self.index_operations.supports_background_indexing())
+                .await
+                .map_err(|message| ErrorData::invalid_params(message, None))?,
+        };
         if setup::SetupState::is_continuation(&context) {
             return self
                 .setup_state
@@ -514,7 +591,14 @@ impl ZvecGrepMcpServer {
         {
             return Ok(reply.into());
         }
-        if let Err(error) = consent::search(&mut request, &context).await {
+        if let Err(error) = consent::search(
+            &mut request,
+            image_path.as_deref(),
+            &context,
+            self.index_operations.as_ref(),
+        )
+        .await
+        {
             return Ok(error_result(&error).into());
         }
         let original = request.clone();
@@ -586,7 +670,7 @@ impl ZvecGrepMcpServer {
             IndexToolRequest::Drop(request) => {
                 let root = request_root(request.root.as_deref());
                 match self.index_operations.drop_index(request).await {
-                    Ok(removed) => drop_result_to_index_result(&root, removed),
+                    Ok(removed) => drop_result_to_index_result(&root, &removed),
                     Err(error) => error_result(&error),
                 }
             }
@@ -595,7 +679,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_index_drop",
-        description = "Delete the persisted index for an absolute workspace root and release its daemon runtime.",
+        description = "Delete the persisted index and its saved storage location for an absolute workspace root, including when the original source directory was renamed or deleted, and release its daemon runtime.",
         output_schema = output_schema::<IndexDropOutput>(),
         annotations(
             title = "Drop zvec-grep workspace index",
@@ -618,7 +702,7 @@ impl ZvecGrepMcpServer {
             include_counts: false,
         };
         Ok(match self.index_operations.drop_index(request).await {
-            Ok(removed) => drop_result_to_result(&root, removed),
+            Ok(removed) => drop_result_to_result(&root, &removed),
             Err(error) => error_result(&error),
         })
     }
@@ -700,7 +784,8 @@ impl ZvecGrepMcpServer {
             match self.index_operations.info(&self.engine, request).await {
                 Ok(reply) => {
                     let runtime = self.index_operations.runtime_snapshot(&reply.root);
-                    info_result_to_tool_result(reply, runtime)
+                    let warnings = self.index_operations.index_warnings(&reply.root);
+                    info_result_to_tool_result(reply, runtime, warnings)
                 }
                 Err(error) => error_result(&error),
             },
@@ -736,6 +821,7 @@ impl ZvecGrepMcpServer {
 // the request. Both paths should give the caller the same actionable error.
 fn list_argument_example(tool: &str, field: &str) -> Option<&'static str> {
     match (tool, field) {
+        (AGENT_TOOL_NAME, "kinds") => Some(r#"["image"]"#),
         (AGENT_TOOL_NAME, "queries" | "fts" | "vector") => Some(r#"["parse request"]"#),
         (AGENT_TOOL_NAME, "fileTypes" | "excludedFileTypes") => Some(r#"["ts"]"#),
         (AGENT_TOOL_NAME | "zvec_grep_index", "includedFormats" | "excludedFormats") => {
@@ -786,7 +872,11 @@ impl ServerHandler for ZvecGrepMcpServer {
                 }
                 if matches!(
                     request.name.as_ref(),
-                    AGENT_TOOL_NAME | "zvec_grep_callers" | "zvec_grep_callees" | "zvec_grep_index"
+                    AGENT_TOOL_NAME
+                        | "zvec_grep_callers"
+                        | "zvec_grep_callees"
+                        | "zvec_grep_find_definition"
+                        | "zvec_grep_index"
                 ) {
                     if field == "insensitiveGlobs" {
                         return Err(ErrorData::invalid_params(
@@ -852,7 +942,11 @@ impl ServerHandler for ZvecGrepMcpServer {
             }
             context.extensions.insert(setup::SetupCall(request.clone()));
             if !setup::is_setup_state(&request) {
-                match self.consent_state.prepare(&request, &mut context) {
+                match self
+                    .consent_state
+                    .prepare(&request, &mut context, self.index_operations.as_ref())
+                    .await
+                {
                     Ok(Some(result)) => return Ok(result),
                     Ok(None) => {}
                     Err(error) => return Err(error),
@@ -928,6 +1022,28 @@ pub enum GlobListInput {
 // index limits that use null to clear a saved setting stay nullable.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DefinitionInput {
+    /// Absolute workspace root visible to the daemon.
+    #[schemars(length(min = 1, max = 1024))]
+    pub root: String,
+    /// Exact symbol, such as `update`, `Widget::update` or `org.example.Widget.update`.
+    #[schemars(length(min = 1, max = MAX_SYMBOL_CHARS))]
+    pub symbol: String,
+    /// Ordered workspace-relative glob rules, such as `["src/**", "!src/tests/**"]`.
+    #[serde(default)]
+    #[schemars(with = "GlobListInput")]
+    globs: Option<GlobListInput>,
+    /// Maximum returned locations. Defaults to 10, capped at 50. Output marks omitted results.
+    #[schemars(range(min = 1, max = MAX_DEFINITION_LIMIT), extend("type" = "integer"))]
+    limit: Option<usize>,
+    /// Short (default) shares 24 lines and 3 KiB across up to two definitions. Use none for signatures only or full for complete entities within 16 KiB total.
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["none", "short", "full"]))]
+    preview: DefinitionPreview,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelationshipInput {
     /// Absolute workspace root visible to the daemon.
     #[schemars(length(min = 1, max = 1024))]
@@ -953,6 +1069,18 @@ pub struct SearchInput {
     /// One primary hybrid-search group.
     #[schemars(length(max = 4000))]
     pub query: Option<String>,
+    /// A PNG, JPEG or static WebP query, up to 10 MiB, from an absolute path
+    /// inside root or base64-encoded bytes. For external images supply bytes.
+    /// Use it on its own with optional result filters, including kinds.
+    #[serde(default)]
+    #[schemars(with = "serde_json::Value", extend("oneOf" = [
+        {"type": "object", "additionalProperties": false, "required": ["source", "path"],
+         "properties": {"source": {"const": "path"}, "path": {"type": "string", "minLength": 1}}},
+        {"type": "object", "additionalProperties": false, "required": ["source", "format", "data"],
+         "properties": {"source": {"const": "bytes"}, "format": {"enum": ["png", "jpeg", "webp"]},
+                        "data": {"type": "string", "contentEncoding": "base64"}}}
+    ]))]
+    pub query_image: Option<QueryImage>,
     /// One or more primary hybrid-search groups.
     #[schemars(length(max = 32), inner(length(max = 4000)), extend("type" = "array"))]
     pub queries: Option<Vec<String>>,
@@ -962,7 +1090,7 @@ pub struct SearchInput {
     /// Supplemental semantic/vector-route groups.
     #[schemars(length(max = 32), inner(length(max = 4000)), extend("type" = "array"))]
     pub vector: Option<Vec<String>>,
-    /// Maximum returned items per query group or fused plan.
+    /// Maximum hits per query group or fused plan, applied separately to each model.
     #[schemars(range(min = 1, max = 50), extend("type" = "integer"))]
     pub limit: Option<usize>,
     /// CLI source display: short bounds snippets; full returns each complete stored entity without changing retrieval or ranking. Freshness precedes results.
@@ -983,6 +1111,13 @@ pub struct SearchInput {
     /// Exclude matching file-name formats, taking precedence over included formats.
     #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
     pub excluded_formats: Option<Vec<String>>,
+    /// Target collections. Text includes documents and code. By default all collections
+    /// accepting the query input participate. Results from different models rank separately.
+    #[serde(default)]
+    #[schemars(with = "Vec<String>", extend("maxItems" = 2, "uniqueItems" = true, "items" = {
+        "type": "string", "enum": [CollectionKind::Text, CollectionKind::Image]
+    }))]
+    pub kinds: Vec<CollectionKind>,
     /// Categories inferred from indexed file names, such as code or document.
     #[schemars(length(max = 128), inner(length(max = 1024)), extend("type" = "array"))]
     pub categories: Option<Vec<String>>,
@@ -993,7 +1128,7 @@ pub struct SearchInput {
     /// Must be positive. ORT caps requests above pool capacity; it never resizes server pools or changes their shared CPU thread budget.
     #[schemars(range(min = 1), extend("type" = "integer"))]
     pub embedding_concurrency: Option<usize>,
-    /// Collapse all query groups into one ranked plan.
+    /// Fuse text queries into one ranked plan per model.
     #[schemars(extend("type" = "boolean"))]
     pub fuse: Option<bool>,
     /// Prefer exact indexed symbols.
@@ -1020,6 +1155,18 @@ pub struct SearchInput {
     pub auto_update: bool,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(extend("minProperties" = 1))]
+pub struct EmbeddingRoutesInput {
+    /// Override the shared text and code model. Use "default" to inherit again.
+    #[schemars(length(min = 1, max = 256), extend("type" = "string"))]
+    pub text: Option<String>,
+    /// Override the image model. Use "default" to inherit again.
+    #[schemars(length(min = 1, max = 256), extend("type" = "string"))]
+    pub image: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IndexInput {
@@ -1028,8 +1175,11 @@ pub struct IndexInput {
     pub fts_lang: Option<String>,
     /// Full-text tokenizer for this workspace. New indexes inherit the global tokenizer (default: standard), including when only filters or extra parameters are set. Compatible indexes keep their saved analysis. Changes require rebuild.
     pub fts_tokenizer: Option<String>,
-    /// Ordered native full-text filter names replacing the saved list. An empty list disables filters.
+    /// Ordered native full-text filters before automatic code detection. To disable all filters, set [] and autoCodeFilter to false.
     pub fts_filters: Option<Vec<String>>,
+    /// Prepend code on code-dominant first builds and rebuilds (default true). Does not remove an existing code filter.
+    #[schemars(extend("type" = "boolean"))]
+    pub auto_code_filter: Option<bool>,
     /// Extra full-text analysis parameters replacing the saved object. Use an empty object to clear parameters.
     /// Jieba dictionary paths must be absolute.
     pub fts_extra_params: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1039,19 +1189,26 @@ pub struct IndexInput {
     /// Absolute workspace root visible to the daemon.
     #[schemars(length(min = 1, max = 1024))]
     pub root: String,
-    /// Saves the embedding provider API key encrypted in this workspace for subsequent operations.
-    /// The decryption key is stored in the same workspace; copying it preserves access to the credential.
-    #[schemars(length(min = 1, max = 8192))]
-    pub api_key: Option<String>,
+    /// Absolute workspace storage directory visible to the server. Saves this location for subsequent operations using root alone. Does not migrate an existing index.
+    pub index_dir: Option<String>,
     /// Saves the local embedding device preference for this workspace.
     pub device: Option<DeviceInput>,
-    /// Remote embedding endpoint override.
+    /// Must match the endpoint configured locally for this model.
     #[schemars(length(max = 2048))]
     pub endpoint: Option<String>,
-    /// Permanently remove the workspace index.
+    /// Permanently remove the workspace index and its saved storage location.
     #[schemars(extend("type" = "boolean"))]
     pub drop: Option<bool>,
-    /// Single embedding model for this workspace; this version indexes text only.
+    /// Override individual collections. Omitted keys keep their saved settings.
+    /// Changing the effective model or adding or removing a collection requires rebuild.
+    pub embedding_routes: Option<EmbeddingRoutesInput>,
+    /// Omit to keep the saved policy. New indexes use "auto", following the default model or embeddingRoutes.image.
+    /// "enabled" requires an image-capable model. "disabled" clears the image override and still allows queryImage.
+    /// Adding or removing the image collection requires rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("enum" = ["auto", "enabled", "disabled"]))]
+    pub image_indexing: Option<ImageIndexing>,
+    /// Default model for text and code, and for images when enabled and supported.
     #[schemars(length(min = 1, max = 256))]
     pub embedding: Option<String>,
     /// Explicitly rebuild the existing index.
@@ -1165,6 +1322,8 @@ struct IndexOutput {
     error: Option<IndexJobErrorOutput>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     failed_files: Vec<FailedFileOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     /// Completed indexing statistics, timings and skipped files when debug is requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     debug: Option<serde_json::Value>,
@@ -1255,6 +1414,8 @@ struct ErrorSiteOutput {
 struct IndexDropOutput {
     root: String,
     removed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
@@ -1313,6 +1474,11 @@ struct IndexRuntimeStatusOutput {
     active_job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job_state: Option<IndexJobState>,
+    /// Manual job that produced these warnings, even after a watcher refresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning_job_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<IndexJobProgressOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1365,6 +1531,10 @@ struct WorkspaceIndexOutput {
     root_paths: Vec<RootSpecOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     embedding: Option<IndexedEmbeddingOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_embedding: Option<IndexedEmbeddingOutput>,
+    #[schemars(with = "String", extend("enum" = ["auto", "enabled", "disabled"]))]
+    image_indexing: ImageIndexing,
     #[serde(skip_serializing_if = "Option::is_none")]
     fts: Option<IndexedFtsOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1546,7 +1716,7 @@ fn normalize_globs(input: GlobListInput) -> Result<Vec<GlobRule>, String> {
 }
 
 fn normalize_types(input: Option<Vec<String>>, field: &str) -> Result<Vec<String>, String> {
-    let mut builder = ignore::types::TypesBuilder::new();
+    let mut builder = ripgrep::ignore::types::TypesBuilder::new();
     builder.add_defaults();
     let definitions = builder.definitions();
     let values: Vec<_> = normalize_path_list(input, field)?
@@ -1640,9 +1810,61 @@ impl RelationshipInput {
     }
 }
 
+// The consent preflight and the tool handler must use the same file contents.
+#[derive(Clone)]
+struct ImageSearch(ContextOptions);
+
+fn validate_query_image(root: &Path, image: &QueryImage) -> Result<(), String> {
+    match image {
+        QueryImage::Path { path } if !path.is_absolute() => {
+            Err("queryImage.path must be an absolute path visible to the server".into())
+        }
+        QueryImage::Path { path } => {
+            validate_scoped_paths(root, std::slice::from_ref(path), "queryImage.path")
+        }
+        QueryImage::Bytes { format, .. }
+            if !matches!(
+                format,
+                FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp
+            ) =>
+        {
+            Err("queryImage accepts PNG, JPEG or static WebP".into())
+        }
+        QueryImage::Bytes { .. } => Ok(()),
+    }
+}
+
+impl DefinitionInput {
+    fn into_request(self) -> Result<DefinitionOptions, String> {
+        let request = DefinitionOptions {
+            root: Some(absolute_root(&self.root)?),
+            symbol: self.symbol,
+            globs: self
+                .globs
+                .map(normalize_globs)
+                .transpose()?
+                .unwrap_or_default(),
+            limit: self.limit,
+            preview: self.preview,
+            ..DefinitionOptions::default()
+        };
+        request
+            .validate()
+            .map_err(|error| error.message().to_owned())?;
+        Ok(request)
+    }
+}
+
 impl SearchInput {
-    fn into_request(self) -> Result<ContextOptions, String> {
-        let root = absolute_root(&self.root)?;
+    // Preserve the requested name for consent before snapshotting replaces the path with bytes.
+    fn relative_query_image_path(&self) -> Option<PathBuf> {
+        let QueryImage::Path { path } = self.query_image.as_ref()? else {
+            return None;
+        };
+        path.strip_prefix(self.root.trim()).ok().map(Path::to_owned)
+    }
+
+    fn validate_search_limits(&self) -> Result<(), String> {
         if self.embedding_concurrency == Some(0) {
             return Err("embeddingConcurrency must be greater than zero".to_owned());
         }
@@ -1655,13 +1877,48 @@ impl SearchInput {
         if self.symbol_types.len() > 7 {
             return Err("symbolTypes accepts at most 7 values".to_owned());
         }
+        Ok(())
+    }
+
+    async fn into_provider_request(
+        mut self,
+        supports_background_indexing: bool,
+    ) -> Result<ContextOptions, String> {
+        self.auto_update &= supports_background_indexing;
+        let mut options = self.into_request()?;
+        if !matches!(options.query_image, Some(QueryImage::Path { .. })) {
+            return Ok(options);
+        }
+        tokio::task::spawn_blocking(move || {
+            options
+                .snapshot_workspace_query_image()
+                .map_err(|error| error.to_string())?;
+            Ok(options)
+        })
+        .await
+        .map_err(|error| format!("Could not read query image: {error}"))?
+    }
+
+    fn into_request(self) -> Result<ContextOptions, String> {
+        let root = absolute_root(&self.root)?;
+        self.validate_search_limits()?;
 
         let mut queries = normalize_optional_one(self.query, "query")?;
         queries.extend(normalize_query_list(self.queries, "queries")?);
         let fts = normalize_query_list(self.fts, "fts")?;
         let vector = normalize_query_list(self.vector, "vector")?;
-        if queries.is_empty() && fts.is_empty() && vector.is_empty() {
-            return Err("zvec_grep_search requires query, queries, fts, or vector".to_owned());
+        let has_text = !(queries.is_empty() && fts.is_empty() && vector.is_empty());
+        if let Some(image) = &self.query_image {
+            if has_text || self.fuse == Some(true) || self.prefer_symbol == Some(true) {
+                return Err(
+                    "queryImage cannot be combined with text queries, fuse or preferSymbol".into(),
+                );
+            }
+            validate_query_image(&root, image)?;
+        } else if !has_text {
+            return Err(
+                "zvec_grep_search requires query, queries, fts, vector or queryImage".into(),
+            );
         }
 
         let routes = fts
@@ -1679,7 +1936,9 @@ impl SearchInput {
             self.auto_update || matches!(self.freshness, FreshnessInput::WaitForFresh);
 
         let request = ContextOptions {
+            target_kinds: self.kinds,
             query: None,
+            query_image: self.query_image,
             root: Some(root.clone()),
             queries,
             routes,
@@ -1725,6 +1984,7 @@ impl SearchInput {
                 symbol_types: self.symbol_types.into_iter().map(Into::into).collect(),
             },
             embedding_concurrency: self.embedding_concurrency,
+            configured_endpoints_only: true,
             ..ContextOptions::default()
         };
         if request
@@ -1751,7 +2011,38 @@ impl From<DeviceInput> for Device {
     }
 }
 
+impl EmbeddingRoutesInput {
+    fn validated(mut self) -> Result<Self, String> {
+        if self.text.is_none() && self.image.is_none() {
+            return Err("embeddingRoutes must specify text or image".to_owned());
+        }
+        for (key, value) in [("text", &mut self.text), ("image", &mut self.image)] {
+            if let Some(reference) = value {
+                *reference = reference.trim().to_owned();
+                validate_text(&format!("embeddingRoutes.{key}"), reference, 1, 256)?;
+                if reference.contains('=') {
+                    return Err(format!("embeddingRoutes.{key} expects a model name"));
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
 impl IndexInput {
+    fn validate_credentials(&self) -> Result<(), String> {
+        if let Some(endpoint) = &self.endpoint {
+            validate_text("endpoint", endpoint, 1, 2_048)?;
+            let valid = endpoint.parse::<http::Uri>().is_ok_and(|uri| {
+                matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
+            });
+            if !valid {
+                return Err("endpoint must be an absolute HTTP(S) URL".to_owned());
+            }
+        }
+        Ok(())
+    }
+
     fn into_request(self) -> Result<IndexToolRequest, String> {
         let root = absolute_root(&self.root)?;
         if self.embedding_concurrency == Some(0) {
@@ -1770,18 +2061,7 @@ impl IndexInput {
                 include_counts: false,
             }));
         }
-        if let Some(api_key) = &self.api_key {
-            validate_text("apiKey", api_key, 1, 8_192)?;
-        }
-        if let Some(endpoint) = &self.endpoint {
-            validate_text("endpoint", endpoint, 1, 2_048)?;
-            let valid = endpoint.parse::<http::Uri>().is_ok_and(|uri| {
-                matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
-            });
-            if !valid {
-                return Err("endpoint must be an absolute HTTP(S) URL".to_owned());
-            }
-        }
+        self.validate_credentials()?;
 
         let scan = ScanRulesUpdate {
             globs: self.globs.map(normalize_globs).transpose()?,
@@ -1805,6 +2085,11 @@ impl IndexInput {
         if let Some(paths) = &scan.ignore_files {
             validate_scoped_paths(&root, paths, "ignore file")?;
         }
+        let routes = self
+            .embedding_routes
+            .map(EmbeddingRoutesInput::validated)
+            .transpose()?
+            .unwrap_or_default();
         let embedding = if let Some(reference) = self.embedding {
             let reference = reference.trim().to_owned();
             validate_text("embedding", &reference, 1, 256)?;
@@ -1820,9 +2105,20 @@ impl IndexInput {
         };
         Ok(IndexToolRequest::Index {
             options: Box::new(IndexOptions {
+                index_dir: self
+                    .index_dir
+                    .map(|path| {
+                        let path = PathBuf::from(path);
+                        if !path.is_absolute() {
+                            return Err("indexDir must be an absolute directory".to_owned());
+                        }
+                        Ok(path)
+                    })
+                    .transpose()?,
                 root: Some(root),
                 rebuild: self.rebuild.unwrap_or(false),
                 graph_indexing: self.graph_indexing,
+                auto_code_filter: self.auto_code_filter,
                 fts: zg_engine::config::fts_languages::resolve(
                     self.fts_lang.as_deref(),
                     self.fts_tokenizer,
@@ -1833,9 +2129,12 @@ impl IndexInput {
                 reset_paths: self.reset_paths.unwrap_or(false),
                 scan,
                 embedding,
+                text_embedding: routes.text,
+                image_embedding: routes.image,
+                image_indexing: self.image_indexing,
                 endpoint: self.endpoint,
                 device: self.device.map(Into::into),
-                api_key: self.api_key,
+                configured_endpoints_only: true,
                 embedding_concurrency: self.embedding_concurrency,
                 ..IndexOptions::default()
             }),
@@ -1845,15 +2144,18 @@ impl IndexInput {
     }
 
     fn has_index_options(&self) -> bool {
-        self.api_key.is_some()
+        self.index_dir.is_some()
             || self.device.is_some()
             || self.endpoint.is_some()
             || self.embedding.is_some()
+            || self.embedding_routes.is_some()
+            || self.image_indexing.is_some()
             || self.rebuild.is_some()
             || self.graph_indexing.is_some()
             || self.fts_lang.is_some()
             || self.fts_tokenizer.is_some()
             || self.fts_filters.is_some()
+            || self.auto_code_filter.is_some()
             || self.fts_extra_params.is_some()
             || self.reset_paths.is_some()
             || self.included_formats.is_some()
@@ -2202,11 +2504,11 @@ fn relationship_result_to_tool_result(
     direction: Direction,
 ) -> CallToolResult {
     let mut bytes = Vec::new();
-    zg_cli::write_relationships(
+    zg_app::write_relationships(
         &mut bytes,
         result,
         direction,
-        zg_cli::ColorMode::Never,
+        zg_app::ColorMode::Never,
         false,
     )
     .expect("writing relationships to a byte buffer cannot fail");
@@ -2248,6 +2550,11 @@ fn index_operation_to_result(reply: &IndexOperationResult, debug: bool) -> CallT
         action: Some(IndexActionOutput::Index),
         dropped: None,
         error: reply.error.as_ref().map(index_job_error_output),
+        warnings: reply
+            .result
+            .as_ref()
+            .map(|result| result.warnings.clone())
+            .unwrap_or_default(),
         failed_files: reply.result.as_ref().map_or_else(Vec::new, |result| {
             result
                 .failed_files
@@ -2274,34 +2581,43 @@ fn index_operation_to_result(reply: &IndexOperationResult, debug: bool) -> CallT
     })
 }
 
-fn drop_result_to_index_result(root: &Path, removed: bool) -> CallToolResult {
+fn drop_result_to_index_result(root: &Path, result: &DropResult) -> CallToolResult {
+    let notice = zg_app::drop_cleanup_notice(root, result);
     structured_result(IndexOutput {
         root: output_path(root).display().to_string(),
         job_id: "drop".to_owned(),
         state: IndexJobState::Succeeded,
         reused: false,
         action: Some(IndexActionOutput::Drop),
-        dropped: Some(removed),
+        dropped: Some(result.removed),
         error: None,
         failed_files: Vec::new(),
+        warnings: notice.into_iter().collect(),
         debug: None,
         scan_diagnostics: None,
     })
 }
 
-fn drop_result_to_result(root: &Path, removed: bool) -> CallToolResult {
+fn drop_result_to_result(root: &Path, result: &DropResult) -> CallToolResult {
+    let notice = zg_app::drop_cleanup_notice(root, result);
     structured_result(IndexDropOutput {
         root: output_path(root).display().to_string(),
-        removed,
+        removed: result.removed,
+        notice,
     })
 }
 
 fn info_result_to_tool_result(
     reply: InfoResult,
     runtime: Option<IndexRuntimeSnapshot>,
+    warnings: Option<(String, Vec<String>)>,
 ) -> CallToolResult {
     let mut output = IndexStatusOutput::from(reply);
     output.runtime = runtime.map(IndexRuntimeStatusOutput::from);
+    if let (Some(runtime), Some((job_id, warnings))) = (&mut output.runtime, warnings) {
+        runtime.warning_job_id = Some(job_id);
+        runtime.warnings = warnings;
+    }
     structured_result(output)
 }
 
@@ -2312,12 +2628,9 @@ impl From<InfoResult> for IndexStatusOutput {
             root: output_path(&info.root).display().to_string(),
             path: output_path(&info.path).display().to_string(),
             root_paths: vec![RootSpecOutput::new(&info.root, &info.scan)],
-            embedding: info.embedding.map(|embedding| IndexedEmbeddingOutput {
-                provider: embedding.provider,
-                model: embedding.model,
-                dimension: embedding.dimension,
-                metric: embedding.metric,
-            }),
+            embedding: info.embedding.map(Into::into),
+            image_embedding: info.image_embedding.map(Into::into),
+            image_indexing: info.image_indexing,
             fts: info.fts.map(|fts| IndexedFtsOutput {
                 tokenizer: fts.tokenizer,
                 filters: fts.filters,
@@ -2416,6 +2729,8 @@ impl From<IndexRuntimeSnapshot> for IndexRuntimeStatusOutput {
             indexed_revision: runtime.indexed_revision,
             active_job_id: runtime.active_job_id,
             job_state: runtime.job_state.map(index_job_state),
+            warning_job_id: None,
+            warnings: Vec::new(),
             progress: runtime.progress.map(|progress| IndexJobProgressOutput {
                 phase: match progress.phase {
                     zg_engine::api::index::progress::IndexProgressPhase::Scanning => "scanning",
@@ -2460,6 +2775,17 @@ const fn index_job_state(state: IndexOperationState) -> IndexJobState {
         IndexOperationState::Succeeded => IndexJobState::Succeeded,
         IndexOperationState::Failed => IndexJobState::Failed,
         IndexOperationState::Cancelled => IndexJobState::Cancelled,
+    }
+}
+
+impl From<zg_engine::api::info::result::WorkspaceIndexEmbedding> for IndexedEmbeddingOutput {
+    fn from(embedding: zg_engine::api::info::result::WorkspaceIndexEmbedding) -> Self {
+        Self {
+            provider: embedding.provider,
+            model: embedding.model,
+            dimension: embedding.dimension,
+            metric: embedding.metric,
+        }
     }
 }
 
@@ -2613,6 +2939,7 @@ mod tests {
         SearchInput {
             root: test_root().display().to_string(),
             query: Some("call chain".to_owned()),
+            query_image: None,
             queries: None,
             fts: Some(vec!["run".to_owned()]),
             vector: None,
@@ -2623,6 +2950,7 @@ mod tests {
             excluded_file_types: None,
             included_formats: None,
             excluded_formats: None,
+            kinds: Vec::new(),
             categories: None,
             excluded_categories: None,
 
@@ -2727,7 +3055,7 @@ mod tests {
                 status: None,
                 suggestion: Some("zg --index --rebuild".into()),
             };
-            let output = super::info_result_to_tool_result(reply, None)
+            let output = super::info_result_to_tool_result(reply, None, None)
                 .structured_content
                 .expect("status output");
             assert_schema_validates(&validator, &output);
@@ -2770,6 +3098,14 @@ mod tests {
             index_policy: super::WorkspaceIndexPolicy::Enabled,
             source: super::InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_indexing: super::ImageIndexing::Enabled,
+                image_embedding: Some(zg_engine::api::info::result::WorkspaceIndexEmbedding {
+                    provider: "qwen".into(),
+                    model: "qwen3-vl-embedding".into(),
+                    dimension: 2560,
+                    metric: "cosine".into(),
+                    input_budget: None,
+                }),
                 path: root.join(".zvec-grep"),
                 root,
                 scan: super::ScanRules::default(),
@@ -2794,7 +3130,7 @@ mod tests {
             }),
             suggestion: None,
         };
-        let output = super::info_result_to_tool_result(reply, None)
+        let output = super::info_result_to_tool_result(reply, None, None)
             .structured_content
             .expect("status output");
         assert_schema_validates(&output_validator("zvec_grep_index_status"), &output);
@@ -2817,6 +3153,8 @@ mod tests {
         assert!(workspace.get("id").is_none());
         assert!(workspace.get("embeddings").is_none());
         assert!(workspace.get("embedding_routes").is_none());
+        assert_eq!(workspace["image_embedding"]["model"], "qwen3-vl-embedding");
+        assert_eq!(workspace["image_indexing"], "enabled");
         assert_eq!(files["entities"], count);
         assert_eq!(files["indexed_size_bytes"], count + 3);
         assert!(files.get("truncated_fragments").is_none());
@@ -2835,13 +3173,144 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_fresh_survives_request_mapping() {
+    fn search_accepts_an_image_in_place_of_text_and_preserves_the_target_kinds() {
+        use super::{CollectionKind, FileFormat, QueryImage};
+        let path = test_root().join("sample.png");
+        let schema =
+            serde_json::to_value(schemars::schema_for!(SearchInput)).expect("search schema");
+        assert_eq!(
+            schema["properties"]["kinds"]["items"]["enum"],
+            serde_json::json!(["text", "image"])
+        );
+        let request = |image| {
+            serde_json::json!({
+                "root": test_root(), "queryImage": image, "kinds": ["image"]
+            })
+        };
+        let mapped = |value| {
+            serde_json::from_value::<SearchInput>(value)
+                .map_err(|e| e.to_string())
+                .and_then(SearchInput::into_request)
+        };
+        let schema = jsonschema::validator_for(&schema).expect("valid search schema");
+        let image = serde_json::json!({"source":"path", "path":path});
+        let path_request = request(image.clone());
+        assert!(schema.is_valid(&path_request));
+        let options = mapped(path_request).expect("absolute image path");
+        assert!(
+            matches!(options.query_image, Some(QueryImage::Path { path: received }) if received == path)
+        );
+        assert_eq!(options.target_kinds, [CollectionKind::Image]);
+        let data = request(serde_json::json!({"source":"bytes", "format":"png", "data":"AQID"}));
+        assert!(schema.is_valid(&data));
+        assert!(matches!(mapped(data).expect("wire bytes").query_image,
+            Some(QueryImage::Bytes { format: FileFormat::Png, data }) if data == [1, 2, 3]));
+        for (field, value) in [
+            ("query", serde_json::json!("a bicycle")),
+            ("fts", serde_json::json!("bike")),
+            ("vector", serde_json::json!("bike")),
+            ("fuse", serde_json::json!(true)),
+            ("preferSymbol", serde_json::json!(true)),
+        ] {
+            let mut mixed = request(image.clone());
+            mixed[field] = value;
+            assert!(mapped(mixed).is_err(), "{field}");
+        }
+        for invalid in [
+            serde_json::json!({"source":"path","path":"relative.png"}),
+            serde_json::json!({"source":"bytes","format":"png","data":"%%%"}),
+            serde_json::json!({"source":"bytes","format":"gif","data":"AQID"}),
+        ] {
+            assert!(mapped(request(invalid)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn search_snapshots_only_workspace_images_and_accepts_external_bytes() {
+        use serde_json::json;
+        use std::fs;
+
+        let temp = tempfile::tempdir().expect("temporary folder");
+        let root = temp.path().join("project");
+        fs::create_dir(&root).expect("project");
+        let input = |image| {
+            serde_json::from_value::<SearchInput>(json!({"root":root, "queryImage":image}))
+                .expect("image query")
+        };
+        let file = |path: &Path| input(json!({"source":"path", "path":path}));
+        let bytes = input(json!({
+            "source":"bytes", "format":"png",
+            "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        })).into_provider_request(false).await.expect("external bytes");
+        let Some(super::QueryImage::Bytes { data, .. }) = &bytes.query_image else {
+            panic!("expected PNG bytes");
+        };
+        let inside = root.join("photo.jpg");
+        assert_eq!(
+            file(&inside).relative_query_image_path().as_deref(),
+            Some(Path::new("photo.jpg"))
+        );
+        let outside = temp.path().join("other.png");
+        fs::write(&inside, data).expect("inside");
+        fs::write(&outside, data).expect("outside");
+        for path in [&outside, &root.join("../other.png")] {
+            let error = file(path)
+                .into_provider_request(false)
+                .await
+                .expect_err("outside");
+            assert!(error.contains("workspace root"), "{error}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            symlink(&outside, root.join("file-link")).expect("external file");
+            symlink(temp.path(), root.join("dir-link")).expect("external folder");
+            for path in [root.join("file-link"), root.join("dir-link/other.png")] {
+                let error = file(&path)
+                    .into_provider_request(true)
+                    .await
+                    .expect_err("symlink");
+                assert!(error.contains("outside the workspace root"), "{error}");
+            }
+        }
+        let snapshot = file(&inside)
+            .into_provider_request(true)
+            .await
+            .expect("in scope");
+        fs::remove_file(&inside).expect("remove original");
+        assert_eq!(snapshot.query_image, bytes.query_image);
+        assert_eq!(
+            snapshot.root,
+            Some(root.canonicalize().expect("canonical root"))
+        );
+        snapshot
+            .prepare_for_refresh()
+            .await
+            .expect("uses the snapshot");
+    }
+
+    #[tokio::test]
+    async fn wait_for_fresh_survives_request_mapping() {
         let mut search = input();
         search.freshness = FreshnessInput::WaitForFresh;
         search.auto_update = false;
-        let request = search.into_request().expect("search input should map");
+        let request = search
+            .into_provider_request(false)
+            .await
+            .expect("direct search");
         let value = serde_json::to_value(request).expect("request should serialize");
         assert_eq!(value["refresh"], "wait");
+    }
+
+    #[tokio::test]
+    async fn direct_search_skips_background_refresh_during_consent_and_execution() {
+        let request = input()
+            .into_provider_request(false)
+            .await
+            .expect("direct search");
+        assert!(!request.auto_update);
+        assert_eq!(request.refresh, Some(super::RefreshPolicy::Off));
     }
 
     #[test]
@@ -2871,6 +3340,28 @@ mod tests {
                 }))
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn index_storage_requires_an_absolute_path_and_cannot_be_used_with_drop() {
+        let storage = std::env::temp_dir().join("external-index");
+        let mut input = index_input();
+        input.index_dir = Some(storage.to_string_lossy().into_owned());
+        let IndexToolRequest::Index { options, .. } =
+            input.into_request().expect("external storage")
+        else {
+            panic!("index request");
+        };
+        assert_eq!(options.index_dir.as_deref(), Some(storage.as_path()));
+        for (path, drop) in [
+            ("relative/index".to_owned(), false),
+            (storage.to_string_lossy().into_owned(), true),
+        ] {
+            let mut input = index_input();
+            input.index_dir = Some(path);
+            input.drop = Some(drop);
+            assert!(input.into_request().is_err());
         }
     }
 
@@ -2926,6 +3417,7 @@ mod tests {
             error: None,
             result: Some(zg_engine::api::index::IndexResult {
                 files_scanned: 3,
+                warnings: vec!["added code filter".into()],
                 ..Default::default()
             }),
         };
@@ -2935,6 +3427,7 @@ mod tests {
                 .expect("output")
         };
         assert!(output(&reply, false).get("debug").is_none());
+        assert_eq!(output(&reply, false)["warnings"][0], "added code filter");
         assert_eq!(output(&reply, true)["debug"]["files_scanned"], 3);
         assert!(output(&reply, true)["debug"]["timings"].is_array());
         reply.result = None;
@@ -2991,7 +3484,7 @@ mod tests {
                 assert_schema_validates(&validator, &output);
             }
         }
-        let mut invalid = super::drop_result_to_index_result(&test_root(), true)
+        let mut invalid = super::drop_result_to_index_result(&test_root(), &true.into())
             .structured_content
             .expect("drop output");
         invalid["failed_files"] = serde_json::json!(false);
@@ -3009,11 +3502,11 @@ mod tests {
             for (validator, result) in [
                 (
                     &index_validator,
-                    super::drop_result_to_index_result(&test_root(), removed),
+                    super::drop_result_to_index_result(&test_root(), &removed.into()),
                 ),
                 (
                     &drop_validator,
-                    super::drop_result_to_result(&test_root(), removed),
+                    super::drop_result_to_result(&test_root(), &removed.into()),
                 ),
             ] {
                 assert_schema_validates(
@@ -3060,6 +3553,8 @@ mod tests {
             index_policy: super::WorkspaceIndexPolicy::Enabled,
             source: super::InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_embedding: None,
+                image_indexing: super::ImageIndexing::Disabled,
                 path: root.join(".zvec-grep"),
                 root,
                 scan,
@@ -3083,6 +3578,7 @@ mod tests {
             job_state: Some(super::IndexOperationState::Running),
             progress: Some(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(0),
                 files_failed: Some(0),
@@ -3091,11 +3587,18 @@ mod tests {
             }),
             error: None,
         };
-        let output = super::info_result_to_tool_result(reply, Some(runtime))
-            .structured_content
-            .expect("status output");
+        let output = super::info_result_to_tool_result(
+            reply,
+            Some(runtime),
+            Some(("manual".into(), vec!["added code filter".into()])),
+        )
+        .structured_content
+        .expect("status output");
         let validator = output_validator("zvec_grep_index_status");
         assert_schema_validates(&validator, &output);
+        let workspace = &output["persistent"]["workspace_index"];
+        assert_eq!(workspace["image_indexing"], "disabled");
+        assert!(workspace.get("image_embedding").is_none());
         let mut invalid = output;
         invalid["persistent"]["workspace_index"]["root_paths"][0]["include_hidden"] =
             serde_json::json!("true");
@@ -3121,7 +3624,7 @@ mod tests {
             let arguments = match tool.name.as_ref() {
                 "zvec_grep_search" => serde_json::json!({"root": test_root(), "query": "needle"}),
                 "zvec_grep_rg" => serde_json::json!({"root": test_root(), "command": "rg needle"}),
-                "zvec_grep_callers" | "zvec_grep_callees" => {
+                "zvec_grep_callers" | "zvec_grep_callees" | "zvec_grep_find_definition" => {
                     serde_json::json!({"root": test_root(), "symbol": "run"})
                 }
                 "zvec_grep_server_status" => serde_json::json!({}),
@@ -3131,6 +3634,14 @@ mod tests {
                 jsonschema::validator_for(&serde_json::Value::Object((*tool.input_schema).clone()))
                     .expect("valid input schema");
             assert_schema_validates(&validator, &arguments);
+            if tool.name == "zvec_grep_find_definition" {
+                let preview = &tool.input_schema["properties"]["preview"];
+                assert_eq!(
+                    preview["enum"],
+                    serde_json::json!(["none", "short", "full"])
+                );
+                assert_eq!(preview["default"], "short");
+            }
         }
     }
 
@@ -3167,6 +3678,8 @@ mod tests {
                     index_policy: super::WorkspaceIndexPolicy::Enabled,
                     source: super::InfoSource::Index,
                     workspace_index: Some(WorkspaceIndexInfo {
+                        image_embedding: None,
+                        image_indexing: super::ImageIndexing::Auto,
                         root,
                         path: home,
                         scan: super::ScanRules::default(),
@@ -3181,9 +3694,10 @@ mod tests {
                     suggestion: None,
                 },
                 None,
+                None,
             );
-            let dropped = super::drop_result_to_result(Path::new(input), true);
-            let index_dropped = super::drop_result_to_index_result(Path::new(input), true);
+            let dropped = super::drop_result_to_result(Path::new(input), &true.into());
+            let index_dropped = super::drop_result_to_index_result(Path::new(input), &true.into());
             for result in [&index, &status, &dropped, &index_dropped] {
                 let structured = result
                     .structured_content
@@ -3243,6 +3757,7 @@ mod tests {
         ] {
             let instructions = server.get_info().instructions.expect("instructions");
             assert!(instructions.contains("Respect declined or cancelled index setup"));
+            assert!(instructions.contains("Use zvec_grep_find_definition"));
             assert_eq!(
                 Some(instructions.as_str()),
                 expected[profile]["instructions"].as_str()
@@ -3254,6 +3769,7 @@ mod tests {
                 .expect("search tool");
             let description = search.description.expect("search description");
             assert!(description.contains("accepted setup starts a background build"));
+            assert!(description.contains("Use zvec_grep_find_definition"));
             assert_eq!(
                 Some(description.as_ref()),
                 expected[profile]["search_description"].as_str()
@@ -3283,7 +3799,10 @@ mod tests {
                 "{} instructions have {len} UTF-16 code units",
                 server.toolset
             );
-            assert!(instructions.contains(&format!("Use {exact_tool} for exact-only lookups")));
+            assert!(instructions.contains("Use zvec_grep_find_definition"));
+            assert!(
+                instructions.contains(&format!("Use {exact_tool} for other exact-only lookups"))
+            );
             assert!(instructions.contains("Require explicit user authorization"));
             assert!(instructions.contains("Respect declined or cancelled setup."));
             assert!(instructions.contains("Use sufficient served_from_current_index results"));
@@ -3318,7 +3837,7 @@ mod tests {
     }
 
     #[test]
-    fn full_server_exposes_all_eight_tools() {
+    fn full_server_exposes_all_tools() {
         let server =
             ZvecGrepMcpServer::full_direct(Arc::new(ZvecGrep::new()), Arc::new(FixedStatus));
         let names = server
@@ -3386,6 +3905,8 @@ mod tests {
                     serde_json::from_value::<SearchInput>(value).is_ok()
                 } else if name == "zvec_grep_index" {
                     serde_json::from_value::<IndexInput>(value).is_ok()
+                } else if name == "zvec_grep_find_definition" {
+                    serde_json::from_value::<super::DefinitionInput>(value).is_ok()
                 } else {
                     serde_json::from_value::<super::RelationshipInput>(value).is_ok()
                 }
@@ -3500,6 +4021,7 @@ mod tests {
                         ("drop", "boolean"),
                         ("rebuild", "boolean"),
                         ("graphIndexing", "boolean"),
+                        ("imageIndexing", "string"),
                         ("resetPaths", "boolean"),
                         ("includeHidden", "boolean"),
                         ("useDefaultIgnores", "boolean"),
@@ -3527,13 +4049,7 @@ mod tests {
                     assert_eq!(schema["properties"]["limit"]["minimum"], 1);
                     assert_eq!(schema["properties"]["limit"]["maximum"], 50);
                 } else {
-                    let key_description = schema["properties"]["apiKey"]["description"]
-                        .as_str()
-                        .expect("API key persistence description");
-                    assert!(key_description.contains("for subsequent operations"));
-                    assert!(
-                        key_description.contains("decryption key is stored in the same workspace")
-                    );
+                    assert!(schema["properties"].get("apiKey").is_none());
                     // Explicit null clears these settings, unlike ordinary Option<T>.
                     for field in ["maxDepth", "maxFileSizeBytes"] {
                         let types = schema["properties"][field]["type"]
@@ -3648,26 +4164,32 @@ mod tests {
     }
 
     #[test]
-    fn index_input_accepts_one_model_and_rejects_model_routes() {
+    fn index_input_accepts_default_and_collection_overrides() {
         let parsed: IndexInput = serde_json::from_value(serde_json::json!({
             "root": test_root(),
             "embedding": "local/potion-code-16m-v2",
+            "embeddingRoutes": {"text":"local/bekko-256-int8","image":"qwen/qwen3-vl-embedding"},
             "device": "cpu"
         }))
-        .expect("single model input");
-        let IndexToolRequest::Index { options, .. } =
-            parsed.into_request().expect("single model request")
+        .expect("model input");
+        let IndexToolRequest::Index { options, .. } = parsed.into_request().expect("model request")
         else {
             panic!("index");
         };
+        assert_eq!(
+            options.text_embedding.as_deref(),
+            Some("local/bekko-256-int8")
+        );
+        assert_eq!(
+            options.image_embedding.as_deref(),
+            Some("qwen/qwen3-vl-embedding")
+        );
         let model = options.embedding.expect("selected model");
         assert_eq!(model.reference, "local/potion-code-16m-v2");
         assert_eq!(model.device, super::Device::Cpu);
 
         for patch in [
-            serde_json::json!({"embeddingRoutes": {"text":"one"}}),
-            serde_json::json!({"embeddingRoutes": {}}),
-            serde_json::json!({"embedding":"one", "embeddingRoutes":{"text":"two"}}),
+            serde_json::json!({"embeddingRoutes": {"code":"one"}}),
             serde_json::json!({"embedding":["one", "two"]}),
         ] {
             let mut value = patch;
@@ -3677,12 +4199,122 @@ mod tests {
         let schema =
             serde_json::to_value(schemars::schema_for!(IndexInput)).expect("index input schema");
         assert!(schema["properties"].get("embedding").is_some());
-        assert!(schema["properties"].get("embeddingRoutes").is_none());
+        assert!(schema["properties"].get("embeddingRoutes").is_some());
         assert!(schema["properties"].get("includeHidden").is_some());
         assert!(schema["properties"].get("hidden").is_none());
         assert!(schema["properties"].get("useDefaultIgnores").is_some());
         assert!(schema["properties"].get("noIgnore").is_none());
         assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[test]
+    fn collection_updates_preserve_omitted_models_and_validate_resets() {
+        let request = |routes| {
+            let input: IndexInput = serde_json::from_value(serde_json::json!({
+                "root": test_root(), "embeddingRoutes": routes
+            }))
+            .expect("routes");
+            input.into_request()
+        };
+        for (routes, text, image) in [
+            (
+                serde_json::json!({"text":" qwen/qwen3-vl-embedding "}),
+                Some("qwen/qwen3-vl-embedding"),
+                None,
+            ),
+            (
+                serde_json::json!({"image":"local/embeddinggemma-2"}),
+                None,
+                Some("local/embeddinggemma-2"),
+            ),
+            (
+                serde_json::json!({"text":"default","image":"default"}),
+                Some("default"),
+                Some("default"),
+            ),
+        ] {
+            let IndexToolRequest::Index { options, .. } = request(routes).expect("index") else {
+                panic!("index");
+            };
+            assert!(options.embedding.is_none());
+            assert_eq!(options.text_embedding.as_deref(), text);
+            assert_eq!(options.image_embedding.as_deref(), image);
+        }
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"image":""}),
+            serde_json::json!({"text":"  "}),
+            serde_json::json!({"image":"image=default"}),
+        ] {
+            assert!(request(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn image_indexing_distinguishes_inheritance_from_explicit_auto() {
+        use super::ImageIndexing;
+        use serde_json::json;
+        let schema = serde_json::to_value(schemars::schema_for!(IndexInput)).expect("schema");
+        assert_eq!(
+            schema["properties"]["imageIndexing"]["enum"],
+            json!(["auto", "enabled", "disabled"])
+        );
+        let base = json!({"root": test_root()});
+        for (value, policy) in [
+            (None, None),
+            (Some("auto"), Some(ImageIndexing::Auto)),
+            (Some("enabled"), Some(ImageIndexing::Enabled)),
+            (Some("disabled"), Some(ImageIndexing::Disabled)),
+        ] {
+            let mut args = base.clone();
+            if let Some(value) = value {
+                args["imageIndexing"] = json!(value);
+            }
+            let input: IndexInput = serde_json::from_value(args).expect("image policy");
+            let IndexToolRequest::Index { options, .. } = input.into_request().expect("index")
+            else {
+                panic!("index");
+            };
+            assert_eq!(options.image_indexing, policy);
+        }
+        for invalid in [json!(true), json!("false"), json!("off")] {
+            let mut args = base.clone();
+            args["imageIndexing"] = invalid;
+            assert!(serde_json::from_value::<IndexInput>(args).is_err());
+        }
+        let drop_input: IndexInput = serde_json::from_value(json!({
+            "root": test_root(), "drop": true, "imageIndexing": "auto",
+        }))
+        .expect("drop");
+        assert!(drop_input.into_request().is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_image_policies_fail_consent_preflight_before_background_indexing() {
+        use serde_json::json;
+
+        let root = tempfile::tempdir().expect("workspace");
+        let signal = tokio_util::sync::CancellationToken::new();
+        for mut args in [
+            json!({"imageIndexing": "enabled"}),
+            json!({"imageIndexing": "disabled", "embeddingRoutes": {"image": "qwen/qwen3-vl-embedding"}}),
+        ] {
+            args["root"] = json!(root.path());
+            args["embedding"] = json!("local/potion-code-16m-v2");
+            let input: IndexInput = serde_json::from_value(args).expect("tool input");
+            let IndexToolRequest::Index { options, wait, .. } =
+                input.into_request().expect("index")
+            else {
+                panic!("index");
+            };
+            assert!(!wait);
+            let error = super::consent::index_targets(&options, &signal)
+                .await
+                .expect_err("invalid image policy");
+            assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+            assert!(error.message().contains("Image indexing"));
+        }
+        assert!(!root.path().join(".zvec-grep").exists());
     }
 
     #[test]
@@ -3735,7 +4367,8 @@ mod tests {
     #[test]
     fn fts_mcp_options_preserve_empty_values_and_are_rejected_for_drop() {
         let input = serde_json::json!({
-            "root": test_root(), "ftsTokenizer": "standard", "ftsFilters": [], "ftsExtraParams": {}, "rebuild": true
+            "root": test_root(), "ftsTokenizer": "standard", "ftsFilters": [], "ftsExtraParams": {}, "rebuild": true,
+            "autoCodeFilter": false
         });
         let parsed: IndexInput = serde_json::from_value(input.clone()).expect("FTS input");
         let IndexToolRequest::Index { options, .. } = parsed.into_request().expect("index") else {
@@ -3745,7 +4378,13 @@ mod tests {
             serde_json::to_value(&options.fts).expect("FTS update"),
             serde_json::json!({"tokenizer":"standard","filters":[],"extraParams":{}})
         );
-        for field in ["ftsTokenizer", "ftsFilters", "ftsExtraParams"] {
+        assert_eq!(options.auto_code_filter, Some(false));
+        for field in [
+            "ftsTokenizer",
+            "ftsFilters",
+            "ftsExtraParams",
+            "autoCodeFilter",
+        ] {
             let mut drop = serde_json::json!({"root": test_root(), "drop": true});
             drop[field] = input[field].clone();
             let parsed: IndexInput = serde_json::from_value(drop).expect("drop input");
@@ -3914,6 +4553,7 @@ mod tests {
             job_state: Some(super::IndexOperationState::Running),
             progress: Some(IndexProgress {
                 phase: IndexProgressPhase::Indexing,
+                setup_warning: None,
                 files_total: Some(1),
                 files_indexed: Some(1),
                 files_failed: Some(0),
@@ -4246,16 +4886,19 @@ mod tests {
 
     fn index_input() -> IndexInput {
         IndexInput {
+            index_dir: None,
             graph_indexing: None,
             fts_lang: None,
             fts_tokenizer: None,
             fts_filters: None,
+            auto_code_filter: None,
             fts_extra_params: None,
             root: test_root().display().to_string(),
-            api_key: None,
             device: None,
             endpoint: None,
             drop: None,
+            embedding_routes: None,
+            image_indexing: None,
             embedding: Some("potion-base-8M".to_owned()),
             rebuild: Some(false),
             reset_paths: None,

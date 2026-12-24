@@ -3,6 +3,16 @@ use std::{fs, path::Path};
 use super::*;
 use crate::api::index::options::ScanRulesUpdate;
 
+async fn analyze(
+    root: &Path,
+    scan: &ScanRules,
+    signal: Option<CancellationToken>,
+) -> Result<EmbeddingAnalysis, EngineError> {
+    super::analyze(&NativeScanner::default(), root, scan, false, signal)
+        .await
+        .map(|(analysis, _)| analysis)
+}
+
 fn write(root: &Path, path: &str, bytes: impl AsRef<[u8]>) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().expect("parent")).expect("directories");
@@ -34,6 +44,54 @@ fn scene_thresholds_and_ties_use_weights_not_file_counts() {
         assert_eq!(analysis.scene, scene);
         assert_eq!(analysis.recommended_model, model);
         assert_eq!(analysis.other_files, 500);
+    }
+}
+
+#[tokio::test]
+async fn image_discovery_shares_the_index_walk_without_affecting_text_selection() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let root = directory.path();
+    write(root, "main.rs", "fn main() {}");
+    write(root, ".gitignore", "art/ignored.png\n");
+    for name in ["a.png", "b.jpg", "c.jpeg", "d.webp", "e.gif", "ignored.png"] {
+        write(root, &format!("art/{name}"), [0; 100]);
+    }
+    for images in [false, true] {
+        let (analysis, files) = super::analyze(
+            &NativeScanner::default(),
+            root,
+            &ScanRules::default(),
+            images,
+            None,
+        )
+        .await
+        .expect("analysis");
+        assert_eq!(analysis.code.files, 1);
+        assert_eq!(analysis.text.files, 0);
+        assert_eq!(analysis.other_files, 0);
+        assert_eq!(analysis.recommended_model, CODE_MODEL);
+        let mut paths: Vec<_> = files
+            .snapshot
+            .files
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect();
+        paths.sort();
+        if images {
+            assert_eq!(
+                paths,
+                [
+                    "art/a.png",
+                    "art/b.jpg",
+                    "art/c.jpeg",
+                    "art/d.webp",
+                    "main.rs"
+                ]
+                .map(std::path::PathBuf::from)
+            );
+        } else {
+            assert_eq!(paths, [std::path::PathBuf::from("main.rs")]);
+        }
     }
 }
 
