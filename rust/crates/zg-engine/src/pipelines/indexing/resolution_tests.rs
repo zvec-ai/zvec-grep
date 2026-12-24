@@ -2840,14 +2840,14 @@ fn ts_deep_shared_tsconfig_extends_converges_in_both_orders() {
         let foo = index_source(
             &store,
             "b/src/foo.ts",
-            "export class Foo { static ping() {} run() {} }\n",
+            "export class Foo { ping() {} run() {} }\n",
         );
         index_source(
             &store,
             "b/src/decoy.ts",
             "export class Decoy { run() {} }\n",
         );
-        let a_src = "import { Foo } from '@/foo';\nexport function useA() { Foo.ping(); }\n";
+        let a_src = "import { Foo as Worker } from '@/foo';\nexport function useA(Foo: Worker) { Foo.ping(); }\n";
         let b_src = "import { Foo } from '@/foo';\nexport function useB(x: Foo) { x.run(); }\n";
         let (a_file, b_file) = if a_first {
             let a = index_source(&store, "a/src/a.ts", a_src);
