@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -215,15 +216,23 @@ pub fn workspace_filter(
     filter_entries(root, inputs, storage, &HARD_IGNORED_DIRECTORIES)
 }
 
-/// The walker bypasses its filter for explicit roots. Resolve aliases once
-/// per directory argument and prune their children. Explicit files still win.
+/// The walker bypasses its filter for explicit roots. Prune children of
+/// excluded directory arguments while keeping explicitly named files.
 pub(crate) fn filter_entries(
     root: &Path,
     inputs: &[PathBuf],
     storage: StorageExclusions,
     excluded: &'static [&str],
 ) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
-    let ignored = move |name: &std::ffi::OsStr| excluded.iter().any(|dir| name == *dir);
+    // A parent path or symlink can change the spelling of a storage path,
+    // but directory traversal still yields its actual final component.
+    let storage_names = storage
+        .0
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(OsStr::to_os_string)
+        .collect::<HashSet<_>>();
+    let ignored = move |name: &OsStr| excluded.iter().any(|dir| name == *dir);
     let internal = move |path: &Path| {
         path.components()
             .any(|c| matches!(c, Component::Normal(name) if ignored(name)))
@@ -261,8 +270,10 @@ pub(crate) fn filter_entries(
             return !ignored(entry.file_name());
         }
         let full = root.join(path);
+        let may_alias_storage =
+            entry.path_is_symlink() || storage_names.contains(entry.file_name());
         !(internal(&full)
-            || (entry.path_is_symlink() && full.canonicalize().is_ok_and(|real| internal(&real))))
+            || (may_alias_storage && full.canonicalize().is_ok_and(|real| internal(&real))))
     }
 }
 

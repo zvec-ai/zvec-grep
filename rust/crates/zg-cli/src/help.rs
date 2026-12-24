@@ -227,7 +227,9 @@ Use zg --rg --help for ripgrep's full flag list, including -P (PCRE2),
 With no path, ripgrep searches piped input or the current directory.
 Use -e for a pattern beginning with a dash and -- before literal paths.
 For file listings, use -0/--null for NUL separators or --sort path for
-sorted output. Recursive discovery skips .git and workspace storage.
+sorted output. Recursive discovery skips workspace storage.
+Ripgrep treats .git as hidden. Use --hidden to include hidden paths
+or -uu to also disable ignore rules.
 Exit codes are 0 for matches, 1 for no matches and 2 for errors.
 
 In a Git worktree, use --rev <rev> to search files tracked at a local commit.
