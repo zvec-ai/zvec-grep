@@ -232,6 +232,7 @@ fn search_sync(
 ) -> EngineResult<PatternSearchReply> {
     let truncated = Arc::new(AtomicBool::new(false));
     let files = Mutex::new(Vec::new());
+    let collected_paths = Mutex::new(Vec::new());
     let mut matches = zg_pattern::collect_files(
         &plan,
         selected_files,
@@ -244,6 +245,15 @@ fn search_sync(
                 && matches_modified_time(entry.path(), request)
                 && (selected_files.is_some() || !collect_extracted_source(entry.path(), &files)?)
             {
+                if let Some(keep) = request.collect_paths
+                    && let Ok(path) = entry.path().strip_prefix(root)
+                    && keep(path)
+                {
+                    collected_paths
+                        .lock()
+                        .map_err(|_| EngineError::internal("path collector was poisoned"))?
+                        .push(path.to_owned());
+                }
                 search_file(root, entry.path(), worker, request, hits)?;
             }
             Ok(())
@@ -273,6 +283,9 @@ fn search_sync(
     Ok(PatternSearchReply {
         root: root.to_path_buf(),
         revision_tree: None,
+        collected_paths: collected_paths
+            .into_inner()
+            .map_err(|_| EngineError::internal("path collector was poisoned"))?,
         deferred: (!paths.is_empty()).then_some(DeferredSources { paths, plan }),
         matches,
         diagnostics: diagnostics(request, checked_paths, truncated),
@@ -548,6 +561,7 @@ fn empty_reply(
     PatternSearchReply {
         root: root.to_path_buf(),
         revision_tree: None,
+        collected_paths: Vec::new(),
         matches: Vec::new(),
         deferred: None,
         diagnostics: diagnostics(request, checked_paths, false),

@@ -11,6 +11,8 @@ pub(crate) struct PatternSearchRequest {
     pub revision: Option<String>,
     /// Filter repository-relative paths before reading Git blobs.
     pub revision_file_filter: Option<fn(&std::path::Path) -> bool>,
+    /// Retain selected relative paths even when their contents do not match.
+    pub collect_paths: Option<fn(&std::path::Path) -> bool>,
     pub patterns: Vec<String>,
     pub paths: Vec<PathBuf>,
     /// An empty preselected file list means no files, rather than the whole root.
@@ -44,6 +46,7 @@ pub(crate) struct DeferredSources {
 pub(crate) struct PatternSearchReply {
     pub root: PathBuf,
     pub revision_tree: Option<Box<zg_pattern::revision::RevisionTree>>,
+    pub collected_paths: Vec<PathBuf>,
     pub matches: Vec<PatternMatch>,
     pub deferred: Option<DeferredSources>,
     pub diagnostics: RgDiagnostics,

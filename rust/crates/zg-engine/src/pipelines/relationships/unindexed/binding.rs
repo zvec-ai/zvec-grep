@@ -1,6 +1,6 @@
 //! Evidence for calls left pending by the file-local partition.
 //! A single name hit is never enough: the call must identify its owner or module.
-use super::{Definition, File, Id, Query};
+use super::{Definition, Direction, File, Id, MacroTimeline, Query};
 use crate::{
     EngineResult,
     domain::{CodeMetadata, FileFormat, GraphEdgeKind, Language, PreprocessorKind, SymbolType},
@@ -9,9 +9,13 @@ use crate::{
         import_bound_names, join_specifier, path_variants, python_alias_pairs,
         python_relative_base, rust_alias_pairs, ts_alias_pairs,
     },
+    pipelines::indexing::preprocessor::Include,
     storage::parameter_evidence,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 fn function(def: &Definition) -> bool {
     def.code.symbol_type == Some(SymbolType::Function)
@@ -32,23 +36,236 @@ fn conditional(file: &File, line: usize) -> bool {
     depth > 0
 }
 
-fn macro_at(file: &File, name: &str, line: usize) -> bool {
-    file.graph.directives.iter().any(|d| {
-        d.line <= line && d.kind == PreprocessorKind::Define && d.name.as_deref() == Some(name)
-    })
+pub(super) fn is_header(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("h" | "H" | "hh" | "hpp" | "hxx" | "h++" | "inl")
+    )
 }
 
-fn headers<'a>(query: &'a Query, file: &'a File, line: usize) -> impl Iterator<Item = &'a File> {
-    file.imports
+/// Resolve includes against the whole walk. A header without the name can
+/// shadow another header or include one that defines a macro.
+fn includes<'a>(
+    query: &Query,
+    file: &File,
+    paths: &HashMap<&std::ffi::OsStr, Vec<&'a Path>>,
+    mut ambiguous: impl FnMut(usize, &Path),
+) -> EngineResult<Vec<(usize, &'a Path)>> {
+    let mut links = Vec::new();
+    let Some(dir) = file.path.parent().and_then(Path::to_str) else {
+        return Ok(links);
+    };
+    let dir = dir.replace('\\', "/");
+    for import in &file.imports {
+        let spec = &import.ref_name;
+        let angle = spec.strip_prefix('<').and_then(|s| s.strip_suffix('>'));
+        let suffix = if let Some(angle) = angle {
+            angle
+        } else if spec.starts_with("./") || spec.starts_with("../") {
+            spec.strip_prefix("./").unwrap_or(spec)
+        } else {
+            continue;
+        };
+        let suffix = Path::new(suffix);
+        let Some(matches) = suffix.file_name().and_then(|name| paths.get(name)) else {
+            continue;
+        };
+        if angle.is_none() {
+            let Some(local) = join_specifier(&dir, spec) else {
+                continue;
+            };
+            if let Some(&local) = matches.iter().find(|p| **p == Path::new(&local)) {
+                links.push((import.line, local));
+                continue;
+            }
+            if query.scan.is_file(Path::new(&local))? {
+                continue;
+            }
+        }
+        if is_header(suffix)
+            && suffix
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            let candidates = matches
+                .iter()
+                .copied()
+                .filter(|path| path.ends_with(suffix));
+            if angle.is_none_or(|s| s.contains('/'))
+                && let Some(unique) = exactly_one(candidates.clone())
+            {
+                links.push((import.line, unique));
+            } else {
+                // Bare system includes and ambiguous suffixes prove no binding.
+                for path in candidates {
+                    ambiguous(import.line, path);
+                }
+            }
+        }
+    }
+    Ok(links)
+}
+
+fn defined_macros(file: &File) -> impl Iterator<Item = &String> {
+    file.graph
+        .directives
         .iter()
-        .filter(move |i| {
-            i.line <= line && (i.ref_name.starts_with("./") || i.ref_name.starts_with("../"))
-        })
-        .filter_map(move |i| {
-            let dir = file.path.parent()?.to_str()?.replace('\\', "/");
-            let path = join_specifier(&dir, &i.ref_name)?;
-            query.files.iter().find(|f| f.path == Path::new(&path))
-        })
+        .filter(|d| d.kind == PreprocessorKind::Define)
+        .filter_map(|d| d.name.as_ref())
+}
+
+fn watched_macros(file: &File, macros: &HashSet<String>, calls: bool) -> HashSet<String> {
+    file.graph
+        .resolved
+        .iter()
+        .filter(|e| calls && e.ref_kind == GraphEdgeKind::Calls)
+        .map(|e| &e.ref_name)
+        .chain(
+            file.graph
+                .pending
+                .iter()
+                .filter(|c| calls && c.ref_kind == GraphEdgeKind::Calls)
+                .map(|c| &c.ref_name),
+        )
+        .chain(
+            file.definitions
+                .iter()
+                .flatten()
+                .filter(|d| d.code.symbol_type == Some(SymbolType::Function))
+                .filter_map(|d| d.code.symbol_name.as_ref()),
+        )
+        .filter(|name| macros.contains(*name))
+        .cloned()
+        .collect()
+}
+
+fn header_map<'a>(
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> HashMap<&'a std::ffi::OsStr, Vec<&'a Path>> {
+    let mut by_name: HashMap<_, Vec<&Path>> = HashMap::new();
+    for path in paths {
+        if let Some(name) = path.file_name() {
+            by_name.entry(name).or_default().push(path);
+        }
+    }
+    by_name
+}
+
+/// Only directly included declarations can establish an external binding.
+/// Other headers still compete for names and can introduce indirect macros.
+pub(super) fn load_direct_headers(
+    query: &mut Query,
+    paths: &[PathBuf],
+    roots: &[Id],
+    hits: &[PathBuf],
+) -> EngineResult<()> {
+    let by_name = header_map(paths.iter().chain(hits.iter().filter(|p| !is_header(p))));
+    for root in roots {
+        let links = includes(query, &query.files[root.file], &by_name, |_, _| {})?;
+        query.load(
+            links
+                .iter()
+                .map(|(_, p)| *p)
+                .filter(|p| hits.binary_search_by(|hit| hit.as_path().cmp(p)).is_ok()),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn link_headers(
+    query: &mut Query,
+    paths: &[PathBuf],
+    roots: &[Id],
+    direction: Direction,
+) -> EngineResult<()> {
+    if !query.files.iter().any(|f| !f.graph.directives.is_empty()) {
+        return Ok(());
+    }
+    let extra: Vec<_> = query
+        .files
+        .iter()
+        .filter(|f| !is_header(&f.path))
+        .map(|f| f.path.clone())
+        .collect();
+    let by_name = header_map(paths.iter().chain(&extra));
+    let macros: HashSet<_> = query
+        .files
+        .iter()
+        .flat_map(defined_macros)
+        .filter(|name| query.by_name.contains_key(*name))
+        .cloned()
+        .collect();
+    let mut parsed: HashMap<_, _> = query
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.clone(), i))
+        .collect();
+    let mut linked = HashSet::new();
+    let mut possible: HashMap<(usize, usize), HashSet<String>> = HashMap::new();
+    for index in 0..query.files.len() {
+        let file = &query.files[index];
+        if file.graph.directives.is_empty() {
+            continue;
+        }
+        let calls = direction == Direction::In || roots.iter().any(|r| r.file == index);
+        let watched = watched_macros(file, &macros, calls);
+        if watched.is_empty() && !calls {
+            continue;
+        }
+        let mut todo = vec![index];
+        while let Some(i) = todo.pop() {
+            query.check()?;
+            if !watched.is_empty() && !linked.insert(i) {
+                continue;
+            }
+            let links = includes(query, &query.files[i], &by_name, |line, path| {
+                // Only inspect name hits already loaded within the query budget.
+                if let Some(&id) = parsed.get(path) {
+                    for name in defined_macros(&query.files[id]).filter(|n| macros.contains(*n)) {
+                        possible.entry((i, line)).or_default().insert(name.clone());
+                    }
+                }
+            })?;
+            // Follow non-matching intermediate headers only when a candidate
+            // actually defines a macro with a call's spelling.
+            if !watched.is_empty() {
+                let start = query.files.len();
+                query.load(links.iter().map(|(_, path)| *path))?;
+                for j in start..query.files.len() {
+                    parsed.insert(query.files[j].path.clone(), j);
+                }
+            }
+            query.files[i].headers = links
+                .iter()
+                .filter_map(|(line, p)| Some((*line, *parsed.get(*p)?)))
+                .collect();
+            if !watched.is_empty() {
+                todo.extend(query.files[i].headers.iter().map(|(_, j)| *j));
+            }
+        }
+
+        let timeline = MacroTimeline::replay(
+            index,
+            watched,
+            true,
+            |i| Ok(query.files[i].graph.directives.clone()),
+            |i, d| {
+                query.files[i]
+                    .headers
+                    .iter()
+                    .find(|(line, _)| *line == d.line)
+                    .map(|(_, j)| Include::File(*j))
+                    .or_else(|| possible.get(&(i, d.line)).map(Include::PossibleMacros))
+            },
+        )?;
+        if let Some(timeline) = timeline {
+            query.files[index].macros = timeline;
+        } else {
+            query.scan.incomplete = true;
+        }
+    }
+    Ok(())
 }
 
 fn compatible_arity(code: &CodeMetadata, actual: Option<usize>) -> bool {
@@ -65,8 +282,18 @@ fn compatible_arity(code: &CodeMetadata, actual: Option<usize>) -> bool {
         .is_none_or(|(arity, actual)| arity == actual)
 }
 
-fn macro_call(query: &Query, file: &File, name: &str, line: usize) -> bool {
-    macro_at(file, name, line) || headers(query, file, line).any(|h| macro_at(h, name, usize::MAX))
+pub(super) fn macro_definition(file: &File, def: &Definition) -> bool {
+    def.code
+        .symbol_name
+        .as_ref()
+        .is_some_and(|name| file.macros.possibly_defined_at(name, def.symbol.start_line))
+}
+
+fn unresolved_call(query: &Query, file: &File, name: &str, line: usize) -> bool {
+    query.incomplete_names.contains(name)
+        || (!file.graph.directives.is_empty() && !file.macros.call_active(line))
+        || file.macros.possibly_defined_at(name, line)
+        || (query.scan.incomplete && file.imports.iter().any(|i| i.line <= line))
 }
 
 pub(super) fn local(query: &Query, file: &File, edge: &ResolvedNameEdge) -> bool {
@@ -78,8 +305,9 @@ pub(super) fn local(query: &Query, file: &File, edge: &ResolvedNameEdge) -> bool
     };
     if matches!(owner.code.language, Some(Language::C | Language::Cpp))
         && (!compatible_arity(&target.code, edge.arity)
-            || macro_call(query, file, &edge.ref_name, edge.line)
-            || conditional(file, edge.line)
+            || unresolved_call(query, file, &edge.ref_name, edge.line)
+            || macro_definition(file, owner)
+            || macro_definition(file, target)
             || conditional(file, target.symbol.start_line))
     {
         return false;
@@ -95,7 +323,7 @@ pub(super) fn aliases(
         .iter()
         .flat_map(|import| {
             let raw = import.raw_text.as_deref().unwrap_or_default();
-            if formats.contains(&FileFormat::Python) {
+            if formats.contains(&FileFormat::Python) && import.column == 0 {
                 python_alias_pairs(raw)
             } else if formats.contains(&FileFormat::JavaScript)
                 || formats.contains(&FileFormat::TypeScript)
@@ -214,10 +442,7 @@ impl Binding {
 }
 
 fn cpp_binding(query: &Query, file: &File, call: &PendingNameRef) -> Option<Binding> {
-    if query.scan.incomplete
-        || macro_call(query, file, &call.ref_name, call.line)
-        || conditional(file, call.line)
-    {
+    if query.scan.incomplete {
         return None;
     }
     let owner = match call.receiver_name.as_deref() {
@@ -235,16 +460,25 @@ fn cpp_binding(query: &Query, file: &File, call: &PendingNameRef) -> Option<Bind
     if same().any(|d| !d.code.is_declaration) {
         let body = exactly_one(same().filter(|d| function(d)))?;
         let params = parameter_evidence(body.code.signature.as_deref())?;
-        if same().any(|d| parameter_evidence(d.code.signature.as_deref()).as_ref() != Some(&params))
-        {
+        if same().any(|d| {
+            macro_definition(file, d)
+                || parameter_evidence(d.code.signature.as_deref()).as_ref() != Some(&params)
+        }) {
             return None;
         }
         return Some(Binding::File(file.path.clone(), owner.into()));
     }
     let mut declaration = None;
-    for header in headers(query, file, call.line) {
-        for def in header.definitions.iter().flatten().filter(|d| {
-            d.code.symbol_name.as_ref() == Some(&call.ref_name) && scope(&d.code) == owner
+    for &(line, index) in &file.headers {
+        if line > call.line {
+            continue;
+        }
+        for def in query.files[index].definitions.iter().flatten().filter(|d| {
+            d.code.symbol_name.as_ref() == Some(&call.ref_name)
+                && scope(&d.code) == owner
+                && file
+                    .macros
+                    .declaration_active(line, d.symbol.start_line, &call.ref_name)
         }) {
             if !def.code.is_declaration || def.code.has_internal_linkage || declaration.is_some() {
                 return None;
@@ -263,6 +497,11 @@ fn binding(
     name: &str,
 ) -> Option<Binding> {
     let lang = owner.code.language?;
+    if matches!(lang, Language::C | Language::Cpp)
+        && unresolved_call(query, file, &call.ref_name, call.line)
+    {
+        return None;
+    }
     let receiver = call.receiver_name.as_deref();
     let local = |scope: &str| Some(Binding::File(file.path.clone(), scope.to_owned()));
     if matches!(
@@ -365,7 +604,7 @@ pub(super) fn resolve(
     name: &str,
 ) -> EngineResult<Option<Id>> {
     let owner = query.def(caller);
-    if !function(owner) {
+    if !function(owner) || macro_definition(&query.files[caller.file], owner) {
         return Ok(None);
     }
     let file = &query.files[caller.file];
@@ -441,7 +680,11 @@ fn resolve_target(
         {
             continue;
         }
-        if !function(def) || conditional(candidate, def.symbol.start_line) || found.is_some() {
+        if !function(def)
+            || macro_definition(candidate, def)
+            || conditional(candidate, def.symbol.start_line)
+            || found.is_some()
+        {
             return None;
         }
         if id.file != caller.file

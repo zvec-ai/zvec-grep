@@ -7,11 +7,15 @@ use crate::{
         Direction, MAX_SYMBOL_MATCHES, RelationshipEdge, RelationshipOptions, RelationshipResult,
         SourceScanInfo, SymbolDefinition, SymbolRelationships,
     },
-    domain::{CodeMetadata, EntityMetadata, FileFormat, GraphEdgeKind, formats_for_path},
+    domain::{CodeMetadata, EntityMetadata, FileFormat, GraphEdgeKind, Language, formats_for_path},
     extraction::{ChunkOptions, PartitionedGraph, PendingNameRef, TextSource, extract_text},
     file_selection::GlobMatcher,
     pipelines::{
-        pattern_search::{PatternSearchService, types::PatternMatch},
+        indexing::preprocessor::MacroTimeline,
+        pattern_search::{
+            PatternSearchService,
+            types::{PatternMatch, PatternSearchRequest},
+        },
         symbols::{
             lookup::{
                 compare_symbols, describe_symbol, dotted_symbol, matches_relative_cpp, split_symbol,
@@ -27,6 +31,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
+
+// Each split re-searches every candidate path, independently of the AST budget.
+pub(super) const MAX_CALLEE_RESCANS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct Id {
@@ -45,11 +52,20 @@ struct File {
     definitions: Vec<Option<Definition>>,
     graph: PartitionedGraph,
     imports: Vec<PendingNameRef>,
+    // Include line and index into the files parsed for this query.
+    headers: Vec<(usize, usize)>,
+    macros: MacroTimeline,
     aliases: HashMap<String, String>,
     rust_modules: HashSet<String>,
 }
 
 impl File {
+    fn pending_calls(&self, ordinal: usize) -> impl Iterator<Item = &PendingNameRef> {
+        self.graph.pending.iter().filter(move |call| {
+            call.ref_kind == GraphEdgeKind::Calls && call.owner_index == ordinal
+        })
+    }
+
     fn parse(path: &Path, text: &str) -> EngineResult<Option<Self>> {
         let formats = formats_for_path(path);
         if formats.contains(&FileFormat::TypeScript) && text.trim_start().starts_with("<?xml") {
@@ -95,6 +111,8 @@ impl File {
             definitions,
             graph,
             imports,
+            headers: Vec::new(),
+            macros: MacroTimeline::default(),
             aliases,
             rust_modules,
         }))
@@ -107,10 +125,23 @@ struct Query {
     visited: HashSet<PathBuf>,
     go_module: Option<String>,
     by_name: HashMap<String, Vec<Id>>,
+    incomplete_names: HashSet<String>,
     signal: CancellationToken,
 }
 
 impl Query {
+    fn new(scan: SourceScan, signal: CancellationToken) -> Self {
+        Self {
+            files: vec![],
+            visited: HashSet::new(),
+            go_module: None,
+            by_name: HashMap::new(),
+            incomplete_names: HashSet::new(),
+            scan,
+            signal,
+        }
+    }
+
     fn check(&self) -> EngineResult<()> {
         if self.signal.is_cancelled() {
             return Err(EngineError::cancelled("relationship query was cancelled"));
@@ -118,10 +149,9 @@ impl Query {
         Ok(())
     }
 
-    fn load(&mut self, hits: Vec<PatternMatch>) -> EngineResult<()> {
-        for hit in hits {
+    fn load<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) -> EngineResult<()> {
+        for path in paths {
             self.check()?;
-            let path = hit.relative_path();
             if self.visited.contains(path) || !is_code_candidate(path) {
                 continue;
             }
@@ -175,13 +205,13 @@ impl Query {
             .into_iter()
             .find(|v| !v.is_empty())
             .unwrap_or_default();
+        if roots.iter().any(|id| !self.def(*id).code.is_declaration) {
+            roots.retain(|id| !self.def(*id).code.is_declaration);
+        }
         if roots.len() > MAX_SYMBOL_MATCHES {
             return Err(EngineError::invalid_argument(format!(
                 "symbol query matches more than {MAX_SYMBOL_MATCHES} definitions; use a narrower scope::name or glob filter"
             )));
-        }
-        if roots.iter().any(|id| !self.def(*id).code.is_declaration) {
-            roots.retain(|id| !self.def(*id).code.is_declaration);
         }
         roots.sort_by(|a, b| compare_symbols(&self.def(*a).symbol, &self.def(*b).symbol));
         Ok(roots)
@@ -209,6 +239,45 @@ impl Query {
         Ok(())
     }
 
+    // A header can rename the caller without ever mentioning the queried callee.
+    fn caller_macro_patterns(&self, roots: &[Id]) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for file in &self.files {
+            if file.imports.is_empty() {
+                continue;
+            }
+            let resolved = file
+                .graph
+                .resolved
+                .iter()
+                .filter(|e| e.ref_kind == GraphEdgeKind::Calls)
+                .map(|e| (e.source_index, &e.ref_name));
+            let pending = file
+                .graph
+                .pending
+                .iter()
+                .filter(|c| c.ref_kind == GraphEdgeKind::Calls)
+                .map(|c| (c.owner_index, &c.ref_name));
+            for (index, name) in resolved.chain(pending) {
+                if let Some(owner) = &file.definitions[index]
+                    && matches!(owner.code.language, Some(Language::C | Language::Cpp))
+                    && roots
+                        .iter()
+                        .any(|id| self.def(*id).code.symbol_name.as_ref() == Some(name))
+                    && file
+                        .imports
+                        .iter()
+                        .any(|i| i.line < owner.symbol.start_line)
+                    && let Some(caller) = &owner.code.symbol_name
+                    && caller.chars().all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    names.insert(format!(r"^[ \t]*#[ \t]*define[ \t]+{caller}\b"));
+                }
+            }
+        }
+        names
+    }
+
     fn outgoing_names(&self, roots: &[Id]) -> (BTreeSet<String>, Option<HashSet<PathBuf>>) {
         // Go imports identify package directories. Scanning other packages for
         // common methods like Get would consume the budget without adding evidence.
@@ -220,7 +289,7 @@ impl Query {
             if !file.imports.is_empty()
                 && matches!(
                     self.def(*root).code.language,
-                    Some(crate::domain::Language::C | crate::domain::Language::Cpp)
+                    Some(Language::C | Language::Cpp)
                 )
             {
                 directories = None;
@@ -235,24 +304,129 @@ impl Query {
                         .map(|edge| edge.ref_name.clone()),
                 );
             }
-            for call in &file.graph.pending {
-                if call.ref_kind == GraphEdgeKind::Calls && call.owner_index == root.ordinal {
-                    let name = binding::imported_name(file, call);
-                    if file.graph.go_package.is_some() {
-                        let Some(dir) = binding::go_directory(self, file, call, name) else {
-                            continue;
-                        };
-                        if let Some(dirs) = &mut directories {
-                            dirs.insert(dir);
-                        }
-                    } else {
-                        directories = None;
+            for call in file.pending_calls(root.ordinal) {
+                let name = binding::imported_name(file, call);
+                if file.graph.go_package.is_some() {
+                    let Some(dir) = binding::go_directory(self, file, call, name) else {
+                        continue;
+                    };
+                    if let Some(dirs) = &mut directories {
+                        dirs.insert(dir);
                     }
-                    names.insert(name.to_owned());
+                } else {
+                    directories = None;
                 }
+                names.insert(name.to_owned());
             }
         }
         (names, directories)
+    }
+
+    async fn caller_macro_paths(
+        &mut self,
+        pattern: &PatternSearchService,
+        root: &Path,
+        request: &mut PatternSearchRequest,
+        patterns: BTreeSet<String>,
+        headers: &[PathBuf],
+    ) -> EngineResult<Vec<PathBuf>> {
+        if patterns.is_empty() {
+            return Ok(vec![]);
+        }
+        request.paths.extend(
+            headers
+                .iter()
+                .filter(|p| !self.visited.contains(*p))
+                .cloned(),
+        );
+        if request.paths.is_empty() {
+            return Ok(vec![]);
+        }
+        request.options.matching.fixed_strings = false;
+        self.candidate_paths(pattern, root, request, patterns).await
+    }
+
+    async fn candidate_paths(
+        &mut self,
+        pattern: &PatternSearchService,
+        root: &Path,
+        request: &mut PatternSearchRequest,
+        names: BTreeSet<String>,
+    ) -> EngineResult<Vec<PathBuf>> {
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        if self.scan.visited >= MAX_FILES {
+            self.scan.incomplete = true;
+            return Ok(vec![]);
+        }
+        request.patterns = names.into_iter().collect();
+        request.options.matching.word_regexp = request
+            .patterns
+            .iter()
+            .all(|s| s.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        request.options.matching.max_count = Some(1);
+        let reply = pattern.search(root, request).await?;
+        self.scan.incomplete |= reply.diagnostics.skipped_non_utf8_paths.is_some();
+        let mut paths: Vec<_> = reply
+            .matches
+            .iter()
+            .map(PatternMatch::relative_path)
+            .filter(|path| !self.visited.contains(*path) && is_code_candidate(path))
+            .map(Path::to_owned)
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    // Only split an overflowing set of declared callees. A file's first
+    // text hit need not be its only name, so check each name across the set.
+    async fn implementation_paths(
+        &mut self,
+        pattern: &PatternSearchService,
+        root: &Path,
+        request: &mut PatternSearchRequest,
+        names: BTreeSet<String>,
+    ) -> EngineResult<Vec<PathBuf>> {
+        if request.paths.is_empty() {
+            return Ok(vec![]);
+        }
+        let paths = self.candidate_paths(pattern, root, request, names).await?;
+        let remaining = MAX_FILES - self.scan.visited;
+        if paths.len() <= remaining || self.scan.incomplete {
+            return Ok(paths);
+        }
+        request.paths = paths;
+        let names = std::mem::take(&mut request.patterns);
+        if names.len() == 1 {
+            self.incomplete_names.extend(names);
+            return Ok(vec![]);
+        }
+        let mut groups = Vec::new();
+        let mut names = names.into_iter();
+        for name in names.by_ref().take(MAX_CALLEE_RESCANS) {
+            let files = self
+                .candidate_paths(pattern, root, request, BTreeSet::from([name.clone()]))
+                .await?;
+            if files.len() > remaining {
+                self.incomplete_names.insert(name);
+            } else {
+                groups.push((name, files));
+            }
+        }
+        self.incomplete_names.extend(names);
+        groups.sort_by_key(|(_, files)| files.len());
+        let mut selected = BTreeSet::new();
+        for (name, files) in groups {
+            let cost = files.iter().filter(|p| !selected.contains(*p)).count();
+            if selected.len() + cost <= remaining {
+                selected.extend(files);
+            } else {
+                self.incomplete_names.insert(name);
+            }
+        }
+        Ok(selected.into_iter().collect())
     }
 
     fn visit_calls(
@@ -371,7 +545,7 @@ impl Query {
                     .revision_tree
                     .as_ref()
                     .map(|tree| tree.commit_id()),
-                incomplete: self.scan.incomplete,
+                incomplete: self.scan.incomplete || !self.incomplete_names.is_empty(),
             }),
         })
     }
@@ -394,69 +568,89 @@ pub(super) async fn query(
         Some(signal.clone()),
         &[],
     );
-    let reply = pattern.search(&root, &request).await?;
+    request.collect_paths = Some(binding::is_header);
+    let mut reply = pattern.search(&root, &request).await?;
+    let header_paths = std::mem::take(&mut reply.collected_paths);
     let (scan, mut hits) = SourceScan::new(&root, reply);
     let filter = GlobMatcher::new(Path::new(""), &options.globs)?;
     let (mut state, roots, (names, directories)) = tokio::task::spawn_blocking(move || {
-        let mut state = Query {
-            files: vec![],
-            visited: HashSet::new(),
-            go_module: None,
-            by_name: HashMap::new(),
-            scan,
-            signal,
-        };
+        let mut state = Query::new(scan, signal);
         hits.sort_by(|a, b| a.relative_path().cmp(b.relative_path()));
         prioritize_candidates(&mut hits, &query);
         // Globs select roots. Other files are still needed to prove bindings.
         hits.sort_by_key(|h| !filter.matches_path(h.relative_path()));
-        state.load(hits)?;
+        state.load(hits.iter().map(PatternMatch::relative_path))?;
         let roots = state.select(&symbol, &filter)?;
         state.read_go_module()?;
         let names = if direction == Direction::Out {
             state.outgoing_names(&roots)
         } else {
-            (BTreeSet::new(), None)
+            (state.caller_macro_patterns(&roots), None)
         };
         Ok::<_, EngineError>((state, roots, names))
     })
     .await
     .map_err(|e| worker_error(&e))??;
-    // Discover unresolved callees in one additional pass pinned to the same commit.
-    let more = if names.is_empty() {
-        vec![]
-    } else if state.scan.visited >= MAX_FILES {
-        state.scan.incomplete = true;
-        vec![]
+    request.revision = state
+        .scan
+        .revision_tree
+        .as_ref()
+        .map(|tree| tree.commit_id());
+    request.collect_paths = None;
+    let incoming = direction == Direction::In;
+    let mut paths = if incoming {
+        state
+            .caller_macro_paths(pattern, &root, &mut request, names, &header_paths)
+            .await?
     } else {
-        request.revision = state
-            .scan
-            .revision_tree
-            .as_ref()
-            .map(|tree| tree.commit_id());
-        request.patterns = names.into_iter().collect();
-        request.options.matching.word_regexp = request
+        state
+            .candidate_paths(pattern, &root, &mut request, names)
+            .await?
+    };
+    if let Some(dirs) = directories {
+        paths.retain(|path| {
+            path.extension().is_some_and(|ext| ext == "go")
+                && path.parent().is_some_and(|dir| dirs.contains(dir))
+        });
+    }
+    let narrow = !incoming
+        && state.scan.visited + paths.len() > MAX_FILES
+        && !state.scan.incomplete
+        && roots.iter().all(|id| {
+            matches!(
+                state.def(*id).code.language,
+                Some(Language::C | Language::Cpp)
+            )
+        });
+    let (mut state, mut roots, header_paths) = if narrow {
+        let (mut state, roots, headers, remaining) = tokio::task::spawn_blocking(move || {
+            binding::load_direct_headers(&mut state, &header_paths, &roots, &paths)?;
+            paths.retain(|path| !state.visited.contains(path));
+            Ok::<_, EngineError>((state, roots, header_paths, paths))
+        })
+        .await
+        .map_err(|e| worker_error(&e))??;
+        // The same lookup must also cover file-local names: a nested header
+        // can turn a seemingly resolved call into a macro.
+        let names = request
             .patterns
             .iter()
-            .all(|s| s.chars().all(|c| c.is_alphanumeric() || c == '_'));
-        request.options.matching.max_count = Some(1);
-        let reply = pattern.search(&root, &request).await?;
-        state.scan.incomplete |= reply.diagnostics.skipped_non_utf8_paths.is_some();
-        let mut hits = reply.matches;
-        if let Some(dirs) = directories {
-            hits.retain(|h| {
-                h.relative_path().extension().is_some_and(|ext| ext == "go")
-                    && h.relative_path()
-                        .parent()
-                        .is_some_and(|dir| dirs.contains(dir))
-            });
-        }
-        hits.sort_by(|a, b| a.relative_path().cmp(b.relative_path()));
-        hits
+            .filter(|n| state.by_name.contains_key(*n))
+            .cloned()
+            .collect();
+        request.paths = remaining;
+        paths = state
+            .implementation_paths(pattern, &root, &mut request, names)
+            .await?;
+        (state, roots, headers)
+    } else {
+        (state, roots, header_paths)
     };
     let limit = options.limit.unwrap_or(20);
     tokio::task::spawn_blocking(move || {
-        state.load(more)?;
+        state.load(paths.iter().map(PathBuf::as_path))?;
+        binding::link_headers(&mut state, &header_paths, &roots, direction)?;
+        roots.retain(|id| !binding::macro_definition(&state.files[id.file], state.def(*id)));
         state.finish(&roots, direction, limit)
     })
     .await

@@ -2305,6 +2305,15 @@ fn shadowing_names_in_javascript(node: Node<'_>, source: &[u8], names: &mut Vec<
 
 fn shadowing_names_in_python(node: Node<'_>, source: &[u8], names: &mut Vec<String>) {
     match node.kind() {
+        "import_statement" | "import_from_statement" => {
+            // An import binds its alias or the first component of a dotted name.
+            for item in node.children_by_field_name("name", &mut node.walk()) {
+                let local = item
+                    .child_by_field_name("alias")
+                    .or_else(|| item.named_child(0));
+                push_shadowing_name(local, source, names);
+            }
+        }
         "parameters" => {
             for child in named_children(node) {
                 let candidate = match child.kind() {

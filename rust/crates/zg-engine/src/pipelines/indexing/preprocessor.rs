@@ -11,8 +11,8 @@
 //! defined at `line`? Certainty is three-valued because a condition may test a
 //! flag the workspace never spells (`#if FREE_THREADED == 0`): both branches
 //! are then live, and a `#define` inside them is only possibly defined. Only a
-//! certainly-defined name suppresses a call, so the rule can only remove edges
-//! the replay has evidence against.
+//! certainly-defined name suppresses an indexed call. Source queries require
+//! positive evidence and also abstain when a macro is possible.
 
 use std::collections::{HashMap, HashSet};
 
@@ -63,14 +63,28 @@ fn not(value: Tri) -> Tri {
     }
 }
 
+/// A project include may have several plausible targets. Their macro names
+/// can rule out a binding but cannot prove any declaration is visible.
+pub(in crate::pipelines) enum Include<'a, Id> {
+    File(Id),
+    PossibleMacros(&'a HashSet<String>),
+}
+
+// Translation unit line, then line inside the directly included header.
+// Nested directives take effect at their include in that header.
+type Position = (usize, usize);
+
 /// One file's macro timeline: for each watched name, the support each event
 /// left behind, in source order.
 ///
 /// Events carry the line they take effect on *in the unit that included them*,
 /// so a `#define` in a header takes effect at its `#include`, which is where
 /// the preprocessor puts it too.
+#[derive(Default)]
 pub(crate) struct MacroTimeline {
-    events: HashMap<String, Vec<(usize, Support)>>,
+    // Include lines are one-based. Zero records activity in the translation unit itself.
+    headers: HashMap<usize, Vec<(usize, bool)>>,
+    events: HashMap<String, Vec<(Position, Support)>>,
 }
 
 impl MacroTimeline {
@@ -86,15 +100,40 @@ impl MacroTimeline {
         file_id: u32,
     ) -> crate::EngineResult<Self> {
         let watched: HashSet<String> = store.pending_call_names(file_id)?.into_iter().collect();
-        if watched.is_empty() {
-            return Ok(Self {
-                events: HashMap::new(),
-            });
+        let timeline = Self::replay(
+            file_id,
+            watched,
+            false,
+            |id| store.preprocessor_directives(id),
+            |id, directive| {
+                import_target_file(
+                    snapshot,
+                    language,
+                    snapshot.file_path(id)?,
+                    directive.value.as_deref()?,
+                )
+                .map(Include::File)
+            },
+        )?;
+        // A truncated replay proves no macro is certainly defined.
+        Ok(timeline.unwrap_or_default())
+    }
+
+    pub(in crate::pipelines) fn replay<'a, Id: Copy + Eq + std::hash::Hash>(
+        file_id: Id,
+        watched: HashSet<String>,
+        track_headers: bool,
+        load: impl Fn(Id) -> crate::EngineResult<Vec<PreprocessorDirective>>,
+        resolve: impl Fn(Id, &PreprocessorDirective) -> Option<Include<'a, Id>>,
+    ) -> crate::EngineResult<Option<Self>> {
+        if watched.is_empty() && !track_headers {
+            return Ok(Some(Self::default()));
         }
         let mut replay = Replay {
-            store,
-            snapshot,
-            language,
+            track_headers,
+            headers: HashMap::new(),
+            load: &load,
+            resolve: &resolve,
             watched,
             events: HashMap::new(),
             macros: HashMap::new(),
@@ -105,24 +144,50 @@ impl MacroTimeline {
             truncated: false,
         };
         replay.execute(file_id, None, Tri::True)?;
-        // A truncated replay knows only a prefix of the unit, so no name it
-        // recorded is certainly defined at the lines it never reached.
-        Ok(Self {
-            events: if replay.truncated {
-                HashMap::new()
-            } else {
-                replay.events
-            },
-        })
+        Ok((!replay.truncated).then_some(Self {
+            events: replay.events,
+            headers: replay.headers,
+        }))
     }
 
-    /// Whether the unit certainly has `name` defined at `line`.
-    pub(crate) fn defined_at(&self, name: &str, line: usize) -> bool {
-        let Some(events) = self.events.get(name) else {
+    pub(in crate::pipelines) fn declaration_active(
+        &self,
+        include: usize,
+        declaration: usize,
+        name: &str,
+    ) -> bool {
+        self.active_at(include, declaration)
+            && self.support_at(name, (include, declaration)) == Support::Undefined
+    }
+
+    pub(in crate::pipelines) fn call_active(&self, line: usize) -> bool {
+        self.active_at(0, line)
+    }
+
+    fn active_at(&self, include: usize, line: usize) -> bool {
+        let Some(changes) = self.headers.get(&include) else {
             return false;
         };
+        let position = changes.partition_point(|(at, _)| *at <= line);
+        changes[..position].last().is_none_or(|e| e.1)
+    }
+
+    fn support_at(&self, name: &str, line: Position) -> Support {
+        let Some(events) = self.events.get(name) else {
+            return Support::Undefined;
+        };
         let position = events.partition_point(|(at, _)| *at <= line);
-        position > 0 && events[position - 1].1 == Support::Defined
+        events[..position]
+            .last()
+            .map_or(Support::Undefined, |e| e.1)
+    }
+
+    pub(crate) fn defined_at(&self, name: &str, line: usize) -> bool {
+        self.support_at(name, (line, usize::MAX)) == Support::Defined
+    }
+
+    pub(in crate::pipelines) fn possibly_defined_at(&self, name: &str, line: usize) -> bool {
+        self.support_at(name, (line, usize::MAX)) != Support::Undefined
     }
 }
 
@@ -133,25 +198,26 @@ struct Macro {
 }
 
 /// One file being replayed, with the state every file of the unit shares.
-struct Replay<'a> {
-    store: &'a IndexStore,
-    snapshot: &'a ResolutionSnapshot,
-    language: &'a str,
-    /// Bare call names this file still spells, the only ones recorded.
+struct Replay<'a, 'names, Id> {
+    track_headers: bool,
+    headers: HashMap<usize, Vec<(usize, bool)>>,
+    load: &'a dyn Fn(Id) -> crate::EngineResult<Vec<PreprocessorDirective>>,
+    resolve: &'a dyn Fn(Id, &PreprocessorDirective) -> Option<Include<'names, Id>>,
+    /// Call and definition names relevant to this query.
     watched: HashSet<String>,
-    events: HashMap<String, Vec<(usize, Support)>>,
+    events: HashMap<String, Vec<(Position, Support)>>,
     macros: HashMap<String, Macro>,
     /// Directives read per file: a header included twice is read once.
-    directives: HashMap<u32, Vec<PreprocessorDirective>>,
+    directives: HashMap<Id, Vec<PreprocessorDirective>>,
     /// Files currently open: an include back into this set would never finish.
-    include_stack: Vec<u32>,
+    include_stack: Vec<Id>,
     /// Files a `#pragma once` has already been honoured for.
-    once: HashSet<u32>,
+    once: HashSet<Id>,
     budget: usize,
     truncated: bool,
 }
 
-impl Replay<'_> {
+impl<Id: Copy + Eq + std::hash::Hash> Replay<'_, '_, Id> {
     /// Replays one file's directives.
     ///
     /// `origin` is the line the file's whole content takes effect on in the
@@ -161,15 +227,21 @@ impl Replay<'_> {
     /// possibly defines what its body defines.
     fn execute(
         &mut self,
-        file_id: u32,
-        origin: Option<usize>,
+        file_id: Id,
+        origin: Option<Position>,
         inherited: Tri,
     ) -> crate::EngineResult<()> {
         if self.truncated || self.include_stack.len() >= MAX_INCLUDE_DEPTH {
+            self.truncated |= self.track_headers;
             return Ok(());
         }
         let directives = self.directives(file_id)?;
-        let path = self.snapshot.file_path(file_id).map(str::to_owned);
+        let direct =
+            (self.track_headers && self.include_stack.len() <= 1 && inherited == Tri::True)
+                .then(|| origin.map_or(0, |pos| pos.0));
+        if let Some(at) = direct {
+            self.headers.entry(at).or_default();
+        }
         self.include_stack.push(file_id);
         let mut frames: Vec<Frame> = Vec::new();
         for directive in &directives {
@@ -180,13 +252,22 @@ impl Replay<'_> {
                 break;
             }
             self.budget -= 1;
-            let line = origin.unwrap_or(directive.line);
+            let line = match origin {
+                None => (directive.line, 0),
+                Some((at, _)) if self.include_stack.len() == 2 => (at, directive.line),
+                Some(pos) => pos,
+            };
             let region = frames
                 .last()
                 .map_or(inherited, |frame| and(inherited, frame.active));
+            let parent = if self.track_headers {
+                region
+            } else {
+                inherited
+            };
             match directive.kind {
                 PreprocessorKind::Include => {
-                    self.include(directive, region, line, path.as_deref())?;
+                    self.include(directive, region, line, file_id)?;
                 }
                 PreprocessorKind::Define => self.define(directive, region, line),
                 PreprocessorKind::Undef => self.undef(directive, region, line),
@@ -197,15 +278,15 @@ impl Replay<'_> {
                 }
                 PreprocessorKind::If => {
                     let value = self.expression_condition(directive);
-                    frames.push(Frame::open(inherited, value));
+                    frames.push(Frame::open(parent, value));
                 }
                 PreprocessorKind::Ifdef => {
                     let value = self.guard_condition(directive, false);
-                    frames.push(Frame::open(inherited, value));
+                    frames.push(Frame::open(parent, value));
                 }
                 PreprocessorKind::Ifndef => {
-                    let value = self.guard_condition(directive, true);
-                    frames.push(Frame::open(inherited, value));
+                    let value = self.ifndef_condition(directive, &directives, origin.is_some());
+                    frames.push(Frame::open(parent, value));
                 }
                 PreprocessorKind::Elif => {
                     let value = self.expression_condition(directive);
@@ -232,17 +313,48 @@ impl Replay<'_> {
                     frames.pop();
                 }
             }
+            if let Some(at) = direct {
+                let active = frames.last().is_none_or(|frame| frame.active == Tri::True);
+                if active != (region == Tri::True) {
+                    self.headers
+                        .entry(at)
+                        .or_default()
+                        .push((directive.line, active));
+                }
+            }
         }
         self.include_stack.pop();
         Ok(())
     }
 
+    fn ifndef_condition(
+        &self,
+        directive: &PreprocessorDirective,
+        directives: &[PreprocessorDirective],
+        header: bool,
+    ) -> Tri {
+        // A conventional header guard is local to the include. Other
+        // absent names can be flags supplied by the build.
+        if self.track_headers
+            && header
+            && directives.first() == Some(directive)
+            && let Some(name) = &directive.name
+            && directives.get(1).is_some_and(|d| {
+                d.kind == PreprocessorKind::Define && d.name.as_ref() == Some(name)
+            })
+            && !self.macros.contains_key(name)
+        {
+            return Tri::True;
+        }
+        self.guard_condition(directive, true)
+    }
+
     /// The directives of one file, read once per replay.
-    fn directives(&mut self, file_id: u32) -> crate::EngineResult<Vec<PreprocessorDirective>> {
+    fn directives(&mut self, file_id: Id) -> crate::EngineResult<Vec<PreprocessorDirective>> {
         if let Some(cached) = self.directives.get(&file_id) {
             return Ok(cached.clone());
         }
-        let loaded = self.store.preprocessor_directives(file_id)?;
+        let loaded = (self.load)(file_id)?;
         self.directives.insert(file_id, loaded.clone());
         Ok(loaded)
     }
@@ -257,19 +369,30 @@ impl Replay<'_> {
         &mut self,
         directive: &PreprocessorDirective,
         region: Tri,
-        line: usize,
-        path: Option<&str>,
+        line: Position,
+        file_id: Id,
     ) -> crate::EngineResult<()> {
         if region == Tri::False {
             return Ok(());
         }
-        let (Some(specifier), Some(path)) = (directive.value.as_deref(), path) else {
-            // An angle-bracket include addresses roots the workspace cannot
-            // prove, so there is nothing to pull in.
-            return Ok(());
-        };
-        let Some(target) = import_target_file(self.snapshot, self.language, path, specifier) else {
-            return Ok(());
+        let target = match (self.resolve)(file_id, directive) {
+            Some(Include::File(id)) => id,
+            Some(Include::PossibleMacros(names)) => {
+                for name in names {
+                    if self.watched.contains(name) {
+                        self.record(
+                            name,
+                            Macro {
+                                support: Support::Maybe,
+                                value: None,
+                            },
+                            line,
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            None => return Ok(()),
         };
         if self.once.contains(&target) || self.include_stack.contains(&target) {
             return Ok(());
@@ -277,7 +400,7 @@ impl Replay<'_> {
         self.execute(target, Some(line), region)
     }
 
-    fn define(&mut self, directive: &PreprocessorDirective, region: Tri, line: usize) {
+    fn define(&mut self, directive: &PreprocessorDirective, region: Tri, line: Position) {
         if region == Tri::False {
             return;
         }
@@ -308,7 +431,7 @@ impl Replay<'_> {
         );
     }
 
-    fn undef(&mut self, directive: &PreprocessorDirective, region: Tri, line: usize) {
+    fn undef(&mut self, directive: &PreprocessorDirective, region: Tri, line: Position) {
         if region == Tri::False {
             return;
         }
@@ -332,7 +455,7 @@ impl Replay<'_> {
         );
     }
 
-    fn record(&mut self, name: &str, state: Macro, line: usize) {
+    fn record(&mut self, name: &str, state: Macro, line: Position) {
         let support = state.support;
         if self.watched.contains(name) {
             self.events
@@ -344,7 +467,7 @@ impl Replay<'_> {
     }
 
     /// `#ifdef`/`#ifndef`/`#elifdef`/`#elifndef`: the guard asks this unit
-    /// alone, so a name no directive ever mentions is simply not defined.
+    /// alone for indexed resolution. Source lookups leave build flags open.
     fn guard_condition(&self, directive: &PreprocessorDirective, negate: bool) -> Tri {
         let Some(name) = directive.name.as_deref() else {
             return Tri::Unknown;
@@ -352,6 +475,7 @@ impl Replay<'_> {
         let defined = match self.macros.get(name).map(|current| current.support) {
             Some(Support::Defined) => Tri::True,
             Some(Support::Maybe) => Tri::Unknown,
+            None if self.track_headers => Tri::Unknown,
             Some(Support::Undefined) | None => Tri::False,
         };
         if negate { not(defined) } else { defined }
@@ -361,7 +485,7 @@ impl Replay<'_> {
         match directive
             .value
             .as_deref()
-            .map(|text| Expression::evaluate(text, &self.macros))
+            .map(|text| Expression::evaluate(text, &self.macros, self.track_headers))
         {
             Some(Some(value)) => {
                 if value == 0 {
@@ -414,6 +538,7 @@ struct Expression<'a> {
     tokens: Vec<Token>,
     position: usize,
     macros: &'a HashMap<String, Macro>,
+    unknown_flags: bool,
 }
 
 #[derive(Clone)]
@@ -424,9 +549,14 @@ enum Token {
 }
 
 impl<'a> Expression<'a> {
-    fn evaluate(text: &str, macros: &'a HashMap<String, Macro>) -> Option<i64> {
+    fn evaluate(
+        text: &str,
+        macros: &'a HashMap<String, Macro>,
+        unknown_flags: bool,
+    ) -> Option<i64> {
         let mut expression = Self {
             tokens: tokenize(text)?,
+            unknown_flags,
             position: 0,
             macros,
         };
@@ -520,6 +650,7 @@ impl<'a> Expression<'a> {
             match self.macros.get(&name).map(|current| current.support) {
                 Some(Support::Defined) => 1,
                 Some(Support::Maybe) => return None,
+                None if self.unknown_flags => return None,
                 Some(Support::Undefined) | None => 0,
             },
         )

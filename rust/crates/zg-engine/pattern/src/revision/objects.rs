@@ -402,7 +402,7 @@ impl<'a> Snapshot<'a> {
     }
 
     /// Narrow the scan before loading or grouping blobs, preserving Git order.
-    pub fn retain_files(&mut self, keep: impl Fn(&Path) -> bool) {
+    pub fn retain_files(&mut self, mut keep: impl FnMut(&Path) -> bool) {
         self.files.retain(|(path, _)| keep(path));
     }
 

@@ -29,8 +29,14 @@ pub(super) fn search(
     let Some(mut snapshot) = Snapshot::open(root, plan, &request.paths, &cancelled)? else {
         return Ok(super::empty_reply(root, request, &CheckedPaths::default()));
     };
-    if let Some(keep) = request.revision_file_filter {
-        snapshot.retain_files(keep);
+    let mut collected_paths = Vec::new();
+    if request.revision_file_filter.is_some() || request.collect_paths.is_some() {
+        snapshot.retain_files(|path| {
+            if request.collect_paths.is_some_and(|keep| keep(path)) {
+                collected_paths.push(path.to_owned());
+            }
+            request.revision_file_filter.is_none_or(|keep| keep(path))
+        });
     }
     let truncated = std::sync::Arc::new(AtomicBool::new(false));
     let mut matches = Vec::new();
@@ -69,6 +75,7 @@ pub(super) fn search(
     Ok(PatternSearchReply {
         root: root.to_path_buf(),
         revision_tree: Some(Box::new(revision_tree)),
+        collected_paths,
         matches,
         deferred: None,
         diagnostics,
