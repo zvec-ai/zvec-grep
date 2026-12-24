@@ -3964,3 +3964,344 @@ fn java_protected_static_import_walks_deep_resolved_hierarchy() {
     resolve_pending(&store, None, None).expect("deep protected static sweep");
     assert_eq!(call_target_files(&store, &owner), vec![file_a]);
 }
+
+#[test]
+fn java_hierarchy_edit_requeues_protected_static_import_to_match_rebuild() {
+    // F1ab: editing an intermediate ancestor (`L1.java` drops `extends p.A`)
+    // must requeue Java `import_bound` calls so incremental reindex matches a
+    // clean rebuild (`p.B.work(String...)`), and restoring `extends p.A` must
+    // rebind back to `p.A.work()`.
+    let home = tempfile::tempdir().expect("java hierarchy incremental workspace");
+    let store = open(home.path());
+    let file_a = index_source(
+        &store,
+        "p/A.java",
+        "package p;\npublic class A {\n  protected static void work() {}\n  public static void work(int i) {}\n}\n",
+    );
+    let file_b = index_source(
+        &store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work(String... xs) {}\n}\n",
+    );
+    index_source(
+        &store,
+        "p/C.java",
+        "package p;\npublic class C {\n  public static void work() {}\n}\n",
+    );
+    index_source(
+        &store,
+        "q/L1.java",
+        "package q;\npublic class L1 extends p.A {}\n",
+    );
+    for level in 2..=8 {
+        let prev = level - 1;
+        index_source(
+            &store,
+            &format!("q/L{level}.java"),
+            &format!("package q;\npublic class L{level} extends L{prev} {{}}\n"),
+        );
+    }
+    let deep = index_source(
+        &store,
+        "q/Deep.java",
+        concat!(
+            "package q;\n",
+            "import static p.A.work;\n",
+            "import static p.B.work;\n",
+            "public class Deep extends L8 {\n",
+            "  void run() { work(); }\n",
+            "}\n",
+        ),
+    );
+    let owner = pending_call_owner(&store, deep, "work");
+    store
+        .clear_stale_resolutions()
+        .expect("clear full-build stale evidence");
+    resolve_pending(&store, None, None).expect("initial deep hierarchy sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![file_a]);
+
+    // Drop `extends p.A` from intermediate ancestor `L1.java` and run an
+    // incremental requeue + sweep; `Deep.run -> work()` must rebind to `p.B.work`.
+    index_source(&store, "q/L1.java", "package q;\npublic class L1 {}\n");
+    assert!(
+        store
+            .requeue_stale_resolutions()
+            .expect("requeue after hierarchy drop")
+            > 0
+    );
+    resolve_pending(&store, None, None).expect("incremental hierarchy drop sweep");
+    assert_eq!(
+        call_target_files(&store, &owner),
+        vec![file_b],
+        "dropping extends p.A from L1 must requeue Deep.run -> work() to match clean rebuild"
+    );
+
+    // Restore `extends p.A` on `L1.java` and verify it rebinds back to `p.A.work`.
+    index_source(
+        &store,
+        "q/L1.java",
+        "package q;\npublic class L1 extends p.A {}\n",
+    );
+    assert!(
+        store
+            .requeue_stale_resolutions()
+            .expect("requeue after hierarchy restore")
+            > 0
+    );
+    resolve_pending(&store, None, None).expect("incremental hierarchy restore sweep");
+    assert_eq!(
+        call_target_files(&store, &owner),
+        vec![file_a],
+        "restoring extends p.A on L1 must requeue Deep.run -> work() back to p.A.work()"
+    );
+}
+
+#[test]
+fn java_child_varargs_does_not_shadow_inherited_fixed_overload() {
+    // F1y: `Child extends Base` with `Base.work()` and `Child.work(int)` +
+    // `Child.work(String...)`; calling `c.work()` must not bind `Child.work(String...)`.
+    let home = tempfile::tempdir().expect("java child varargs base overload workspace");
+    let store = open(home.path());
+    index_source(
+        &store,
+        "p/Base.java",
+        "package p;\npublic class Base {\n  public void work() {}\n}\n",
+    );
+    index_source(
+        &store,
+        "p/Child.java",
+        concat!(
+            "package p;\n",
+            "public class Child extends Base {\n",
+            "  public void work(int i) {}\n",
+            "  public void work(String... xs) {}\n",
+            "}\n",
+        ),
+    );
+    let app = index_source(
+        &store,
+        "r/App.java",
+        concat!(
+            "package r;\n",
+            "import p.Child;\n",
+            "class App {\n",
+            "  void run(Child c) { c.work(); }\n",
+            "}\n",
+        ),
+    );
+    let owner = pending_call_owner(&store, app, "work");
+    resolve_pending(&store, None, None).expect("child varargs sweep");
+    assert!(
+        call_target_files(&store, &owner).is_empty(),
+        "Child.work(String...) must not shadow inherited Base.work()"
+    );
+}
+
+#[test]
+fn java_cross_package_protected_instance_checks_receiver_type() {
+    let call_targets = |store: &IndexStore, owner_id: &str| -> Vec<String> {
+        store
+            .read_snapshot(|view| {
+                view.neighborhood(
+                    owner_id,
+                    Direction::Out,
+                    Some(&[GraphEdgeKind::Calls]),
+                    |rows| rows.map(|edge| edge.map(|edge| edge.target)).collect(),
+                )
+            })
+            .expect("call targets")
+    };
+
+    // F1z Scenario A: cross-package `protected` instance method on `A other`
+    // inside `q.Sub extends p.A` is inaccessible (JLS §6.6.2 -> `A.work(String...)`),
+    // while on `Sub other` it is accessible (`A.work()`), and on sibling
+    // subclass `Sub other` inside `Sub2` it is inaccessible (`A.work(String...)`).
+    let home = tempfile::tempdir().expect("java protected instance workspace");
+    let store = open(home.path());
+    let file_a = index_source(
+        &store,
+        "p/A.java",
+        concat!(
+            "package p;\n",
+            "public class A {\n",
+            "  protected void work() {}\n",
+            "  public void work(String... xs) {}\n",
+            "}\n",
+        ),
+    );
+    let sub = index_source(
+        &store,
+        "q/Sub.java",
+        concat!(
+            "package q;\n",
+            "import p.A;\n",
+            "public class Sub extends A {\n",
+            "  void viaBase(A other) { other.work(); }\n",
+            "  void viaSub(Sub other) { other.work(); }\n",
+            "}\n",
+        ),
+    );
+    let sub2 = index_source(
+        &store,
+        "q/Sub2.java",
+        concat!(
+            "package q;\n",
+            "import p.A;\n",
+            "public class Sub2 extends A {\n",
+            "  void viaSibling(Sub other) { other.work(); }\n",
+            "}\n",
+        ),
+    );
+    resolve_pending(&store, None, None).expect("protected instance sweep");
+    let snapshot = store.resolution_snapshot(None).expect("snapshot");
+    let work_hits = snapshot.lookup_candidates("work").expect("work lookup");
+    let fixed_id = work_hits
+        .iter()
+        .find(|hit| hit.file_id == file_a.get() && hit.java_varargs_min_arity.is_none())
+        .expect("fixed A.work()")
+        .entity_id
+        .clone();
+    let varargs_id = work_hits
+        .iter()
+        .find(|hit| hit.file_id == file_a.get() && hit.java_varargs_min_arity.is_some())
+        .expect("varargs A.work(String...)")
+        .entity_id
+        .clone();
+    let owner_for = |file: FileId, method: &str| {
+        snapshot
+            .lookup_candidates(method)
+            .expect("method lookup")
+            .iter()
+            .find(|hit| hit.file_id == file.get())
+            .expect("method entity")
+            .entity_id
+            .clone()
+    };
+    assert_eq!(
+        call_targets(&store, &owner_for(sub, "viaBase")),
+        vec![varargs_id.clone()]
+    );
+    assert_eq!(
+        call_targets(&store, &owner_for(sub, "viaSub")),
+        vec![fixed_id]
+    );
+    assert_eq!(
+        call_targets(&store, &owner_for(sub2, "viaSibling")),
+        vec![varargs_id]
+    );
+}
+
+#[test]
+fn java_same_file_sibling_top_level_class_cannot_access_private_method() {
+    // F1z Scenario B: sibling top-level class `App` in the same file cannot
+    // access `A`'s `private void work()`, so `a.work()` binds `public A.work(String...)`.
+    let home = tempfile::tempdir().expect("java same-file private workspace");
+    let store = open(home.path());
+    let file = index_source(
+        &store,
+        "App.java",
+        concat!(
+            "class A {\n",
+            "  private void work() {}\n",
+            "  public void work(String... xs) {}\n",
+            "}\n",
+            "class App {\n",
+            "  void run(A a) { a.work(); }\n",
+            "}\n",
+        ),
+    );
+    resolve_pending(&store, None, None).expect("same-file private sweep");
+    let snapshot = store.resolution_snapshot(None).expect("snapshot");
+    let varargs_id = snapshot
+        .lookup_candidates("work")
+        .expect("work lookup")
+        .iter()
+        .find(|hit| hit.file_id == file.get() && hit.java_varargs_min_arity.is_some())
+        .expect("varargs A.work(String...)")
+        .entity_id
+        .clone();
+    let run_id = snapshot
+        .lookup_candidates("run")
+        .expect("run lookup")
+        .iter()
+        .find(|hit| hit.file_id == file.get())
+        .expect("App.run entity")
+        .entity_id
+        .clone();
+    let targets: Vec<String> = store
+        .read_snapshot(|view| {
+            view.neighborhood(
+                &run_id,
+                Direction::Out,
+                Some(&[GraphEdgeKind::Calls]),
+                |rows| rows.map(|edge| edge.map(|edge| edge.target)).collect(),
+            )
+        })
+        .expect("call targets");
+    assert_eq!(targets, vec![varargs_id]);
+}
+
+#[test]
+fn java_nested_extends_explicit_import_beats_default_package_outer() {
+    // F1aa: explicit `import q.Outer;` in `package r` must resolve `extends
+    // Outer.Inner` to `q.Outer::Inner`, never to default-package `Outer::Inner`,
+    // and a named package without imports must never bind default-package `Outer::Inner`.
+    let home = tempfile::tempdir().expect("java default-package nested extends workspace");
+    let store = open(home.path());
+    index_source(
+        &store,
+        "Outer.java",
+        "public class Outer {\n  public static class Inner {}\n}\n",
+    );
+    let outer_q = index_source(
+        &store,
+        "q/Outer.java",
+        "package q;\npublic class Outer {\n  public static class Inner {}\n}\n",
+    );
+    let child = index_source(
+        &store,
+        "r/Child.java",
+        "package r;\nimport q.Outer;\npublic class Child extends Outer.Inner {}\n",
+    );
+    let unimported = index_source(
+        &store,
+        "r/Unimported.java",
+        "package r;\npublic class Unimported extends Outer.Inner {}\n",
+    );
+    resolve_pending(&store, None, None).expect("nested default-package sweep");
+
+    let snapshot = store.resolution_snapshot(None).expect("snapshot");
+    let expected_inner_id = snapshot
+        .lookup_candidates("Inner")
+        .expect("Inner lookup")
+        .iter()
+        .find(|hit| hit.file_id == outer_q.get() && hit.qualified_name == "Outer::Inner")
+        .expect("q.Outer::Inner entity")
+        .entity_id
+        .clone();
+    let extends_ids = |file: FileId, class_name: &str| -> Vec<String> {
+        let class_id = snapshot
+            .lookup_candidates(class_name)
+            .expect("class lookup")
+            .iter()
+            .find(|hit| hit.file_id == file.get())
+            .expect("class entity")
+            .entity_id
+            .clone();
+        store
+            .read_snapshot(|view| {
+                view.neighborhood(
+                    &class_id,
+                    Direction::Out,
+                    Some(&[GraphEdgeKind::Extends]),
+                    |rows| rows.map(|edge| edge.map(|edge| edge.target)).collect(),
+                )
+            })
+            .expect("extends target ids")
+    };
+    assert_eq!(extends_ids(child, "Child"), vec![expected_inner_id]);
+    assert!(
+        extends_ids(unimported, "Unimported").is_empty(),
+        "named package must never bind default-package Outer.Inner"
+    );
+}

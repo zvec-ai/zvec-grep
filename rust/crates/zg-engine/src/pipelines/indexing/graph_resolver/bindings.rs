@@ -986,26 +986,18 @@ fn resolve_member(
         return Ok(Some(member_resolution(stored, hit)));
     }
     if !own.is_empty() {
-        if stored.language == "java"
-            && let Some(arity) = stored.reference.arity
-        {
-            let mut accessible = Vec::with_capacity(own.len());
-            for hit in own {
-                let require_static = target.static_only && hit.java_visibility.is_some();
-                if super::java_method_accessible(
-                    store,
-                    snapshot,
-                    stored,
-                    hit,
-                    require_static,
-                    signal,
-                )? {
-                    accessible.push(hit);
-                }
-            }
-            if let Some(hit) = super::unique_scoped_arity_match(accessible.into_iter(), arity) {
-                return Ok(Some(member_resolution(stored, hit)));
-            }
+        if stored.language == "java" {
+            return resolve_java_scoped_overload(
+                store,
+                snapshot,
+                stored,
+                &own,
+                &owner.entity_id,
+                (!target.static_only).then_some(owner.entity_id.as_str()),
+                target.static_only,
+                caches,
+                signal,
+            );
         }
         return Ok(None);
     }
@@ -1039,14 +1031,120 @@ fn resolve_member(
         })
         .copied()
         .collect();
-    Ok(bind_hierarchy_member(
+    if let Some(resolution) = bind_hierarchy_member(
         snapshot,
         stored,
         &hierarchy_hits,
         Some(&root),
         &scopes,
         branched,
-    ))
+    ) {
+        return Ok(Some(resolution));
+    }
+    if stored.language == "java" && !branched {
+        return resolve_java_inherited_overload(
+            store,
+            snapshot,
+            stored,
+            &hierarchy_hits,
+            &scopes[1..],
+            target,
+            caches,
+            signal,
+        );
+    }
+    Ok(None)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries store, snapshot, ref, hierarchy hits/scopes, receiver target, cache, and signal"
+)]
+fn resolve_java_inherited_overload(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hierarchy_hits: &[&NameIndexEntry],
+    base_scopes: &[super::ClassScope],
+    target: MemberTarget<'_>,
+    caches: &mut RuleCaches,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+) -> crate::EngineResult<Option<Resolution>> {
+    for scope in base_scopes {
+        let declarations =
+            super::declarations_in(snapshot, hierarchy_hits, scope, &stored.language);
+        if declarations.is_empty() {
+            continue;
+        }
+        if let Some(base_id) = scope.entity.as_deref()
+            && scope.declared_in.is_some()
+        {
+            return resolve_java_scoped_overload(
+                store,
+                snapshot,
+                stored,
+                &declarations,
+                base_id,
+                (!target.static_only).then_some(target.owner.entity_id.as_str()),
+                target.static_only,
+                caches,
+                signal,
+            );
+        }
+        break;
+    }
+    Ok(None)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries store, snapshot, ref, overload set, declaring/receiver types, static flag, cache, and signal"
+)]
+fn resolve_java_scoped_overload(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    candidates: &[&NameIndexEntry],
+    declaring_type_id: &str,
+    receiver_type_id: Option<&str>,
+    static_only: bool,
+    caches: &mut RuleCaches,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+) -> crate::EngineResult<Option<Resolution>> {
+    let Some(arity) = stored.reference.arity else {
+        return Ok(None);
+    };
+    let mut accessible = Vec::with_capacity(candidates.len());
+    for &hit in candidates {
+        let require_static = static_only && hit.java_visibility.is_some();
+        if super::java_method_accessible(
+            store,
+            snapshot,
+            stored,
+            hit,
+            require_static,
+            receiver_type_id,
+            caches,
+            signal,
+        )? {
+            accessible.push(hit);
+        }
+    }
+    let Some(hit) = super::unique_scoped_arity_match(accessible.into_iter(), arity) else {
+        return Ok(None);
+    };
+    // Only a fixed 0-arg overload on `declaring_type_id` is guaranteed to beat
+    // any inherited overload from its own bases. For varargs or non-zero
+    // arities, stay conservative when `declaring_type_id` has bases that may
+    // supply a better-matching fixed overload.
+    let fixed_zero = arity == 0 && hit.java_varargs_min_arity.is_none();
+    if !fixed_zero {
+        let (resolved_bases, pending_bases) = store.inheritance_bases(declaring_type_id)?;
+        if !resolved_bases.is_empty() || !pending_bases.is_empty() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(member_resolution(stored, hit)))
 }
 
 fn named_import(

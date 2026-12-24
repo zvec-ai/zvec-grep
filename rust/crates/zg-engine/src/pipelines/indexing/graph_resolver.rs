@@ -488,6 +488,12 @@ struct RuleCaches {
     contains_parent: HashMap<String, Option<String>>,
     /// Per-sweep C# project and `using` alias caches.
     csharp: csharp::CSharpCaches,
+    /// Resolved transitive inheritance ancestors per Java class entity ID,
+    /// cached across the sweep so cross-package `protected` checks avoid
+    /// repeating SQLite ancestor walks.
+    java_ancestors: HashMap<String, Arc<HashSet<String>>>,
+    #[cfg(test)]
+    java_ancestor_queries: usize,
     /// One class scope's placement. The name index and the path snapshot stay
     /// fixed while a sweep runs, so every reference naming the same scope in
     /// the same file reads the same answer; the receiver rules ask the question
@@ -539,6 +545,48 @@ impl RuleCaches {
             declared_in: placement.declared_in,
             entity: placement.entity,
         }
+    }
+
+    /// Transitive resolved inheritance ancestors of `class_id`, cached for one
+    /// sweep. Follows only already-resolved inheritance edges so unresolved
+    /// external bases (`extends external.A`) never spoof workspace types.
+    fn java_ancestors(
+        &mut self,
+        store: &IndexStore,
+        class_id: &str,
+        signal: Option<&CancellationToken>,
+    ) -> crate::EngineResult<Arc<HashSet<String>>> {
+        throw_if_cancelled(signal)?;
+        if let Some(cached) = self.java_ancestors.get(class_id) {
+            return Ok(Arc::clone(cached));
+        }
+        let mut visited = HashSet::from([class_id.to_owned()]);
+        let mut worklist = vec![class_id.to_owned()];
+        let mut ancestors = HashSet::new();
+        while let Some(current) = worklist.pop() {
+            throw_if_cancelled(signal)?;
+            if current != class_id
+                && let Some(cached) = self.java_ancestors.get(&current)
+            {
+                ancestors.extend(cached.iter().cloned());
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.java_ancestor_queries += 1;
+            }
+            let (resolved, _pending) = store.inheritance_bases(&current)?;
+            for base_id in resolved {
+                ancestors.insert(base_id.clone());
+                if visited.insert(base_id.clone()) {
+                    worklist.push(base_id);
+                }
+            }
+        }
+        let ancestors = Arc::new(ancestors);
+        self.java_ancestors
+            .insert(class_id.to_owned(), Arc::clone(&ancestors));
+        Ok(ancestors)
     }
 }
 
@@ -1710,6 +1758,7 @@ fn resolve_import_bound(
             hits,
             imported_entities,
             &imports,
+            caches,
             signal,
         );
     }
@@ -1790,27 +1839,10 @@ fn resolve_java_qualified_inheritance(
     if !spelling.contains('.') {
         return Ok(JavaInheritanceMatch::Unqualified);
     }
-    let matched: Vec<&NameIndexEntry> = hits
-        .iter()
-        .copied()
-        .filter(|hit| {
-            hit.symbol_type.is_some_and(is_type_scope)
-                && java_import_match(hit.package.as_deref(), spelling, &hit.qualified_name)
-        })
-        .collect();
-    if let [hit] = matched.as_slice() {
-        return Ok(JavaInheritanceMatch::Resolved(Resolution {
-            ref_id: stored.id,
-            target_id: hit.entity_id.clone(),
-            provenance: EdgeProvenance::QualifiedNameMatch,
-        }));
-    }
-    if !matched.is_empty() {
-        return Ok(JavaInheritanceMatch::Blocked);
-    }
-    // Resolve unqualified outer-class nesting (`extends Outer.Inner`) using
-    // Java's full type-import precedence (same-file, explicit import,
-    // same-package, then on-demand wildcard import).
+    // Resolve the leading segment in Java type scope first (same-file,
+    // explicit import, same-package, then wildcard import) so `extends
+    // Outer.Inner` with `import q.Outer;` binds `q.Outer::Inner` rather than
+    // being hijacked by a default-package `Outer::Inner`.
     if let Some((head, rest)) = spelling.split_once('.')
         && let Some(outer) =
             bindings::resolve_java_type(store, snapshot, stored, caches, head, stored.file_id)?
@@ -1832,6 +1864,26 @@ fn resolve_java_qualified_inheritance(
                 provenance: EdgeProvenance::QualifiedNameMatch,
             }));
         }
+    }
+    // Fall back to a package-qualified spelling (`q.Base`, `q.Outer.Inner`).
+    // A package prefix must be non-empty: the unnamed package cannot be named
+    // in a qualified type reference, and named packages cannot access it.
+    let matched: Vec<&NameIndexEntry> = hits
+        .iter()
+        .copied()
+        .filter(|hit| {
+            hit.symbol_type.is_some_and(is_type_scope)
+                && specifier_package(spelling, &hit.qualified_name).is_some_and(|stated| {
+                    !stated.is_empty() && hit.package.as_deref() == Some(stated)
+                })
+        })
+        .collect();
+    if let [hit] = matched.as_slice() {
+        return Ok(JavaInheritanceMatch::Resolved(Resolution {
+            ref_id: stored.id,
+            target_id: hit.entity_id.clone(),
+            provenance: EdgeProvenance::QualifiedNameMatch,
+        }));
     }
     Ok(JavaInheritanceMatch::Blocked)
 }
@@ -1960,102 +2012,201 @@ fn java_inheritance_type_spellings(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Unified Java static-member accessibility check shared between Phase 1
-/// (`resolve_java_import`) and Phase 3 (`resolve_java_static_call_import_bound`).
-///
-/// Methods (`SymbolType::Function`) must be `static` and accessible from
-/// `importing_file_id`:
-/// - `Public`: accessible everywhere.
-/// - `Private`: accessible only within the same file.
-/// - `Internal` (package-private): accessible on interfaces (implicitly public)
-///   or within the same package.
-/// - `Protected`: accessible within the same package, or across packages only
-///   when `allow_cross_package_protected` confirms subclass access.
-fn java_static_member_accessible(
+/// Outcome of Java's package/file/modifier accessibility rules before checking
+/// cross-package `protected` inheritance ancestry.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum JavaMethodAccess {
+    Allowed,
+    Denied,
+    CrossPackageProtected,
+}
+
+/// Shared Java method accessibility core used by Phase 1 (`resolve_java_import`)
+/// and Phase 3 (`java_method_accessible`):
+/// - Non-methods pass through (`Allowed`).
+/// - `require_static` rejects instance methods.
+/// - `Private`: allowed only within the same top-level class (`same_top_level`).
+/// - `Internal` (package-private): allowed in the same package or on interfaces
+///   (whose static methods are implicitly public).
+/// - `Protected`: allowed in the same package; cross-package requires subclass
+///   verification (`CrossPackageProtected`).
+/// - `Public` (or missing legacy modifier): allowed.
+fn java_base_method_access(
     snapshot: &ResolutionSnapshot,
-    importing_file_id: u32,
+    caller_file_id: u32,
+    same_top_level: bool,
     hit: &NameIndexEntry,
-    allow_cross_package_protected: bool,
-) -> bool {
+    require_static: bool,
+) -> JavaMethodAccess {
     if hit.symbol_type != Some(SymbolType::Function) {
-        return true;
+        return JavaMethodAccess::Allowed;
     }
-    if !hit.is_static {
-        return false;
+    if require_static && !hit.is_static {
+        return JavaMethodAccess::Denied;
     }
-    if hit.file_id == importing_file_id {
-        return true;
-    }
-    let same_package = snapshot.file_package(importing_file_id) == hit.package.as_deref();
+    let same_package = hit.file_id == caller_file_id
+        || snapshot.file_package(caller_file_id) == hit.package.as_deref();
     match hit.java_visibility {
-        Some(Visibility::Private) => false,
-        Some(Visibility::Internal) => {
-            // Interface static methods are implicitly public in Java even
-            // without an explicit `public` modifier.
-            same_package || java_declaring_type_is_interface(snapshot, hit)
+        Some(Visibility::Private) => {
+            if same_top_level {
+                JavaMethodAccess::Allowed
+            } else {
+                JavaMethodAccess::Denied
+            }
         }
-        Some(Visibility::Protected) => same_package || allow_cross_package_protected,
-        _ => true,
+        Some(Visibility::Internal) => {
+            if same_package || java_declaring_type_is_interface(snapshot, hit) {
+                JavaMethodAccess::Allowed
+            } else {
+                JavaMethodAccess::Denied
+            }
+        }
+        Some(Visibility::Protected) => {
+            if same_package {
+                JavaMethodAccess::Allowed
+            } else {
+                JavaMethodAccess::CrossPackageProtected
+            }
+        }
+        _ => JavaMethodAccess::Allowed,
     }
 }
 
+/// Whether `stored` and `hit` belong to the same top-level Java class inside
+/// the same file (JLS §6.6.1 `private` accessibility). Sibling top-level
+/// classes in one file cannot access each other's `private` members.
+fn java_same_top_level_class(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hit: &NameIndexEntry,
+) -> bool {
+    if hit.file_id != stored.file_id {
+        return false;
+    }
+    let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
+        return false;
+    };
+    let caller_top = owner.qualified_name.split("::").next();
+    let target_top = hit.qualified_name.split("::").next();
+    caller_top.is_some() && caller_top == target_top
+}
+
 /// Unified Phase-3 accessibility check for a Java method candidate (static
-/// import or scoped member overload), verifying subclass ancestry when a
-/// `protected` method lives in a different package.
-pub(super) fn java_method_accessible(
+/// import or scoped member overload), enforcing JLS §6.6.1 (`private`) and
+/// JLS §6.6.2 (cross-package `protected` static and instance receiver rules).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "needs store, snapshot, ref, candidate, static/receiver context, cache, and signal"
+)]
+fn java_method_accessible(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hit: &NameIndexEntry,
     require_static: bool,
+    receiver_type_id: Option<&str>,
+    caches: &mut RuleCaches,
     signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<bool> {
-    if hit.symbol_type != Some(SymbolType::Function) {
-        return Ok(true);
-    }
-    if require_static && !hit.is_static {
-        return Ok(false);
-    }
-    if hit.file_id == stored.file_id {
-        return Ok(true);
-    }
-    let same_package = snapshot.file_package(stored.file_id) == hit.package.as_deref();
-    match hit.java_visibility {
-        Some(Visibility::Private) => Ok(false),
-        Some(Visibility::Internal) => {
-            Ok(same_package || java_declaring_type_is_interface(snapshot, hit))
-        }
-        Some(Visibility::Protected) => {
-            if same_package {
-                Ok(true)
-            } else {
-                java_caller_extends_declaring_class(store, snapshot, stored, hit, signal)
-            }
-        }
-        _ => Ok(true),
+    let same_top_level = java_same_top_level_class(snapshot, stored, hit);
+    match java_base_method_access(
+        snapshot,
+        stored.file_id,
+        same_top_level,
+        hit,
+        require_static,
+    ) {
+        JavaMethodAccess::Allowed => Ok(true),
+        JavaMethodAccess::Denied => Ok(false),
+        JavaMethodAccess::CrossPackageProtected => java_cross_package_protected_accessible(
+            store,
+            snapshot,
+            stored,
+            hit,
+            receiver_type_id,
+            caches,
+            signal,
+        ),
     }
 }
 
-/// Whether the Java class enclosing `stored` is a proven subclass of the class
-/// declaring `hit`, permitting cross-package access to a `protected static`
-/// member (JLS §6.6.2). Traverses the full finite resolved ancestor graph
-/// without an arbitrary hop cap and honors cancellation.
-fn java_caller_extends_declaring_class(
+/// Verifies JLS §6.6.2 cross-package `protected` member access:
+/// - For `static` members (`hit.is_static`), some enclosing class of the caller
+///   must be a resolved subclass of `hit`'s declaring class.
+/// - For instance members (`!hit.is_static`), some enclosing class `E` of the
+///   caller must be a resolved subclass of `hit`'s declaring class, AND the
+///   receiver's static type (`receiver_type_id`) must be `E` or a resolved
+///   subclass of `E`.
+fn java_cross_package_protected_accessible(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hit: &NameIndexEntry,
+    receiver_type_id: Option<&str>,
+    caches: &mut RuleCaches,
     signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<bool> {
     throw_if_cancelled(signal)?;
     let Some((declaring, _)) = hit.qualified_name.rsplit_once("::") else {
         return Ok(false);
     };
-    let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
+    let Some(declaring_id) = java_type_entity_id(snapshot, hit.file_id, declaring) else {
         return Ok(false);
     };
-    let mut visited = HashSet::new();
-    let mut worklist = Vec::new();
+    let enclosing_ids = java_enclosing_class_ids(snapshot, stored);
+    if enclosing_ids.is_empty() {
+        return Ok(false);
+    }
+    if hit.is_static {
+        for class_id in &enclosing_ids {
+            let ancestors = caches.java_ancestors(store, class_id, signal)?;
+            if ancestors.contains(declaring_id) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let Some(receiver_id) = receiver_type_id else {
+        return Ok(false);
+    };
+    let receiver_ancestors = caches.java_ancestors(store, receiver_id, signal)?;
+    for class_id in &enclosing_ids {
+        let caller_ancestors = caches.java_ancestors(store, class_id, signal)?;
+        if caller_ancestors.contains(declaring_id)
+            && (receiver_id == class_id || receiver_ancestors.contains(class_id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn java_type_entity_id<'s>(
+    snapshot: &'s ResolutionSnapshot,
+    file_id: u32,
+    qualified_name: &str,
+) -> Option<&'s str> {
+    let tail = qualified_name.rsplit("::").next().unwrap_or(qualified_name);
+    let mut matches = snapshot
+        .lookup_candidates(tail)?
+        .iter()
+        .filter(|candidate| {
+            candidate.file_id == file_id
+                && candidate.qualified_name == qualified_name
+                && candidate.symbol_type.is_some_and(is_type_scope)
+        });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.entity_id.as_str())
+}
+
+fn java_enclosing_class_ids(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+) -> Vec<String> {
+    let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
     let mut scope = owner
         .qualified_name
         .rsplit_once("::")
@@ -2066,9 +2217,9 @@ fn java_caller_extends_declaring_class(
             if candidate.file_id == stored.file_id
                 && candidate.qualified_name == scope
                 && candidate.symbol_type.is_some_and(is_type_scope)
-                && visited.insert(candidate.entity_id.clone())
+                && !ids.contains(&candidate.entity_id)
             {
-                worklist.push(candidate.entity_id.clone());
+                ids.push(candidate.entity_id.clone());
             }
         }
         let Some((parent, _)) = scope.rsplit_once("::") else {
@@ -2076,24 +2227,7 @@ fn java_caller_extends_declaring_class(
         };
         scope = parent;
     }
-    while let Some(class_id) = worklist.pop() {
-        throw_if_cancelled(signal)?;
-        // Follow only resolved inheritance edges so an unresolved external
-        // base (`extends external.A`) never spoofs `p.A`.
-        let (resolved, _pending) = store.inheritance_bases(&class_id)?;
-        for base_id in resolved {
-            if !visited.insert(base_id.clone()) {
-                continue;
-            }
-            if entry_by_id(snapshot, &base_id).is_some_and(|entry| {
-                entry.file_id == hit.file_id && entry.qualified_name == declaring
-            }) {
-                return Ok(true);
-            }
-            worklist.push(base_id);
-        }
-    }
-    Ok(false)
+    ids
 }
 
 fn java_declaring_type_is_interface(snapshot: &ResolutionSnapshot, hit: &NameIndexEntry) -> bool {
@@ -2112,8 +2246,13 @@ fn java_declaring_type_is_interface(snapshot: &ResolutionSnapshot, hit: &NameInd
 
 /// Resolves a bare Java call through explicit single-member `import static`
 /// declarations and resolved entity imports while enforcing static/visibility
-/// checks and varargs-aware arity matching. On-demand wildcards stay pending
-/// and unresolved external imports never prematurely defer unrelated rules.
+/// checks and varargs-aware arity matching. Filters to imported candidates
+/// before checking accessibility so unimported names never trigger ancestor
+/// queries.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries store, snapshot, ref, candidates, import scopes, cache, and signal"
+)]
 fn resolve_java_static_call_import_bound(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -2121,6 +2260,7 @@ fn resolve_java_static_call_import_bound(
     hits: &[&NameIndexEntry],
     imported_entities: &[String],
     imports: &[ImportReference],
+    caches: &mut RuleCaches,
     signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<Option<Resolution>> {
     let call_arity = stored
@@ -2135,17 +2275,11 @@ fn resolve_java_static_call_import_bound(
                 && java_specifier_ends_with_name(&import.specifier, &stored.name_tail)
         })
         .collect();
-    let mut accessible = Vec::with_capacity(hits.len());
-    for hit in hits {
-        if java_method_accessible(store, snapshot, stored, hit, true, signal)? {
-            accessible.push(*hit);
-        }
-    }
-    let scoped: Vec<&NameIndexEntry> = accessible
+    let imported: Vec<&NameIndexEntry> = hits
         .iter()
         .copied()
         .filter(|hit| {
-            (imported_entities
+            imported_entities
                 .iter()
                 .any(|entity| entity == &hit.entity_id)
                 || explicit.iter().any(|import| {
@@ -2154,9 +2288,22 @@ fn resolve_java_static_call_import_bound(
                         &import.specifier,
                         &hit.qualified_name,
                     )
-                }))
-                && compatible_call_arity(call_arity, hit)
+                })
         })
+        .collect();
+    if imported.is_empty() {
+        return Ok(None);
+    }
+    let mut accessible = Vec::with_capacity(imported.len());
+    for hit in imported {
+        if java_method_accessible(store, snapshot, stored, hit, true, None, caches, signal)? {
+            accessible.push(hit);
+        }
+    }
+    let scoped: Vec<&NameIndexEntry> = accessible
+        .iter()
+        .copied()
+        .filter(|hit| compatible_call_arity(call_arity, hit))
         .collect();
     if scoped.is_empty() {
         return Ok(None);
@@ -5547,7 +5694,8 @@ fn resolve_java_import(
         .is_none_or(java_raw_import_is_static);
     let mut matched = hits.iter().filter(|hit| {
         let kind_allowed = if is_static {
-            java_static_member_accessible(snapshot, stored.file_id, hit, false)
+            java_base_method_access(snapshot, stored.file_id, false, hit, true)
+                == JavaMethodAccess::Allowed
         } else {
             hit.symbol_type != Some(SymbolType::Function)
         };
@@ -6291,6 +6439,79 @@ mod member_evidence_tests {
             Some(&cancelled),
         )
         .expect_err("cancelled token must interrupt rust_types::identity");
+        assert_eq!(err.code(), EngineError::CANCELLED);
+    }
+
+    #[test]
+    fn java_ancestors_cache_avoids_repeated_queries_and_honors_cancellation() {
+        use super::super::resolution_tests::{index_source, open};
+        use super::{RuleCaches, resolve_pending};
+        use crate::EngineError;
+        use tokio_util::sync::CancellationToken;
+
+        let home = tempfile::tempdir().expect("java ancestors cache workspace");
+        let store = open(home.path());
+        index_source(&store, "p/A.java", "package p;\npublic class A {}\n");
+        index_source(
+            &store,
+            "q/L1.java",
+            "package q;\npublic class L1 extends p.A {}\n",
+        );
+        for level in 2..=8 {
+            let prev = level - 1;
+            index_source(
+                &store,
+                &format!("q/L{level}.java"),
+                &format!("package q;\npublic class L{level} extends L{prev} {{}}\n"),
+            );
+        }
+        let deep = index_source(
+            &store,
+            "q/Deep.java",
+            "package q;\npublic class Deep extends L8 {}\n",
+        );
+        resolve_pending(&store, None, None).expect("resolve inheritance chain");
+
+        let snapshot = store.resolution_snapshot(None).expect("snapshot");
+        let deep_id = snapshot
+            .lookup_candidates("Deep")
+            .expect("Deep candidates")
+            .iter()
+            .find(|hit| hit.file_id == deep.get())
+            .expect("Deep entity")
+            .entity_id
+            .clone();
+        let a_id = snapshot
+            .lookup_candidates("A")
+            .expect("A candidates")
+            .iter()
+            .find(|hit| hit.package.as_deref() == Some("p"))
+            .expect("p.A entity")
+            .entity_id
+            .clone();
+
+        let mut caches = RuleCaches::default();
+        let first = caches
+            .java_ancestors(&store, &deep_id, None)
+            .expect("first ancestor walk");
+        assert!(first.contains(&a_id));
+        let queries_after_first = caches.java_ancestor_queries;
+        assert!(queries_after_first > 0);
+        let second = caches
+            .java_ancestors(&store, &deep_id, None)
+            .expect("cached ancestor walk");
+        assert_eq!(first, second);
+        assert_eq!(
+            caches.java_ancestor_queries, queries_after_first,
+            "repeated ancestor lookup must reuse cache without extra SQLite queries"
+        );
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let mut fresh_caches = RuleCaches::default();
+        let err = fresh_caches
+            .java_ancestors(&store, &deep_id, Some(&cancelled))
+            .expect_err("cancelled token must interrupt java_ancestors");
         assert_eq!(err.code(), EngineError::CANCELLED);
     }
 }

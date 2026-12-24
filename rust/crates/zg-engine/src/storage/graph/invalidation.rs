@@ -160,11 +160,20 @@ impl SqliteGraphStorage {
         if hierarchy_changed && !overflow {
             // `bind_nearest_member` stamps every hierarchy-bound member call
             // `file_scoped`. Kotlin also reads the hierarchy for implicit
-            // receivers, so its unqualified calls must rejoin the sweep.
+            // receivers, and Java calls consult inheritance for implicit
+            // receivers, cross-package `protected` static imports
+            // (`import_bound`), and fallback arity binding (`arity_bound`).
             requeued += tx.execute(
                 "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
                  WHERE status = 'resolved' AND provenance = 'file_scoped'
-                   AND (receiver_name IS NOT NULL OR (language = 'kotlin' AND kind = 'calls'))",
+                   AND (receiver_name IS NOT NULL OR (language IN ('kotlin', 'java') AND kind = 'calls'))",
+                [],
+            )?;
+            requeued += tx.execute(
+                "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
+                 WHERE status IN ('resolved', 'failed') AND reference_name IS NOT NULL
+                   AND language = 'java' AND kind = 'calls'
+                   AND provenance IN ('import_bound', 'arity_bound')",
                 [],
             )?;
         }
