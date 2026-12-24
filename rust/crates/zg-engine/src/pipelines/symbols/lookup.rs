@@ -3,7 +3,7 @@ use super::{rust_modules::RustModules, storage::SymbolStorage};
 use crate::{
     EngineError, EngineResult,
     api::symbols::SymbolDefinition,
-    domain::{CodeMetadata, EntityId, EntityMetadata, FileRecord, Language, Range},
+    domain::{CodeMetadata, EntityId, EntityMetadata, FileRecord, Language, Range, SymbolType},
     pipelines::indexed_search::path_filter::resolve_glob_filter,
     storage::{
         ReadView,
@@ -181,4 +181,38 @@ pub(crate) fn describe_symbol(
         start_line: range.start_line(),
         end_line: range.end_line(),
     })
+}
+
+// Only fall back from Type::method to a namespace-qualified C++ function.
+// Absolute queries and explicit namespace paths must match in full.
+pub(crate) fn matches_relative_cpp(code: &CodeMetadata, symbol: &str) -> bool {
+    let symbol = symbol.trim();
+    let Some((owner, name)) = symbol.split_once("::").or_else(|| symbol.split_once('.')) else {
+        return false;
+    };
+    code.language == Some(Language::Cpp)
+        && code.symbol_type == Some(SymbolType::Function)
+        && !owner.is_empty()
+        && code.symbol_name.as_deref() == Some(name)
+        && code
+            .scope
+            .as_deref()
+            .and_then(|s| s.rsplit_once("::"))
+            .is_some_and(|(_, last)| last == owner)
+}
+
+pub(crate) fn matches_scope(code: &CodeMetadata, scope: &str) -> bool {
+    let lexical = lexical_scope(code);
+    if lexical == scope {
+        return true;
+    }
+    let Some(package) = code.package.as_deref().filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let package = package.replace('.', "::");
+    if lexical.is_empty() {
+        scope == package
+    } else {
+        scope == format!("{package}::{lexical}")
+    }
 }

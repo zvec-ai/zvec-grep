@@ -2,4 +2,5 @@
 
 pub(super) mod lookup;
 pub(super) mod rust_modules;
+pub(super) mod source;
 pub(super) mod storage;
