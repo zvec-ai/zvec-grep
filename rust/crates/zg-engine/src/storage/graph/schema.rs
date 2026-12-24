@@ -238,6 +238,27 @@ CREATE TABLE IF NOT EXISTS zg_resolver_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) STRICT;
+-- Invalidate `sweep_complete` at the SQLite layer so older binaries that write
+-- stale evidence or update `csharp_projects` without knowing about
+-- `sweep_complete` still force a recovery sweep on reopen.
+CREATE TRIGGER IF NOT EXISTS zg_stale_names_invalidates_sweep
+AFTER INSERT ON zg_stale_names
+WHEN EXISTS (SELECT 1 FROM zg_resolver_state WHERE key = 'sweep_complete')
+BEGIN
+    DELETE FROM zg_resolver_state WHERE key = 'sweep_complete';
+END;
+CREATE TRIGGER IF NOT EXISTS zg_resolver_state_invalidates_sweep_insert
+AFTER INSERT ON zg_resolver_state
+WHEN NEW.key = 'csharp_projects'
+BEGIN
+    DELETE FROM zg_resolver_state WHERE key = 'sweep_complete';
+END;
+CREATE TRIGGER IF NOT EXISTS zg_resolver_state_invalidates_sweep_update
+AFTER UPDATE ON zg_resolver_state
+WHEN NEW.key = 'csharp_projects' AND NEW.value <> OLD.value
+BEGIN
+    DELETE FROM zg_resolver_state WHERE key = 'sweep_complete';
+END;
 CREATE TABLE IF NOT EXISTS zg_csharp_dependencies (
     file_id INTEGER NOT NULL,
     name TEXT NOT NULL,

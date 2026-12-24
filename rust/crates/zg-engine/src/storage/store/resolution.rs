@@ -48,7 +48,12 @@ pub(crate) struct ResolutionSnapshot {
     owners: HashMap<String, u32>,
     conditional_entities: HashSet<String>,
     paths: PathIndex,
+    /// File-level module imports (`f{file_id}` targets).
     imports: HashMap<u32, Vec<u32>>,
+    /// Entity-level imports (e.g. Java `import` / `import static`, Rust `use`),
+    /// kept distinct so importing one entity does not expose unrelated siblings
+    /// in the same file.
+    imported_entities: HashMap<u32, Vec<String>>,
 }
 
 impl ResolutionSnapshot {
@@ -131,12 +136,24 @@ impl ResolutionSnapshot {
             .any(|path| path.starts_with(&directory))
     }
 
-    /// Files whose resolved imports one Indexed file points at, deduplicated.
+    /// Files whose resolved file-level module imports one Indexed file points
+    /// at, deduplicated.
     pub(crate) fn imported_file_ids(&self, file_id: u32) -> &[u32] {
         if !self.paths.indexed.contains(&file_id) {
             return &[];
         }
         self.imports.get(&file_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Entity IDs whose resolved entity-level imports one Indexed file names,
+    /// deduplicated.
+    pub(crate) fn imported_entity_ids(&self, file_id: u32) -> &[String] {
+        if !self.paths.indexed.contains(&file_id) {
+            return &[];
+        }
+        self.imported_entities
+            .get(&file_id)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The Indexed file owning one endpoint, or `None` when the endpoint is
@@ -1039,27 +1056,42 @@ fn is_parameter_name(token: &str) -> bool {
         )
 }
 
-/// Files whose modules one file's resolved imports point at, deduplicated:
-/// `f{file_id}` endpoints from import-scoped resolution plus the owning files
-/// of name-unique entity targets. This is the import scope that anchors
-/// bare-name resolution.
+struct ImportScopes {
+    files: HashMap<u32, Vec<u32>>,
+    entities: HashMap<u32, Vec<String>>,
+}
+
+/// File-level (`f{file_id}`) and entity-level resolved imports of each file,
+/// deduplicated. Keeping entity targets separate prevents an entity import
+/// (such as Java `import p.B;` or Rust `use crate::b::Foo;`) from exposing
+/// unrelated definitions in `B`'s file during bare-name resolution.
 fn import_scopes(
     state: &StoreState,
     owners: &HashMap<String, u32>,
     indexed: &HashSet<u32>,
-) -> EngineResult<HashMap<u32, Vec<u32>>> {
-    let mut scopes: HashMap<u32, Vec<u32>> = HashMap::new();
+) -> EngineResult<ImportScopes> {
+    let mut files: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut entities: HashMap<u32, Vec<String>> = HashMap::new();
     for (file_id, target) in graph(state)?.resolved_imports().map_err(graph_error)? {
-        let target = parse_file_endpoint(&target).or_else(|| owners.get(&target).copied());
-        let Some(target) = target.filter(|target| indexed.contains(target)) else {
-            continue;
-        };
-        let targets = scopes.entry(file_id).or_default();
-        if !targets.contains(&target) {
-            targets.push(target);
+        if let Some(target_file) = parse_file_endpoint(&target) {
+            if !indexed.contains(&target_file) {
+                continue;
+            }
+            let targets = files.entry(file_id).or_default();
+            if !targets.contains(&target_file) {
+                targets.push(target_file);
+            }
+        } else if owners
+            .get(&target)
+            .is_some_and(|owner_file| indexed.contains(owner_file))
+        {
+            let targets = entities.entry(file_id).or_default();
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
         }
     }
-    Ok(scopes)
+    Ok(ImportScopes { files, entities })
 }
 
 impl IndexStore {
@@ -1085,7 +1117,7 @@ impl IndexStore {
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
-            let imports = import_scopes(state, &symbols.owners, &paths.indexed)?;
+            let scopes = import_scopes(state, &symbols.owners, &paths.indexed)?;
             Ok(ResolutionSnapshot {
                 names: symbols.names,
                 hidden_names,
@@ -1093,22 +1125,25 @@ impl IndexStore {
                 owners: symbols.owners,
                 conditional_entities: symbols.conditional_entities,
                 paths,
-                imports,
+                imports: scopes.files,
+                imported_entities: scopes.entities,
             })
         })
     }
 
-    /// Refreshes `snapshot.imports` from committed `resolved` import edges
-    /// without re-reading canonical symbols from zvec. Called after Phase 1
-    /// resolves pending `imports` so Phase 2 (inheritance) and Phase 3 (calls)
-    /// observe newly bound file and entity import scopes in the same sweep.
+    /// Refreshes `snapshot.imports` and `snapshot.imported_entities` from
+    /// committed `resolved` import edges without re-reading canonical symbols
+    /// from zvec. Called after Phase 1 resolves pending `imports` so Phase 2
+    /// (inheritance) and Phase 3 (calls) observe newly bound file and entity
+    /// import scopes in the same sweep.
     pub(crate) fn refresh_snapshot_imports(
         &self,
         snapshot: &mut ResolutionSnapshot,
     ) -> EngineResult<()> {
-        let imports =
+        let scopes =
             self.read(|state| import_scopes(state, &snapshot.owners, &snapshot.paths.indexed))?;
-        snapshot.imports = imports;
+        snapshot.imports = scopes.files;
+        snapshot.imported_entities = scopes.entities;
         Ok(())
     }
 

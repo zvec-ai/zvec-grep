@@ -38,9 +38,15 @@ pub(super) fn identity(
     scope: &str,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<(u32, String)> {
-    identity_inner(store, snapshot, file, scope, caches, 8)
+    let mut visiting = HashSet::new();
+    let (resolved, _) = identity_inner(store, snapshot, file, scope, caches, 8, &mut visiting)?;
+    Ok(resolved)
 }
 
+/// Resolves a Rust type identity along reexport chains, returning `(identity,
+/// complete)`. Only complete resolutions (neither truncated by `remaining == 0`
+/// nor interrupted by an active cycle) are persisted in `identities` so a deep
+/// caller cannot poison the cache for shallower direct references.
 fn identity_inner(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -48,32 +54,46 @@ fn identity_inner(
     scope: &str,
     caches: &mut RuleCaches,
     remaining: usize,
-) -> crate::EngineResult<(u32, String)> {
+    visiting: &mut HashSet<(u32, String)>,
+) -> crate::EngineResult<((u32, String), bool)> {
     let key = (file, scope.to_owned());
     if let Some(identity) = caches.rust_types.identities.get(&key) {
-        return Ok(identity.clone());
+        return Ok((identity.clone(), true));
     }
-    // Seed the local identity to bound cycles in reexports. Keep arguments:
-    // dropping them would conflate concrete specialized impls.
-    caches
-        .rust_types
-        .identities
-        .insert(key.clone(), key.clone());
-    if remaining == 0 {
-        return Ok(key);
+    if remaining == 0 || !visiting.insert(key.clone()) {
+        return Ok((key, false));
     }
+    let resolved = resolve_identity_body(store, snapshot, &key, caches, remaining, visiting);
+    visiting.remove(&key);
+    let (result, complete) = resolved?;
+    if complete {
+        caches.rust_types.identities.insert(key, result.clone());
+    }
+    Ok((result, complete))
+}
+
+fn resolve_identity_body(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    key: &(u32, String),
+    caches: &mut RuleCaches,
+    remaining: usize,
+    visiting: &mut HashSet<(u32, String)>,
+) -> crate::EngineResult<((u32, String), bool)> {
+    let file = key.0;
+    let scope = key.1.as_str();
     let (name, arguments) = scope.find('<').map_or((scope, ""), |at| scope.split_at(at));
     let imports = imports(store, file, caches)?;
     let path = match imports.named.get(name) {
         Some(Some(path)) => Some(path.as_str()),
-        Some(None) => return Ok(key),
+        Some(None) => return Ok((key.clone(), true)),
         None if imports.globs.is_empty() || declares_type(store, snapshot, file, name)? => {
-            return Ok(key);
+            return Ok((key.clone(), true));
         }
         None => None,
     };
     let Some(source) = snapshot.file_path(file) else {
-        return Ok(key);
+        return Ok((key.clone(), true));
     };
     let context = caches
         .rust_types
@@ -89,21 +109,20 @@ fn identity_inner(
         })
         .clone();
     let Some(path) = path else {
-        let result = glob_identity(
+        let (target, complete) = glob_identity(
             store,
             snapshot,
-            &key,
+            key,
             &context,
             &imports.globs,
             caches,
             remaining,
-        )?
-        .unwrap_or_else(|| key.clone());
-        caches.rust_types.identities.insert(key, result.clone());
-        return Ok(result);
+            visiting,
+        )?;
+        return Ok((target.unwrap_or_else(|| key.clone()), complete));
     };
     let Some((module, original)) = path.rsplit_once("::") else {
-        return Ok(key);
+        return Ok((key.clone(), true));
     };
     let mut targets = context.files(snapshot, file, module);
     if targets.len() > 1 {
@@ -121,7 +140,7 @@ fn identity_inner(
                 })
         });
     }
-    let result = if targets.len() == 1 {
+    if targets.len() == 1 {
         identity_inner(
             store,
             snapshot,
@@ -129,12 +148,11 @@ fn identity_inner(
             &format!("{original}{arguments}"),
             caches,
             remaining - 1,
-        )?
+            visiting,
+        )
     } else {
-        key.clone()
-    };
-    caches.rust_types.identities.insert(key, result.clone());
-    Ok(result)
+        Ok((key.clone(), true))
+    }
 }
 
 /// An impl block is indexed as a class too, but does not declare a local type
@@ -178,6 +196,7 @@ fn declares_type(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn glob_identity(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -186,17 +205,19 @@ fn glob_identity(
     globs: &[String],
     caches: &mut RuleCaches,
     remaining: usize,
-) -> crate::EngineResult<Option<(u32, String)>> {
+    visiting: &mut HashSet<(u32, String)>,
+) -> crate::EngineResult<(Option<(u32, String)>, bool)> {
     let name = key.1.split('<').next().unwrap_or(&key.1);
     let Some(candidates) = snapshot.lookup_candidates(name) else {
-        return Ok(None);
+        return Ok((None, true));
     };
     let mut target = None;
+    let mut all_complete = true;
     for module in globs {
         let files = context.files(snapshot, key.0, module);
         if files.is_empty() {
             // An unindexed glob could introduce another same-named type.
-            return Ok(None);
+            return Ok((None, true));
         }
         for file in files {
             if !candidates.iter().any(|hit| {
@@ -206,17 +227,26 @@ fn glob_identity(
             }) {
                 continue;
             }
-            let identity = identity_inner(store, snapshot, file, &key.1, caches, remaining - 1)?;
+            let (identity, complete) = identity_inner(
+                store,
+                snapshot,
+                file,
+                &key.1,
+                caches,
+                remaining - 1,
+                visiting,
+            )?;
+            all_complete &= complete;
             if target
                 .as_ref()
                 .is_some_and(|previous| previous != &identity)
             {
-                return Ok(None);
+                return Ok((None, all_complete));
             }
             target = Some(identity);
         }
     }
-    Ok(target)
+    Ok((target, all_complete))
 }
 
 fn imports(

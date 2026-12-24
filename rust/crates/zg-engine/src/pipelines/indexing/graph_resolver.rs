@@ -1649,9 +1649,20 @@ fn resolve_import_bound(
             .insert(snapshot.imported_file_ids(stored.file_id).to_vec())
             .clone(),
     };
+    let imported_entities = snapshot.imported_entity_ids(stored.file_id);
+    let call_arity = (reference.ref_kind == GraphEdgeKind::Calls
+        && matches!(stored.language.as_str(), "java" | "rust"))
+    .then(|| reference.arity.and_then(|arity| u32::try_from(arity).ok()))
+    .flatten();
     let scoped: Vec<&NameIndexEntry> = hits
         .iter()
-        .filter(|hit| modules.contains(&hit.file_id))
+        .filter(|hit| {
+            (modules.contains(&hit.file_id)
+                || imported_entities
+                    .iter()
+                    .any(|entity| entity == &hit.entity_id))
+                && compatible_arity(call_arity, hit.arity)
+        })
         .copied()
         .collect();
     if let [hit] = scoped.as_slice() {
@@ -2142,8 +2153,14 @@ fn hits_reach_an_imported_module(
     caches: &mut RuleCaches,
 ) -> bool {
     let modules = imported_modules(snapshot, stored.file_id, caches);
-    hits.iter()
-        .any(|hit| hit.file_id == stored.file_id || modules.contains(&hit.file_id))
+    let imported_entities = snapshot.imported_entity_ids(stored.file_id);
+    hits.iter().any(|hit| {
+        hit.file_id == stored.file_id
+            || modules.contains(&hit.file_id)
+            || imported_entities
+                .iter()
+                .any(|entity| entity == &hit.entity_id)
+    })
 }
 
 /// Imports of one file, read once per sweep.

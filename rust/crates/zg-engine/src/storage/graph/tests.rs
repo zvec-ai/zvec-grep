@@ -2174,17 +2174,32 @@ fn sweep_completion_watermark_detects_older_binary_writes_and_zero_requeue_updat
     );
 
     // Re-marking and then simulating an older binary leaving stale-name rows
-    // that requeue 0 resolved edges must still invalidate `sweep_complete`.
+    // (e.g. deleting a 0-edge candidate file) and consuming them before cancel
+    // must still leave `sweep_complete` cleared via SQLite trigger.
     db.mark_sweep_complete().expect("mark before stale");
+    raw.execute("INSERT INTO zg_stale_names (kind, name) VALUES (1, '')", [])
+        .expect("legacy stale path");
+    raw.execute("DELETE FROM zg_stale_names", [])
+        .expect("legacy consume stale before cancel");
+    assert!(
+        !db.has_completed_sweep()
+            .expect("cleared by trigger on stale insert"),
+        "older-binary stale insert must clear sweep_complete even after stale rows are consumed"
+    );
+
+    // Simulating an older binary updating `csharp_projects` directly (with 0
+    // edge changes) must also invalidate `sweep_complete` via SQLite trigger.
+    db.mark_sweep_complete().expect("mark before legacy csproj");
     raw.execute(
-        "INSERT INTO zg_stale_names (kind, name) VALUES (0, 'brand_new_symbol')",
+        "INSERT INTO zg_resolver_state (key, value) VALUES ('csharp_projects', '{\"App\":\"v3\"}')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [],
     )
-    .expect("legacy stale name");
-    assert_eq!(db.requeue_stale_resolutions().expect("requeue"), 0);
+    .expect("legacy csproj update");
     assert!(
-        !db.has_completed_sweep().expect("cleared on stale consume"),
-        "consuming non-empty stale evidence must invalidate sweep_complete"
+        !db.has_completed_sweep()
+            .expect("cleared by trigger on csproj update"),
+        "older-binary csharp_projects update must invalidate sweep_complete"
     );
 }
 

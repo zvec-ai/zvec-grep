@@ -2576,3 +2576,91 @@ fn needs_resolution_sweep_detects_out_of_band_ts_go_and_rust_config_changes() {
     assert_eq!(call_target_files(&rs_store, &rs_owner), vec![sub_helper]);
     assert!(!needs_resolution_sweep(&rs_store, Some(rs_root.path()), None).expect("rs resettled"));
 }
+
+#[test]
+fn entity_imports_do_not_expose_unrelated_file_siblings_in_java_or_rust() {
+    // 1. Java: importing `p.B` must not expose `B.work(int)` for bare `work()`.
+    let java_home = tempfile::tempdir().expect("java workspace");
+    let java_store = open(java_home.path());
+    let class_a = index_source(
+        &java_store,
+        "p/A.java",
+        "package p;\npublic class A {\n  public static void work() {}\n  public static void work(int x, int y) {}\n}\n",
+    );
+    index_source(
+        &java_store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work(int x) {}\n}\n",
+    );
+    let app = index_source(
+        &java_store,
+        "p/App.java",
+        "package p;\nimport p.B;\nimport static p.A.work;\nclass App {\n  B b;\n  void run() { work(); }\n}\n",
+    );
+    let java_owner = pending_call_owner(&java_store, app, "work");
+    resolve_pending(&java_store, None, None).expect("java sweep");
+    assert_eq!(
+        call_target_files(&java_store, &java_owner),
+        vec![class_a],
+        "importing unrelated class p.B must not hijack bare work() to B.work(int)"
+    );
+
+    // 2. Rust: importing `crate::b::Foo` must not expose `b::perform(i32)` for bare `perform()`.
+    let rs_home = tempfile::tempdir().expect("rust workspace");
+    let rs_store = open(rs_home.path());
+    let mod_a = index_source(&rs_store, "src/a.rs", "pub fn perform() {}\n");
+    index_source(
+        &rs_store,
+        "src/b.rs",
+        "pub struct Foo;\npub fn perform(_x: i32) {}\n",
+    );
+    let caller = index_source(
+        &rs_store,
+        "src/main.rs",
+        "use crate::a::perform;\nuse crate::b::Foo;\nfn run(_f: Foo) { perform(); }\n",
+    );
+    let rs_owner = pending_call_owner(&rs_store, caller, "perform");
+    resolve_pending(&rs_store, None, None).expect("rust sweep");
+    assert_eq!(
+        call_target_files(&rs_store, &rs_owner),
+        vec![mod_a],
+        "importing unrelated crate::b::Foo must not hijack bare perform() to b::perform(i32)"
+    );
+}
+
+#[test]
+fn rust_deep_reexport_chain_does_not_poison_cache_for_direct_reexports() {
+    let home = tempfile::tempdir().expect("rust chain workspace");
+    let store = open(home.path());
+    // Index `a` BEFORE `z` so `a`'s call row has a smaller edge id and runs
+    // first in Phase 3, hitting `z` with remaining == 0.
+    index_source(
+        &store,
+        "src/a.rs",
+        "pub use crate::d::Worker;\nimpl Worker { pub fn local(&self) {} pub fn start(&self) { self.local(); } }\n",
+    );
+    index_source(&store, "src/d.rs", "pub use crate::e::Worker;\n");
+    index_source(&store, "src/e.rs", "pub use crate::f::Worker;\n");
+    index_source(&store, "src/f.rs", "pub use crate::g::Worker;\n");
+    index_source(&store, "src/g.rs", "pub use crate::h::Worker;\n");
+    index_source(&store, "src/h.rs", "pub use crate::i::Worker;\n");
+    index_source(&store, "src/i.rs", "pub use crate::j::Worker;\n");
+    index_source(&store, "src/j.rs", "pub use crate::z::Worker;\n");
+    let helper = index_source(
+        &store,
+        "src/helper.rs",
+        "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+    );
+    let direct = index_source(
+        &store,
+        "src/z.rs",
+        "pub use crate::helper::Worker;\nimpl Worker { pub fn call(&self) { self.run(); } }\n",
+    );
+    let owner = pending_call_owner(&store, direct, "run");
+    resolve_pending(&store, None, None).expect("single sweep");
+    assert_eq!(
+        call_target_files(&store, &owner),
+        vec![helper],
+        "depth-truncated walk from `a` must not cache incomplete identity for `z`"
+    );
+}
