@@ -29,6 +29,7 @@
 //! buffers into in-file resolved edges and pending references.
 
 mod collector;
+pub(super) use collector::{java_type_name, shadowing_names_in_python};
 mod partition;
 mod preprocessor;
 mod vocabulary;

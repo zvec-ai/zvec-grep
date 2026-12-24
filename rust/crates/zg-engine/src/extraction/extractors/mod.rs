@@ -42,13 +42,15 @@ pub(crate) fn extract_text(
             graph: None,
         }
     };
+    validate_content(source.text, &output)?;
+    Ok(output)
+}
+
+fn validate_content(text: &str, output: &ExtractionOutput) -> Result<(), EngineError> {
     for entity in &output.fragments {
         if let Range::Text(range) = &entity.source_range {
-            let original = crate::utils::slice_text(
-                source.text,
-                range.start_byte_offset(),
-                range.end_byte_offset(),
-            )?;
+            let original =
+                crate::utils::slice_text(text, range.start_byte_offset(), range.end_byte_offset())?;
             if !matches!(&entity.content, Content::Text(content) | Content::Code(content) if content == original)
             {
                 return Err(EngineError::internal(
@@ -57,7 +59,7 @@ pub(crate) fn extract_text(
             }
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 pub(super) fn is_code_source(formats: &[FileFormat]) -> bool {

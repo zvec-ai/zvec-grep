@@ -268,7 +268,14 @@ pub(super) fn link_headers(
     Ok(())
 }
 
-fn compatible_arity(code: &CodeMetadata, actual: Option<usize>) -> bool {
+fn compatible_arity(file: &File, ordinal: usize, def: &Definition, actual: Option<usize>) -> bool {
+    if let Some(range) = file.facts.arities.get(&ordinal) {
+        return range
+            .as_ref()
+            .zip(actual)
+            .is_some_and(|(range, n)| range.contains(&n));
+    }
+    let code = &def.code;
     let mut expected = code.arity;
     // The syntax tree counts the C sentinel (void) as a parameter.
     if matches!(code.language, Some(Language::C | Language::Cpp))
@@ -296,6 +303,16 @@ fn unresolved_call(query: &Query, file: &File, name: &str, line: usize) -> bool 
         || (query.scan.incomplete && file.imports.iter().any(|i| i.line <= line))
 }
 
+fn python_rebound(file: &File, def: &Definition) -> bool {
+    if def.code.language != Some(Language::Python) || !scope(&def.code).is_empty() {
+        return false;
+    }
+    def.code
+        .symbol_name
+        .as_deref()
+        .is_some_and(|name| file.facts.python_rebound(name, def.symbol.start_line))
+}
+
 pub(super) fn local(query: &Query, file: &File, edge: &ResolvedNameEdge) -> bool {
     let (Some(owner), Some(target)) = (
         &file.definitions[edge.source_index],
@@ -303,9 +320,23 @@ pub(super) fn local(query: &Query, file: &File, edge: &ResolvedNameEdge) -> bool
     ) else {
         return false;
     };
+    if python_rebound(file, target)
+        || (matches!(
+            owner.code.language,
+            Some(
+                Language::C
+                    | Language::Cpp
+                    | Language::Java
+                    | Language::Python
+                    | Language::TypeScript
+            )
+        ) && !compatible_arity(file, edge.target_index, target, edge.arity)
+            && !file.facts.keyword_calls.contains(&(edge.line, edge.column)))
+    {
+        return false;
+    }
     if matches!(owner.code.language, Some(Language::C | Language::Cpp))
-        && (!compatible_arity(&target.code, edge.arity)
-            || unresolved_call(query, file, &edge.ref_name, edge.line)
+        && (unresolved_call(query, file, &edge.ref_name, edge.line)
             || macro_definition(file, owner)
             || macro_definition(file, target)
             || conditional(file, target.symbol.start_line))
@@ -370,6 +401,17 @@ fn typed_receiver<'a>(file: &'a File, call: &PendingNameRef, name: &str) -> Opti
     .as_deref()
 }
 
+fn unrelated_scope(file: &File, import: usize, line: usize) -> bool {
+    file.definitions.iter().flatten().any(|def| {
+        let lines = def.symbol.start_line..=def.symbol.end_line;
+        matches!(
+            def.code.symbol_type,
+            Some(SymbolType::Function | SymbolType::Class)
+        ) && lines.contains(&import)
+            && !lines.contains(&line)
+    })
+}
+
 fn module_path(file: &File, lang: Language, call: &PendingNameRef) -> Option<String> {
     let receiver = call.receiver_name.as_deref();
     let local = receiver.unwrap_or(&call.ref_name);
@@ -384,14 +426,7 @@ fn module_path(file: &File, lang: Language, call: &PendingNameRef) -> Option<Str
         && file.imports.iter().any(|import| {
             import.column != 0
                 && binds_local(import.raw_text.as_deref().unwrap_or_default())
-                && !file.definitions.iter().flatten().any(|def| {
-                    let lines = def.symbol.start_line..=def.symbol.end_line;
-                    matches!(
-                        def.code.symbol_type,
-                        Some(SymbolType::Function | SymbolType::Class)
-                    ) && lines.contains(&import.line)
-                        && !lines.contains(&call.line)
-                })
+                && !unrelated_scope(file, import.line, call.line)
         })
     {
         return None;
@@ -409,17 +444,27 @@ fn module_path(file: &File, lang: Language, call: &PendingNameRef) -> Option<Str
         {
             return false;
         }
-        if lang != Language::Python
-            && !namespace
-            && (!raw.contains('{') || raw.starts_with("import type "))
-        {
-            return false;
+        if lang != Language::Python && !namespace {
+            // A default import can share a statement with named imports.
+            let Some((_, named)) = raw.split_once('{') else {
+                return false;
+            };
+            return receiver.is_none()
+                && !raw.starts_with("import type ")
+                && (named.split_once('}').is_some_and(|(names, _)| {
+                    names.split(',').any(|entry| entry.trim() == local)
+                }) || ts_alias_pairs(raw)
+                    .iter()
+                    .any(|(alias, original)| alias == local && original.is_some()));
         }
         receiver.is_some() == namespace && binds_local(raw)
     }))?;
     let path = &import.ref_name;
     let parent = file.path.parent()?.to_str()?.replace('\\', "/");
     if lang == Language::Python {
+        if file.facts.python_rebound(local, import.line) {
+            return None;
+        }
         if path.starts_with('.') {
             python_relative_base(&parent, path)
         } else {
@@ -509,6 +554,56 @@ fn cpp_binding(query: &Query, file: &File, call: &PendingNameRef) -> Option<Bind
     Some(Binding::External(owner.to_owned(), declaration?))
 }
 
+fn java_binding(
+    query: &Query,
+    file: &File,
+    owner: &Definition,
+    call: &PendingNameRef,
+    name: &str,
+) -> Option<Binding> {
+    let recv = call.receiver_name.as_deref().unwrap_or_default();
+    let class = if let Some(local) = typed_receiver(file, call, recv) {
+        local
+    } else if let Some(field) = file
+        .facts
+        .java_fields
+        .get(scope(&owner.code))
+        .and_then(|fields| fields.get(recv))
+    {
+        field.as_deref()?
+    } else {
+        recv
+    };
+    if class.is_empty() {
+        if let Some(import) = exactly_one(file.imports.iter().filter(|i| {
+            i.raw_text
+                .as_deref()
+                .is_some_and(|s| s.starts_with("import static "))
+                && i.ref_name.rsplit('.').next() == Some(name)
+        })) {
+            let (package, owner) = import.ref_name.rsplit_once('.')?.0.rsplit_once('.')?;
+            return Some(Binding::Java(package.into(), owner.into()));
+        }
+        return Some(Binding::File(
+            file.path.clone(),
+            scope(&owner.code).to_owned(),
+        ));
+    }
+    if query.scan.incomplete {
+        return None;
+    }
+    let mut packages = file
+        .imports
+        .iter()
+        .filter_map(|i| i.ref_name.rsplit_once('.'))
+        .filter_map(|(p, c)| (c == class).then_some(p));
+    let package = packages.next().or(owner.code.package.as_deref())?;
+    if packages.next().is_some() {
+        return None;
+    }
+    Some(Binding::Java(package.into(), class.into()))
+}
+
 fn binding(
     query: &Query,
     file: &File,
@@ -582,35 +677,7 @@ fn binding(
     }
     match lang {
         Language::Rust => rust_binding(query, file, call, name),
-        Language::Java => {
-            let recv = receiver.unwrap_or_default();
-            let class = typed_receiver(file, call, recv).unwrap_or(recv);
-            if class.is_empty() {
-                if let Some(import) = exactly_one(file.imports.iter().filter(|i| {
-                    i.raw_text
-                        .as_deref()
-                        .is_some_and(|s| s.starts_with("import static "))
-                        && i.ref_name.rsplit('.').next() == Some(name)
-                })) {
-                    let (package, owner) = import.ref_name.rsplit_once('.')?.0.rsplit_once('.')?;
-                    return Some(Binding::Java(package.into(), owner.into()));
-                }
-                return local(scope(&owner.code));
-            }
-            if query.scan.incomplete {
-                return None;
-            }
-            let mut packages = file
-                .imports
-                .iter()
-                .filter_map(|i| i.ref_name.rsplit_once('.'))
-                .filter_map(|(p, c)| (c == class).then_some(p));
-            let package = packages.next().or(owner.code.package.as_deref())?;
-            if packages.next().is_some() {
-                return None;
-            }
-            Some(Binding::Java(package.into(), class.into()))
-        }
+        Language::Java => java_binding(query, file, owner, call, name),
         Language::Go => go_binding(query, file, call, name),
         Language::C | Language::Cpp => cpp_binding(query, file, call),
         _ => None,
@@ -700,7 +767,26 @@ fn resolve_target(
         {
             continue;
         }
+        // An inherited overload may be a better type match even with the same arity.
+        // Constructors are never inherited.
+        if matches!(proof, Binding::Java(..))
+            && !call
+                .raw_text
+                .as_deref()
+                .is_some_and(|text| text.starts_with("new "))
+            && call.arity != Some(0)
+            && candidate.facts.java_inherits.contains(scope(&def.code))
+        {
+            return None;
+        }
+        if !compatible_arity(candidate, id.ordinal, def, call.arity) {
+            if lang == Language::Java {
+                continue;
+            }
+            return None;
+        }
         if !function(def)
+            || python_rebound(candidate, def)
             || macro_definition(candidate, def)
             || conditional(candidate, def.symbol.start_line)
             || found.is_some()
@@ -715,8 +801,7 @@ fn resolve_target(
         }
         found = Some(id);
     }
-    let target = found?;
-    compatible_arity(&query.def(target).code, call.arity).then_some(target)
+    found
 }
 
 fn rust_binding(query: &Query, file: &File, call: &PendingNameRef, name: &str) -> Option<Binding> {

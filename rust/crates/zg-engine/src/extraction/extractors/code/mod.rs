@@ -1,9 +1,11 @@
 mod adapter;
+mod call_facts;
 mod csharp_preprocessor;
 pub(in crate::extraction) mod graph;
 mod outline;
 mod rust_modules;
 
+pub(crate) use call_facts::CallFacts;
 pub(crate) use outline::code_outline;
 pub(crate) use rust_modules::rust_file_modules;
 
@@ -61,11 +63,7 @@ pub(super) fn extract(
     options: ChunkOptions,
     collect_graph: bool,
 ) -> Result<ExtractionOutput, EngineError> {
-    let jsx = source
-        .relative_path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("tsx"));
-    extract_code(source, options, jsx, collect_graph).map(|mut output| {
+    extract_code(source, options, is_tsx(source), collect_graph, None).map(|mut output| {
         for entity in &mut output.fragments {
             if let Content::Text(text) = &mut entity.content {
                 entity.content = Content::Code(std::mem::take(text));
@@ -75,11 +73,35 @@ pub(super) fn extract(
     })
 }
 
+fn is_tsx(source: &TextSource) -> bool {
+    source
+        .relative_path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("tsx"))
+}
+
+pub(crate) fn extract_for_calls(
+    source: TextSource<'_>,
+) -> Result<(ExtractionOutput, CallFacts), EngineError> {
+    super::validate_formats(source.formats)?;
+    let mut facts = CallFacts::default();
+    let output = extract_code(
+        &source,
+        ChunkOptions::default(),
+        is_tsx(&source),
+        true,
+        Some(&mut facts),
+    )?;
+    super::validate_content(source.text, &output)?;
+    Ok((output, facts))
+}
+
 fn extract_code(
     source: &TextSource,
     options: ChunkOptions,
     jsx: bool,
     collect_graph: bool,
+    call_facts: Option<&mut CallFacts>,
 ) -> Result<ExtractionOutput, EngineError> {
     if !super::is_code_source(source.formats) {
         return Ok(ExtractionOutput {
@@ -96,10 +118,7 @@ fn extract_code(
     {
         let fragments = extract_script_blocks(source, max_chars, overlap_chars)?;
         return if fragments.is_empty() {
-            Ok(ExtractionOutput {
-                fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
-                graph: None,
-            })
+            Ok(fallback_output(source, max_chars, overlap_chars))
         } else {
             Ok(ExtractionOutput {
                 fragments,
@@ -186,14 +205,25 @@ fn extract_code(
         attach_export_aliases(tree.root_node(), bytes, code_format, &mut entities);
     }
 
-    Ok(assemble_output(
+    let output = assemble_output(
         source,
         &tree,
         &entities,
         graph_context,
         code_format,
         (max_chars, overlap_chars),
-    ))
+    );
+    if let (Some(facts), Some(graph)) = (call_facts, &output.graph) {
+        facts.collect(
+            tree.root_node(),
+            &entities,
+            *adapter,
+            code_format,
+            bytes,
+            &graph.resolved,
+        );
+    }
+    Ok(output)
 }
 
 fn parse_code<'a>(
@@ -1449,6 +1479,7 @@ fn extract_script_blocks(
             // Component scripts are remapped into the wrapper's coordinates
             // and never contribute a graph, so the walk records nothing.
             false,
+            None,
         )?
         .fragments;
         let remapped = remap_script_block_entities(

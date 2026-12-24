@@ -2303,7 +2303,11 @@ fn shadowing_names_in_javascript(node: Node<'_>, source: &[u8], names: &mut Vec<
     }
 }
 
-fn shadowing_names_in_python(node: Node<'_>, source: &[u8], names: &mut Vec<String>) {
+pub(in crate::extraction::extractors::code) fn shadowing_names_in_python(
+    node: Node<'_>,
+    source: &[u8],
+    names: &mut Vec<String>,
+) {
     match node.kind() {
         "import_statement" | "import_from_statement" => {
             // An import binds its alias or the first component of a dotted name.
@@ -3118,7 +3122,10 @@ fn carries_name(kind: &str) -> bool {
 }
 
 /// Generic arguments do not change the declaring Java class of a member.
-fn java_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+pub(in crate::extraction::extractors::code) fn java_type_name(
+    node: Node<'_>,
+    source: &[u8],
+) -> Option<String> {
     // An array has its own members, not its element type's method set.
     if node.kind() == "array_type" {
         return None;

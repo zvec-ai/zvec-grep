@@ -500,6 +500,19 @@ impl LanguageAdapter {
             // the aggregate itself declares no parameters.
             return None;
         }
+        let parameters = self.parameters(node)?;
+        if self.kind == Language::CSharp {
+            return Some(csharp::parameter_count(parameters));
+        }
+        Some(
+            named_children(parameters)
+                .into_iter()
+                .filter(|parameter| !is_receiver_parameter(self.kind, *parameter, source))
+                .count(),
+        )
+    }
+
+    pub(super) fn parameters(self, node: Node<'_>) -> Option<Node<'_>> {
         let target = match self.kind {
             Language::Python => inner_python_definition(node).unwrap_or(node),
             Language::JavaScript | Language::TypeScript => node
@@ -516,21 +529,12 @@ impl LanguageAdapter {
                 .unwrap_or(node),
             _ => node,
         };
-        let parameters = match target.child_by_field_name("parameters") {
-            Some(parameters) => parameters,
+        match target.child_by_field_name("parameters") {
+            Some(parameters) => Some(parameters),
             // C/C++ nest the parameter list inside their function declarator.
             None => find_descendant_by_kind(target, "function_declarator")?
-                .child_by_field_name("parameters")?,
-        };
-        if self.kind == Language::CSharp {
-            return Some(csharp::parameter_count(parameters));
+                .child_by_field_name("parameters"),
         }
-        Some(
-            named_children(parameters)
-                .into_iter()
-                .filter(|parameter| !is_receiver_parameter(self.kind, *parameter, source))
-                .count(),
-        )
     }
 
     /// Reports whether the symbol is importable from outside its module:
@@ -870,7 +874,7 @@ pub(super) fn text<'source>(node: Node<'_>, source: &'source [u8]) -> &'source s
 /// Python spells the implicit receiver as a named leading parameter; typed
 /// receivers (`self: &Self`) stay counted and keep such candidates out of
 /// arity matches rather than mis-shaping the count.
-fn is_receiver_parameter(kind: Language, parameter: Node<'_>, source: &[u8]) -> bool {
+pub(super) fn is_receiver_parameter(kind: Language, parameter: Node<'_>, source: &[u8]) -> bool {
     match kind {
         Language::Rust => parameter.kind() == "self_parameter",
         Language::Python => {

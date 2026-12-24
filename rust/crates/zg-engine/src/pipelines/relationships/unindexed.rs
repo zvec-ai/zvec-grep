@@ -8,7 +8,7 @@ use crate::{
         SourceScanInfo, SymbolDefinition, SymbolRelationships,
     },
     domain::{CodeMetadata, EntityMetadata, FileFormat, GraphEdgeKind, Language, formats_for_path},
-    extraction::{ChunkOptions, PartitionedGraph, PendingNameRef, TextSource, extract_text},
+    extraction::{CallFacts, PartitionedGraph, PendingNameRef, TextSource, extract_for_calls},
     file_selection::GlobMatcher,
     pipelines::{
         indexing::preprocessor::MacroTimeline,
@@ -51,6 +51,7 @@ struct File {
     // The partition refers to extraction ordinals, including unnamed entities.
     definitions: Vec<Option<Definition>>,
     graph: PartitionedGraph,
+    facts: CallFacts,
     imports: Vec<PendingNameRef>,
     // Include line and index into the files parsed for this query.
     headers: Vec<(usize, usize)>,
@@ -71,15 +72,11 @@ impl File {
         if formats.contains(&FileFormat::TypeScript) && text.trim_start().starts_with("<?xml") {
             return Ok(None);
         }
-        let mut output = extract_text(
-            TextSource {
-                relative_path: path,
-                formats: &formats,
-                text,
-            },
-            ChunkOptions::default(),
-            true,
-        )?;
+        let (mut output, facts) = extract_for_calls(TextSource {
+            relative_path: path,
+            formats: &formats,
+            text,
+        })?;
         let Some(mut graph) = output.graph else {
             return Ok(None);
         };
@@ -110,6 +107,7 @@ impl File {
             path: path.to_owned(),
             definitions,
             graph,
+            facts,
             imports,
             headers: Vec::new(),
             macros: MacroTimeline::default(),

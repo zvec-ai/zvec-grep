@@ -16,7 +16,7 @@ pub(crate) use service::ExtractionService;
 pub(crate) use service::supports;
 
 // Extraction inputs and results.
-pub(crate) use extractors::{extract, extract_text};
+pub(crate) use extractors::extract;
 pub(crate) use types::ChunkOptions;
 pub(crate) use types::ExtractedEntity;
 pub(crate) use types::ExtractionOutput;
@@ -28,7 +28,9 @@ pub(crate) use embedding_input::vector_content_for_fragment;
 pub(crate) use embedding_input::{normalized_code_path, vector_content_for_fragment_with_path};
 
 // Code outlines and file modules.
-pub(crate) use extractors::code::{code_outline, rust_file_modules, supports_symbol_extraction};
+pub(crate) use extractors::code::{
+    CallFacts, code_outline, extract_for_calls, rust_file_modules, supports_symbol_extraction,
+};
 
 // File-local graphs and name resolution.
 pub(crate) use extractors::code::graph::FILE_SCOPE_INDEX;

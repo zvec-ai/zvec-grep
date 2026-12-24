@@ -335,9 +335,9 @@ async fn no_short_name_guesses_or_shadowed_imports() {
         ),
         (
             "Api.java",
-            "package a; class Api { void save(){} void save(int x){} }",
+            "package a; class Api { void save(int x){} void save(String x){} }",
             "Use.java",
-            "package a; class Use { void run(Api x){x.save();} }",
+            "package a; class Use { void run(Api x){x.save(1);} }",
         ),
     ] {
         let dir = fixture(&[
@@ -839,6 +839,330 @@ async fn package_shadowing_and_nested_functions_do_not_claim_calls() {
     engine.close();
 }
 
+fn commit_fixture(dir: &tempfile::TempDir) -> std::io::Result<()> {
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &["commit", "-qm", "test"],
+    ] {
+        let mut cmd = std::process::Command::new("git");
+        zg_testkit::isolate_git(&mut cmd, dir.path());
+        let r = cmd
+            .current_dir(dir.path())
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()?;
+        assert!(r.status.success(), "{r:?}");
+    }
+    Ok(())
+}
+
+async fn check_call_binding(
+    engine: &ZvecGrep,
+    files: &[(&str, &str)],
+    expected: Option<(&str, usize)>,
+) {
+    let dir = fixture(files);
+    commit_fixture(&dir).expect("commit fixture");
+    for revision in [None, Some("HEAD")] {
+        if revision.is_some() {
+            for (path, _) in files {
+                fs::write(dir.path().join(path), "").expect("clear worktree");
+            }
+        }
+        let options = |name| RelationshipOptions {
+            revision: revision.map(Into::into),
+            ..request(&dir, name)
+        };
+        let incoming = engine.callers(options("sink")).await.expect("callers");
+        let outgoing = engine.callees(options("run")).await.expect("callees");
+        for (result, reverse) in [(&incoming, true), (&outgoing, false)] {
+            assert!(!result.matches.is_empty(), "{files:?}: {result:?}");
+            assert!(!result.source_scan.as_ref().expect("source").incomplete);
+            let mut targets = Vec::new();
+            for root in &result.matches {
+                for edge in &root.edges {
+                    let target = if reverse {
+                        &root.symbol
+                    } else {
+                        edge.symbol.as_ref().expect("callee")
+                    };
+                    targets.push((target.file_path.to_str().expect("path"), target.start_line));
+                }
+            }
+            assert_eq!(targets, expected.as_slice(), "{files:?}: {result:?}");
+        }
+    }
+    assert!(!dir.path().join(".zvec-grep").exists());
+}
+
+#[tokio::test]
+async fn java_fields_and_overloads_need_a_unique_compatible_target() {
+    let engine = ZvecGrep::new();
+    check_call_binding(
+        &engine,
+        &[
+            (
+                "Use.java",
+                "package a; class Use { void run(Api x){x.sink();} }",
+            ),
+            (
+                "Api.java",
+                "package a; class Api {\nvoid sink(){}\nvoid sink(int x){} }",
+            ),
+        ],
+        Some(("Api.java", 2)),
+    )
+    .await;
+    for (field, methods, expected) in [
+        (
+            "B Service;",
+            "static void sink(int a){}",
+            Some(("B.java", 2)),
+        ),
+        ("B[] Service;", "static void sink(int a){}", None),
+        (
+            "",
+            "static void sink(){}\nstatic void sink(int a){}",
+            Some(("Service.java", 3)),
+        ),
+        (
+            "",
+            "static void sink(int a){}\nstatic void sink(String a){}",
+            None,
+        ),
+        (
+            "",
+            "static void sink(int a){}\nstatic void sink(int... a){}",
+            None,
+        ),
+    ] {
+        check_call_binding(
+            &engine,
+            &[
+                (
+                    "X.java",
+                    &format!("package c; class X {{ {field} void run(){{Service.sink(1);}} }}"),
+                ),
+                (
+                    "Service.java",
+                    &format!("package c; class Service {{\n{methods} }}"),
+                ),
+                ("B.java", "package c; class B {\nvoid sink(int a){} }"),
+            ],
+            expected,
+        )
+        .await;
+    }
+    engine.close();
+}
+
+#[tokio::test]
+async fn java_shadowed_field_types_and_inherited_overloads_are_ambiguous() {
+    let engine = ZvecGrep::new();
+    for class in [
+        "X { static class B { void sink(){} }",
+        "X<B extends Actual> {",
+    ] {
+        check_call_binding(
+            &engine,
+            &[
+                (
+                    "X.java",
+                    &format!(
+                        "package c; class {class} B service; void run(){{service.sink();}} }}"
+                    ),
+                ),
+                ("B.java", "package c; class B { void sink(){} }"),
+                ("Actual.java", "package c; class Actual { void sink(){} }"),
+            ],
+            None,
+        )
+        .await;
+    }
+    check_call_binding(
+        &engine,
+        &[
+            ("X.java", "package c; class X { void run(){ new sink(1); } }"),
+            ("sink.java", "package c; class sink implements AutoCloseable {\nsink(int n){} public void close(){} }"),
+        ],
+        Some(("sink.java", 2)),
+    )
+    .await;
+    for (class, methods, expected) in [
+        (
+            "Bar extends Base",
+            "static void sink(){}\nstatic void sink(String s){}",
+            None,
+        ),
+        ("Bar extends Base", "static void sink(String s){}", None),
+        (
+            "Bar",
+            "static void sink(){}\nstatic void sink(int i){}",
+            Some(("Bar.java", 3)),
+        ),
+    ] {
+        let bar = format!("package c; class {class} {{\n{methods}\n}}");
+        check_call_binding(
+            &engine,
+            &[
+                (
+                    "X.java",
+                    "package c; class X { void run(){ Bar.sink(1); } }",
+                ),
+                ("Bar.java", &bar),
+                (
+                    "Base.java",
+                    "package c; class Base { static void sink(int i){} }",
+                ),
+            ],
+            expected,
+        )
+        .await;
+    }
+    engine.close();
+}
+
+#[tokio::test]
+async fn python_local_keywords_and_annotations_preserve_the_binding() {
+    let engine = ZvecGrep::new();
+    for (params, extra, args, hit) in [
+        ("*, opt=None", "", "opt='OK'", true),
+        ("**kwargs", "", "opt='OK'", true),
+        ("", "sink: object", "", true),
+        ("*, opt=None", "", "wrong='no'", false),
+        ("**kwargs", "", "1", false),
+        ("arg", "", "", false),
+        ("*, required", "", "", false),
+    ] {
+        let code = format!("def sink({params}): pass\n{extra}\ndef run(): sink({args})");
+        check_call_binding(&engine, &[("x.py", &code)], hit.then_some(("x.py", 1))).await;
+    }
+    engine.close();
+}
+
+#[tokio::test]
+async fn ts_mixed_imports_bind_only_named_exports_and_rest_tuples_are_not_unbounded() {
+    let engine = ZvecGrep::new();
+    for (imports, params, args, hit) in [
+        ("sink, {obj}", "a?: number", "", false),
+        ("other, {sink}", "a?: number", "", true),
+        ("{sink}", "...args: [string, number]", "", false),
+        ("{sink}", "...args: [string, number]", "'x'", false),
+        ("{sink}", "...args: number[]", "", true),
+    ] {
+        let caller = format!("import {imports} from './y'; function run(){{sink({args})}}");
+        let module = format!(
+            "export function sink({params}){{}} export const obj=1; export default function other(){{}}"
+        );
+        check_call_binding(
+            &engine,
+            &[("x.ts", &caller), ("y.ts", &module)],
+            hit.then_some(("y.ts", 1)),
+        )
+        .await;
+    }
+    engine.close();
+}
+
+#[tokio::test]
+async fn python_rebinding_invalidates_stale_definitions() {
+    let engine = ZvecGrep::new();
+    check_call_binding(
+        &engine,
+        &[
+            (
+                "x.py",
+                "from y import sink\nfrom z import other\nsink = other\ndef run(): sink()",
+            ),
+            ("y.py", "def sink(opt=None): pass"),
+            ("z.py", "def other(): pass"),
+        ],
+        None,
+    )
+    .await;
+    for binding in [
+        "from z import sink",
+        "from z import other as sink",
+        "sink = other",
+        "sink, foo = other, 1",
+        "from z import *",
+    ] {
+        check_call_binding(
+            &engine,
+            &[
+                ("x.py", "from y import sink\ndef run(): sink()"),
+                (
+                    "y.py",
+                    &format!("def sink(opt=None): pass\ndef other(): pass\n{binding}"),
+                ),
+                ("z.py", "def sink(): pass\ndef other(): pass"),
+            ],
+            None,
+        )
+        .await;
+    }
+    check_call_binding(
+        &engine,
+        &[(
+            "x.py",
+            "def sink(): pass\ndef other(): pass\nsink = other\ndef run(): sink()",
+        )],
+        None,
+    )
+    .await;
+    engine.close();
+}
+
+#[tokio::test]
+async fn source_call_arity_respects_defaults_required_parameters_and_rest() {
+    let engine = ZvecGrep::new();
+    check_call_binding(
+        &engine,
+        &[
+            ("x.py", "from y import sink\ndef run(): sink()"),
+            ("y.py", "def sink(*, required): pass"),
+        ],
+        None,
+    )
+    .await;
+    for (py, ts, args, hit) in [
+        ("opt=None", "opt?: string", "", true),
+        ("opt: int = 0", "opt = 0", "", true),
+        ("a, b=2", "a: number, b?: number", "", false),
+        ("a, b=2", "a: number, b?: number", "1", true),
+        ("a, b=2", "a: number, b?: number", "1,2,3", false),
+        ("a, *args", "a: number, ...args: number[]", "1,2,3", true),
+        ("a, *args", "a: number, ...args: number[]", "", false),
+    ] {
+        check_call_binding(
+            &engine,
+            &[
+                (
+                    "x.py",
+                    &format!("from y import sink\ndef run(): sink({args})"),
+                ),
+                ("y.py", &format!("def sink({py}): pass")),
+            ],
+            hit.then_some(("y.py", 1)),
+        )
+        .await;
+        check_call_binding(
+            &engine,
+            &[
+                (
+                    "x.ts",
+                    &format!("import {{sink}} from './y'; function run(){{sink({args})}}"),
+                ),
+                ("y.ts", &format!("export function sink({ts}) {{}}")),
+            ],
+            hit.then_some(("y.ts", 1)),
+        )
+        .await;
+    }
+    engine.close();
+}
+
 #[tokio::test]
 async fn cross_file_revision_stays_in_the_tree() -> Result<(), Box<dyn std::error::Error>> {
     let dir = fixture(&[
@@ -862,20 +1186,7 @@ async fn cross_file_revision_stays_in_the_tree() -> Result<(), Box<dyn std::erro
         ("actual.c", "void masked(){}"),
     ]);
     add_common_calls(&dir, "// log");
-    for args in [
-        &["init", "-q"][..],
-        &["add", "."],
-        &["commit", "-qm", "test"],
-    ] {
-        let mut cmd = std::process::Command::new("git");
-        zg_testkit::isolate_git(&mut cmd, dir.path());
-        let r = cmd
-            .current_dir(dir.path())
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(args)
-            .output()?;
-        assert!(r.status.success(), "{r:?}");
-    }
+    commit_fixture(&dir)?;
     fs::write(dir.path().join("api.ts"), "export function changed(){}")?;
     fs::write(dir.path().join("redirect.h"), "#define local() changed()")?;
     fs::write(dir.path().join("renamed.c"), "void masked(){}")?;
