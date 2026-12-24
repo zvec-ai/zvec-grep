@@ -843,6 +843,18 @@ fn bare_name_outcome(
     let visible = visible_scopes(snapshot, &stored.reference.owner_id);
     if let [hit] = hits.as_slice() {
         if hit.file_id != stored.file_id {
+            if stored.language == "java" {
+                match resolve_import_bound(store, snapshot, stored, &hits, caches)? {
+                    ImportBoundOutcome::Resolved(resolution) => {
+                        return Ok(Outcome::Resolved {
+                            resolution,
+                            rule: Rule::ImportBound,
+                        });
+                    }
+                    ImportBoundOutcome::Deferred => return Ok(Outcome::Deferred),
+                    ImportBoundOutcome::NoMatch => {}
+                }
+            }
             return Ok(Outcome::Resolved {
                 resolution: Resolution {
                     ref_id: stored.id,
@@ -890,11 +902,15 @@ fn bare_name_outcome(
         if let Some(outcome) = resolve_lexical_binding(snapshot, stored, &hits, &visible) {
             return Ok(outcome);
         }
-        if let Some(resolution) = resolve_import_bound(store, snapshot, stored, &hits, caches)? {
-            return Ok(Outcome::Resolved {
-                resolution,
-                rule: Rule::ImportBound,
-            });
+        match resolve_import_bound(store, snapshot, stored, &hits, caches)? {
+            ImportBoundOutcome::Resolved(resolution) => {
+                return Ok(Outcome::Resolved {
+                    resolution,
+                    rule: Rule::ImportBound,
+                });
+            }
+            ImportBoundOutcome::Deferred => return Ok(Outcome::Deferred),
+            ImportBoundOutcome::NoMatch => {}
         }
         if let Some(resolution) = resolve_export_bound(stored, &hits) {
             return Ok(Outcome::Resolved {
@@ -1643,6 +1659,18 @@ pub(super) fn import_target_file(
         .find_map(|candidate| snapshot.file_id_by_path(&candidate))
 }
 
+/// Outcome of trying to bind a bare-name reference through its file's imports.
+enum ImportBoundOutcome {
+    /// Bound unambiguously through the file's imports or package scope.
+    Resolved(Resolution),
+    /// An authoritative import constraint owns this name and did not produce a
+    /// unique compatible workspace target; later global fallbacks must not bind
+    /// an unrelated workspace symbol.
+    Deferred,
+    /// No import constraint decided or blocked this reference.
+    NoMatch,
+}
+
 /// Resolves an ambiguous bare-name reference through the file's imports:
 /// when the imports pin the name to exactly one module and that module
 /// declares it exactly once, the reference targets that definition.
@@ -1655,7 +1683,7 @@ fn resolve_import_bound(
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<Resolution>> {
+) -> crate::EngineResult<ImportBoundOutcome> {
     let reference = &stored.reference;
     if reference.receiver_name.is_some()
         || !matches!(
@@ -1663,7 +1691,16 @@ fn resolve_import_bound(
             GraphEdgeKind::Calls | GraphEdgeKind::Extends | GraphEdgeKind::Implements
         )
     {
-        return Ok(None);
+        return Ok(ImportBoundOutcome::NoMatch);
+    }
+    let imported_entities = snapshot.imported_entity_ids(stored.file_id);
+    if stored.language == "java" {
+        let imports = caches.imports(store, stored.file_id)?;
+        return Ok(if reference.ref_kind == GraphEdgeKind::Calls {
+            resolve_java_call_import_bound(stored, hits, imported_entities, &imports)
+        } else {
+            resolve_java_type_import_bound(snapshot, stored, hits, &imports)
+        });
     }
     let modules = match caches.importing_files.entry(stored.file_id) {
         Entry::Occupied(entry) => entry.get().clone(),
@@ -1671,41 +1708,272 @@ fn resolve_import_bound(
             .insert(snapshot.imported_file_ids(stored.file_id).to_vec())
             .clone(),
     };
-    let imported_entities = snapshot.imported_entity_ids(stored.file_id);
-    let java_imports = if stored.language == "java" {
-        Some(caches.imports(store, stored.file_id)?)
-    } else {
-        None
-    };
-    let call_arity = (reference.ref_kind == GraphEdgeKind::Calls
-        && matches!(stored.language.as_str(), "java" | "rust"))
-    .then(|| reference.arity.and_then(|arity| u32::try_from(arity).ok()))
-    .flatten();
+    let call_arity = (reference.ref_kind == GraphEdgeKind::Calls && stored.language == "rust")
+        .then(|| reference.arity.and_then(|arity| u32::try_from(arity).ok()))
+        .flatten();
     let scoped: Vec<&NameIndexEntry> = hits
         .iter()
         .filter(|hit| {
             let in_scope = modules.contains(&hit.file_id)
                 || imported_entities
                     .iter()
-                    .any(|entity| entity == &hit.entity_id)
-                || java_imports.as_deref().is_some_and(|imports| {
-                    java_import_exposes_hit(imports, reference.ref_kind, &stored.name_tail, hit)
-                });
+                    .any(|entity| entity == &hit.entity_id);
             in_scope && compatible_call_arity(call_arity, hit)
         })
         .copied()
         .collect();
     if let [hit] = scoped.as_slice() {
-        return Ok(Some(Resolution {
+        return Ok(ImportBoundOutcome::Resolved(Resolution {
             ref_id: stored.id,
             target_id: hit.entity_id.clone(),
             provenance: EdgeProvenance::ImportBound,
         }));
     }
-    // For Java zero-argument calls, no argument types can fail to match a
-    // fixed 0-arg overload, so JLS phase 1 strictly beats phase 3 varargs.
-    if stored.language == "java"
-        && call_arity == Some(0)
+    Ok(ImportBoundOutcome::NoMatch)
+}
+
+/// Whether a Java `import static` can expose `hit`: methods (`SymbolType::Function`)
+/// must carry the `static` modifier, so instance methods and constructors are
+/// never brought into scope by a static import.
+fn java_static_import_allows_hit(hit: &NameIndexEntry) -> bool {
+    hit.symbol_type != Some(SymbolType::Function) || hit.is_static
+}
+
+/// Package declared by a Java entity ID, matching the lookup used for Java
+/// receiver type resolution.
+fn java_entity_package<'s>(snapshot: &'s ResolutionSnapshot, entity_id: &str) -> Option<&'s str> {
+    snapshot
+        .entity_record(entity_id)
+        .and_then(|owner| snapshot.lookup_candidates(&owner.name))
+        .and_then(|hits| hits.iter().find(|hit| hit.entity_id == entity_id))
+        .and_then(|hit| hit.package.as_deref())
+}
+
+/// Package declared by the Java entity owning `stored`.
+fn java_owner_package<'s>(
+    snapshot: &'s ResolutionSnapshot,
+    stored: &StoredPendingRef,
+) -> Option<&'s str> {
+    java_entity_package(snapshot, &stored.reference.owner_id)
+}
+
+/// Resolves a bare Java `extends`/`implements` type reference following JLS
+/// precedence: explicit single-type import, then same-package declaration,
+/// then on-demand wildcard import. Unresolved explicit or wildcard imports
+/// defer rather than falling through to unrelated workspace types.
+fn resolve_java_type_import_bound(
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    hits: &[&NameIndexEntry],
+    imports: &[ImportReference],
+) -> ImportBoundOutcome {
+    let type_hits: Vec<&NameIndexEntry> = hits
+        .iter()
+        .copied()
+        .filter(|hit| hit.symbol_type.is_some_and(is_type_scope))
+        .collect();
+    let explicit: Vec<&ImportReference> = imports
+        .iter()
+        .filter(|import| {
+            bindings::java_wildcard_prefix(import).is_none()
+                && java_specifier_ends_with_name(&import.specifier, &stored.name_tail)
+        })
+        .collect();
+    if !explicit.is_empty() {
+        let has_unindexed = explicit.iter().any(|import| {
+            !type_hits.iter().any(|hit| {
+                java_import_match(
+                    hit.package.as_deref(),
+                    &import.specifier,
+                    &hit.qualified_name,
+                )
+            })
+        });
+        if has_unindexed {
+            return ImportBoundOutcome::Deferred;
+        }
+        let matched: Vec<&NameIndexEntry> = type_hits
+            .iter()
+            .copied()
+            .filter(|hit| {
+                explicit.iter().any(|import| {
+                    java_import_match(
+                        hit.package.as_deref(),
+                        &import.specifier,
+                        &hit.qualified_name,
+                    )
+                })
+            })
+            .collect();
+        return match matched.as_slice() {
+            [hit] => ImportBoundOutcome::Resolved(Resolution {
+                ref_id: stored.id,
+                target_id: hit.entity_id.clone(),
+                provenance: EdgeProvenance::ImportBound,
+            }),
+            _ => ImportBoundOutcome::Deferred,
+        };
+    }
+    let package = java_owner_package(snapshot, stored);
+    if package.is_some() {
+        let same_package: Vec<&NameIndexEntry> = type_hits
+            .iter()
+            .copied()
+            .filter(|hit| {
+                hit.package.as_deref() == package && hit.qualified_name == stored.name_tail
+            })
+            .collect();
+        if !same_package.is_empty() {
+            return match same_package.as_slice() {
+                [hit] => ImportBoundOutcome::Resolved(Resolution {
+                    ref_id: stored.id,
+                    target_id: hit.entity_id.clone(),
+                    provenance: EdgeProvenance::ImportBound,
+                }),
+                _ => ImportBoundOutcome::Deferred,
+            };
+        }
+    }
+    let wildcards: Vec<&str> = imports
+        .iter()
+        .filter_map(bindings::java_wildcard_prefix)
+        .collect();
+    if !wildcards.is_empty() {
+        let matched: Vec<&NameIndexEntry> = type_hits
+            .iter()
+            .copied()
+            .filter(|hit| {
+                wildcards.iter().any(|prefix| {
+                    java_import_match(
+                        hit.package.as_deref(),
+                        &format!("{prefix}.{}", stored.name_tail),
+                        &hit.qualified_name,
+                    )
+                })
+            })
+            .collect();
+        return match matched.as_slice() {
+            [hit] => ImportBoundOutcome::Resolved(Resolution {
+                ref_id: stored.id,
+                target_id: hit.entity_id.clone(),
+                provenance: EdgeProvenance::ImportBound,
+            }),
+            _ => ImportBoundOutcome::Deferred,
+        };
+    }
+    ImportBoundOutcome::NoMatch
+}
+
+/// Resolves a bare Java call through `import static` declarations while
+/// rejecting instance methods and preventing external static imports from
+/// falling through to unrelated workspace candidates.
+fn resolve_java_call_import_bound(
+    stored: &StoredPendingRef,
+    hits: &[&NameIndexEntry],
+    imported_entities: &[String],
+    imports: &[ImportReference],
+) -> ImportBoundOutcome {
+    let call_arity = stored
+        .reference
+        .arity
+        .and_then(|arity| u32::try_from(arity).ok());
+    let explicit: Vec<&ImportReference> = imports
+        .iter()
+        .filter(|import| {
+            bindings::java_wildcard_prefix(import).is_none()
+                && java_import_is_static(import, true)
+                && java_specifier_ends_with_name(&import.specifier, &stored.name_tail)
+        })
+        .collect();
+    if !explicit.is_empty() {
+        let has_unindexed = explicit.iter().any(|import| {
+            !hits.iter().any(|hit| {
+                java_static_import_allows_hit(hit)
+                    && java_import_match(
+                        hit.package.as_deref(),
+                        &import.specifier,
+                        &hit.qualified_name,
+                    )
+            })
+        });
+        if has_unindexed {
+            return ImportBoundOutcome::Deferred;
+        }
+        let scoped: Vec<&NameIndexEntry> = hits
+            .iter()
+            .copied()
+            .filter(|hit| {
+                java_static_import_allows_hit(hit)
+                    && (imported_entities
+                        .iter()
+                        .any(|entity| entity == &hit.entity_id)
+                        || explicit.iter().any(|import| {
+                            java_import_match(
+                                hit.package.as_deref(),
+                                &import.specifier,
+                                &hit.qualified_name,
+                            )
+                        }))
+                    && compatible_call_arity(call_arity, hit)
+            })
+            .collect();
+        return pick_java_call_target(stored.id, call_arity, &scoped)
+            .map_or(ImportBoundOutcome::Deferred, ImportBoundOutcome::Resolved);
+    }
+    let wildcards: Vec<&str> = imports
+        .iter()
+        .filter(|import| java_import_is_static(import, false))
+        .filter_map(bindings::java_wildcard_prefix)
+        .collect();
+    if !wildcards.is_empty() {
+        let scoped: Vec<&NameIndexEntry> = hits
+            .iter()
+            .copied()
+            .filter(|hit| {
+                java_static_import_allows_hit(hit)
+                    && wildcards.iter().any(|prefix| {
+                        java_import_match(
+                            hit.package.as_deref(),
+                            &format!("{prefix}.{}", stored.name_tail),
+                            &hit.qualified_name,
+                        )
+                    })
+                    && compatible_call_arity(call_arity, hit)
+            })
+            .collect();
+        return pick_java_call_target(stored.id, call_arity, &scoped)
+            .map_or(ImportBoundOutcome::Deferred, ImportBoundOutcome::Resolved);
+    }
+    let scoped: Vec<&NameIndexEntry> = hits
+        .iter()
+        .copied()
+        .filter(|hit| {
+            java_static_import_allows_hit(hit)
+                && imported_entities
+                    .iter()
+                    .any(|entity| entity == &hit.entity_id)
+                && compatible_call_arity(call_arity, hit)
+        })
+        .collect();
+    pick_java_call_target(stored.id, call_arity, &scoped)
+        .map_or(ImportBoundOutcome::NoMatch, ImportBoundOutcome::Resolved)
+}
+
+/// Selects a unique Java call target from arity-compatible import candidates,
+/// preferring a unique fixed 0-arg overload over 0-min varargs per JLS phase 1.
+fn pick_java_call_target(
+    ref_id: i64,
+    call_arity: Option<u32>,
+    scoped: &[&NameIndexEntry],
+) -> Option<Resolution> {
+    if let [hit] = scoped {
+        return Some(Resolution {
+            ref_id,
+            target_id: hit.entity_id.clone(),
+            provenance: EdgeProvenance::ImportBound,
+        });
+    }
+    if call_arity == Some(0)
         && scoped
             .iter()
             .all(|hit| hit.java_varargs_min_arity.is_some() || hit.arity.is_some())
@@ -1717,68 +1985,14 @@ fn resolve_import_bound(
         if let Some(hit) = fixed_zero.next()
             && fixed_zero.next().is_none()
         {
-            return Ok(Some(Resolution {
-                ref_id: stored.id,
+            return Some(Resolution {
+                ref_id,
                 target_id: hit.entity_id.clone(),
                 provenance: EdgeProvenance::ImportBound,
-            }));
+            });
         }
     }
-    Ok(None)
-}
-
-/// Whether `imports` in a Java file expose `hit` for a bare reference of
-/// `ref_kind` spelling `name_tail`. Overloaded static imports (`import static
-/// p.B.work;`) stay pending as single-target import edges in Phase 1, so
-/// reading the file's import statements keeps every overload in scope for
-/// arity-aware disambiguation while preserving entity-level isolation.
-fn java_import_exposes_hit(
-    imports: &[ImportReference],
-    ref_kind: GraphEdgeKind,
-    name_tail: &str,
-    hit: &NameIndexEntry,
-) -> bool {
-    let calls = ref_kind == GraphEdgeKind::Calls;
-    let mut has_explicit_for_name = false;
-    for import in imports {
-        if bindings::java_wildcard_prefix(import).is_some() {
-            continue;
-        }
-        if calls && !java_import_is_static(import, true) {
-            continue;
-        }
-        if java_specifier_ends_with_name(&import.specifier, name_tail) {
-            has_explicit_for_name = true;
-            if java_import_match(
-                hit.package.as_deref(),
-                &import.specifier,
-                &hit.qualified_name,
-            ) {
-                return true;
-            }
-        }
-    }
-    if has_explicit_for_name {
-        // An explicit import for `name_tail` shadows on-demand wildcard imports.
-        return false;
-    }
-    imports.iter().any(|import| {
-        let Some(prefix) = bindings::java_wildcard_prefix(import) else {
-            return false;
-        };
-        if calls {
-            if !java_import_is_static(import, false) {
-                return false;
-            }
-        } else if java_import_is_static(import, false) {
-            return false;
-        }
-        java_import_match(
-            hit.package.as_deref(),
-            &format!("{prefix}.{name_tail}"),
-            &hit.qualified_name,
-        )
-    })
+    None
 }
 
 fn java_specifier_ends_with_name(specifier: &str, name: &str) -> bool {
@@ -1791,9 +2005,13 @@ fn java_specifier_ends_with_name(specifier: &str, name: &str) -> bool {
 /// Returns whether a Java import statement carries the `static` keyword.
 /// When `raw_text` is absent, `default_when_missing` supplies the fallback.
 fn java_import_is_static(import: &ImportReference, default_when_missing: bool) -> bool {
-    let Some(raw) = import.raw_text.as_deref() else {
-        return default_when_missing;
-    };
+    import
+        .raw_text
+        .as_deref()
+        .map_or(default_when_missing, java_raw_import_is_static)
+}
+
+fn java_raw_import_is_static(raw: &str) -> bool {
     let mut bytes = raw.as_bytes();
     let mut tokens = Vec::new();
     while !bytes.is_empty() && tokens.len() < 2 {
@@ -4851,6 +5069,11 @@ fn expand_base_level(
                 compatible_candidates(snapshot, &lookup, language).unwrap_or_default(),
             );
             if let [hit] = candidates.as_slice() {
+                if language == "java"
+                    && !java_pending_base_allowed(store, snapshot, &class_id, &lookup, hit, caches)?
+                {
+                    continue;
+                }
                 declared.push(hit.entity_id.clone());
             }
         }
@@ -4861,12 +5084,14 @@ fn expand_base_level(
         let Some(base) = snapshot.entity_record(&base_id) else {
             continue;
         };
-        // The inheritance edge already names the base; the placement supplies
-        // only its declaring file, and the entity `class_scope` computes is
-        // replaced on purpose so a namesake cannot redirect the walk.
+        // The inheritance edge already names the base; passing its declaring
+        // file disambiguates same-named bases in other files, and the entity
+        // `class_scope` computes is replaced on purpose so a namesake cannot
+        // redirect the walk.
+        let base_file = snapshot.visible_file_id(&base_id);
         let scope = ClassScope {
             entity: Some(base_id),
-            ..caches.class_scope(snapshot, base.qualified_name.clone(), None, language)
+            ..caches.class_scope(snapshot, base.qualified_name.clone(), base_file, language)
         };
         let key = scope.entity.clone().unwrap_or_else(|| scope.name.clone());
         if visited.insert(key) {
@@ -4874,6 +5099,61 @@ fn expand_base_level(
         }
     }
     Ok((next, branched))
+}
+
+/// Whether a pending Java base name `lookup` may bind to the workspace's lone
+/// candidate `hit`: an explicit import naming `lookup` (such as `import
+/// missing.Base;`) or an unmatched wildcard import must not be bypassed by
+/// workspace-uniqueness fallback.
+fn java_pending_base_allowed(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    class_id: &str,
+    lookup: &str,
+    hit: &NameIndexEntry,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<bool> {
+    let Some(file_id) = snapshot.visible_file_id(class_id) else {
+        return Ok(true);
+    };
+    if hit.file_id == file_id {
+        return Ok(true);
+    }
+    let imports = caches.imports(store, file_id)?;
+    let explicit: Vec<&ImportReference> = imports
+        .iter()
+        .filter(|import| {
+            bindings::java_wildcard_prefix(import).is_none()
+                && java_specifier_ends_with_name(&import.specifier, lookup)
+        })
+        .collect();
+    if !explicit.is_empty() {
+        return Ok(explicit.iter().any(|import| {
+            java_import_match(
+                hit.package.as_deref(),
+                &import.specifier,
+                &hit.qualified_name,
+            )
+        }));
+    }
+    let package = java_entity_package(snapshot, class_id);
+    if package.is_some() && hit.package.as_deref() == package && hit.qualified_name == lookup {
+        return Ok(true);
+    }
+    let wildcards: Vec<&str> = imports
+        .iter()
+        .filter_map(bindings::java_wildcard_prefix)
+        .collect();
+    if !wildcards.is_empty() {
+        return Ok(wildcards.iter().any(|prefix| {
+            java_import_match(
+                hit.package.as_deref(),
+                &format!("{prefix}.{lookup}"),
+                &hit.qualified_name,
+            )
+        }));
+    }
+    Ok(true)
 }
 
 /// The entity whose qualified name spells `class_scope`, addressed through
@@ -5093,9 +5373,20 @@ fn resolve_qualified_name(
 /// unrelated file into this file's import scope.
 fn resolve_java_import(stored: &StoredPendingRef, hits: &[&NameIndexEntry]) -> Option<Resolution> {
     let specifier = stored.reference.ref_name.as_str();
-    let mut matched = hits
-        .iter()
-        .filter(|hit| java_import_match(hit.package.as_deref(), specifier, &hit.qualified_name));
+    let is_static = stored
+        .reference
+        .metadata
+        .get("rawText")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(java_raw_import_is_static);
+    let mut matched = hits.iter().filter(|hit| {
+        let kind_allowed = if is_static {
+            java_static_import_allows_hit(hit)
+        } else {
+            hit.symbol_type != Some(SymbolType::Function)
+        };
+        kind_allowed && java_import_match(hit.package.as_deref(), specifier, &hit.qualified_name)
+    });
     let hit = matched.next()?;
     if matched.next().is_some() {
         return None;

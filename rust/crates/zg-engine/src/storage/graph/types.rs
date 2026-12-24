@@ -63,7 +63,11 @@ pub(crate) struct NameIndexEntry {
     /// trailing varargs (`spread_parameter`), accepting any count `>= min_arity`.
     /// Derived for the in-memory snapshot; `None` for fixed-arity declarations
     /// and other languages.
-    pub java_varargs_min_arity: Option<u16>,
+    pub java_varargs_min_arity: Option<u8>,
+    /// Whether a Java declaration carries the `static` modifier. Derived for
+    /// the in-memory snapshot; `false` for other languages and instance
+    /// declarations.
+    pub is_static: bool,
     /// The parameter list the declared signature states, whitespace and
     /// pointer/reference spacing normalized; `None` when the signature carries
     /// no parameter list. An equal count can describe a different C++ overload,

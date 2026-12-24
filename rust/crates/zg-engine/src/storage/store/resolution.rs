@@ -390,6 +390,7 @@ fn build_name_index_entry(
         } else {
             None
         },
+        is_static: is_java && signature.is_some_and(java_is_static_signature),
         parameters: parameter_evidence(signature),
         package: metadata.package.clone(),
         has_internal_linkage: metadata.has_internal_linkage,
@@ -876,14 +877,69 @@ fn csharp_variable_arity(signature: &str) -> Option<(u32, bool)> {
     required.map(|count| (count, false))
 }
 
+/// Whether a Java declaration signature carries the top-level `static` modifier
+/// before its parameter list or initializer.
+fn java_is_static_signature(signature: &str) -> bool {
+    if !signature.contains("static") {
+        return false;
+    }
+    let header_end = outer_parameter_group(signature)
+        .map(|(start, _)| start.saturating_sub(1))
+        .or_else(|| signature.find('='))
+        .unwrap_or(signature.len());
+    let header = &signature[..header_end];
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut escaped = false;
+    let mut token = String::new();
+    for ch in header.chars().chain(std::iter::once(' ')) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_char = false;
+            }
+            continue;
+        }
+        if depth == 0 && (ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')) {
+            token.push(ch);
+            continue;
+        }
+        if !token.is_empty() {
+            if token == "static" {
+                return true;
+            }
+            token.clear();
+        }
+        match ch {
+            '"' => in_string = true,
+            '\'' => in_char = true,
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Minimum argument count when a Java method or constructor signature declares
 /// a trailing varargs (`spread_parameter`), parsed via tree-sitter-java only
 /// when the parameter list contains `...`. Returns `None` for fixed-arity
 /// declarations.
-fn java_varargs_min_arity(
-    signature: &str,
-    parser: &mut Option<tree_sitter::Parser>,
-) -> Option<u16> {
+fn java_varargs_min_arity(signature: &str, parser: &mut Option<tree_sitter::Parser>) -> Option<u8> {
     let (start, end) = outer_parameter_group(signature)?;
     let params = &signature[start..end];
     if !params.contains("...") {
@@ -911,7 +967,7 @@ fn java_varargs_min_arity(
         .named_children(&mut body_cursor)
         .find(|node| node.kind() == "method_declaration")?;
     let formal_parameters = method.child_by_field_name("parameters")?;
-    let mut fixed = 0_u16;
+    let mut fixed = 0_u8;
     let mut has_spread = false;
     let mut param_cursor = formal_parameters.walk();
     for child in formal_parameters.named_children(&mut param_cursor) {
@@ -1850,5 +1906,33 @@ mod parameter_evidence_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn java_is_static_signature_distinguishes_modifier_from_names_and_literals() {
+        assert!(super::java_is_static_signature(
+            "public static void work(int i)"
+        ));
+        assert!(super::java_is_static_signature("static void work()"));
+        assert!(super::java_is_static_signature(
+            "private static final <T> List<T> work(T... xs)"
+        ));
+        assert!(super::java_is_static_signature("public static class Inner"));
+        assert!(super::java_is_static_signature(
+            r#"public static final String X = "a""#
+        ));
+        assert!(!super::java_is_static_signature("public void work()"));
+        assert!(!super::java_is_static_signature(
+            "public void staticHelper()"
+        ));
+        assert!(!super::java_is_static_signature(
+            "public void work(int static_x)"
+        ));
+        assert!(!super::java_is_static_signature(
+            r#"@Desc("static") public void work()"#
+        ));
+        assert!(!super::java_is_static_signature(
+            r#"public final String X = "static""#
+        ));
     }
 }

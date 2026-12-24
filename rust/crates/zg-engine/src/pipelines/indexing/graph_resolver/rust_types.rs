@@ -77,11 +77,12 @@ pub(super) fn identity(
 }
 
 /// Resolves a Rust type identity along reexport chains. Single-path named
-/// reexports are walked iteratively with cycle detection (no arbitrary hop
-/// cutoff), while glob reexports bound recursive fan-out via `glob_depth`.
-/// Active cycle back-edges are separated from depth truncation so cyclic glob
-/// reexports with a unique reachable declaration still resolve cleanly without
-/// caching intermediate nodes that depend on an active ancestor.
+/// reexports and single-successor glob hops are walked iteratively with cycle
+/// detection (no arbitrary hop cutoff), while multi-branch glob fan-out bounds
+/// recursion via `glob_depth`. Active cycle back-edges are separated from depth
+/// truncation so cyclic glob reexports with a unique reachable declaration
+/// still resolve cleanly without caching intermediate nodes that depend on an
+/// active ancestor.
 fn identity_inner(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -95,7 +96,9 @@ fn identity_inner(
     let mut current = (file, scope.to_owned());
     let mut chain = Vec::new();
     let outcome = loop {
-        if let Some(identity) = caches.rust_types.identities.get(&current) {
+        if glob_depth > 0
+            && let Some(identity) = caches.rust_types.identities.get(&current)
+        {
             break Ok(IdentityOutcome::Resolved {
                 identity: identity.clone(),
                 min_back: None,
@@ -193,19 +196,25 @@ fn step_identity(
         })
         .clone();
     let Some(path) = path else {
-        if glob_depth == 0 {
-            return Ok(IdentityStep::Done(IdentityOutcome::Truncated));
-        }
-        return Ok(IdentityStep::Done(glob_identity(
-            store,
-            snapshot,
-            key,
-            &context,
-            &imports.globs,
-            caches,
-            glob_depth,
-            visiting,
-        )?));
+        let Some(targets) = collect_glob_targets(snapshot, key, &context, &imports.globs) else {
+            return Ok(IdentityStep::Done(IdentityOutcome::Resolved {
+                identity: key.clone(),
+                min_back: None,
+            }));
+        };
+        return match targets.as_slice() {
+            [] => Ok(IdentityStep::Done(IdentityOutcome::Resolved {
+                identity: key.clone(),
+                min_back: None,
+            })),
+            // A single-successor glob chain carries no fan-out; advance
+            // iteratively without consuming `glob_depth`, matching named chains.
+            [only] => Ok(IdentityStep::Next((*only, key.1.clone()))),
+            _ if glob_depth == 0 => Ok(IdentityStep::Done(IdentityOutcome::Truncated)),
+            _ => Ok(IdentityStep::Done(glob_identity(
+                store, snapshot, key, &targets, caches, glob_depth, visiting,
+            )?)),
+        };
     };
     let Some((module, original)) = path.rsplit_once("::") else {
         return Ok(IdentityStep::Done(IdentityOutcome::Resolved {
@@ -304,35 +313,24 @@ fn merge_min_back(current: Option<usize>, next: Option<usize>) -> Option<usize> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn glob_identity(
-    store: &IndexStore,
+/// Collects the deterministic set of indexed candidate files reachable in one
+/// glob step from `key`. Returns `None` when `key`'s name has no indexed
+/// candidates or any glob names an unindexed module that could introduce a
+/// conflicting type.
+fn collect_glob_targets(
     snapshot: &ResolutionSnapshot,
     key: &(u32, String),
     context: &Module,
     globs: &[String],
-    caches: &mut RuleCaches,
-    remaining: usize,
-    visiting: &mut HashMap<(u32, String), usize>,
-) -> crate::EngineResult<IdentityOutcome> {
+) -> Option<Vec<u32>> {
     let name = key.1.split('<').next().unwrap_or(&key.1);
-    let Some(candidates) = snapshot.lookup_candidates(name) else {
-        return Ok(IdentityOutcome::Resolved {
-            identity: key.clone(),
-            min_back: None,
-        });
-    };
-    let mut target: Option<(u32, String)> = None;
-    let mut min_back: Option<usize> = None;
-    let mut ambiguous = false;
+    let candidates = snapshot.lookup_candidates(name)?;
+    let mut targets = Vec::new();
     for module in globs {
         let files = context.files(snapshot, key.0, module);
         if files.is_empty() {
             // An unindexed glob could introduce another same-named type.
-            return Ok(IdentityOutcome::Resolved {
-                identity: key.clone(),
-                min_back: None,
-            });
+            return None;
         }
         for file in files {
             if !candidates.iter().any(|hit| {
@@ -342,37 +340,59 @@ fn glob_identity(
             }) {
                 continue;
             }
-            match identity_inner(
-                store,
-                snapshot,
-                file,
-                &key.1,
-                caches,
-                remaining - 1,
-                visiting,
-            )? {
-                IdentityOutcome::Resolved {
-                    identity,
-                    min_back: child_back,
-                } => {
-                    min_back = merge_min_back(min_back, child_back);
-                    if target
-                        .as_ref()
-                        .is_some_and(|previous| previous != &identity)
-                    {
-                        ambiguous = true;
-                    } else {
-                        target = Some(identity);
-                    }
+            if !targets.contains(&file) {
+                targets.push(file);
+            }
+        }
+    }
+    targets.sort_unstable();
+    Some(targets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn glob_identity(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    key: &(u32, String),
+    targets: &[u32],
+    caches: &mut RuleCaches,
+    remaining: usize,
+    visiting: &mut HashMap<(u32, String), usize>,
+) -> crate::EngineResult<IdentityOutcome> {
+    let mut target: Option<(u32, String)> = None;
+    let mut min_back: Option<usize> = None;
+    let mut ambiguous = false;
+    for &file in targets {
+        match identity_inner(
+            store,
+            snapshot,
+            file,
+            &key.1,
+            caches,
+            remaining - 1,
+            visiting,
+        )? {
+            IdentityOutcome::Resolved {
+                identity,
+                min_back: child_back,
+            } => {
+                min_back = merge_min_back(min_back, child_back);
+                if target
+                    .as_ref()
+                    .is_some_and(|previous| previous != &identity)
+                {
+                    ambiguous = true;
+                } else {
+                    target = Some(identity);
                 }
-                IdentityOutcome::CycleOnly {
-                    min_back: child_back,
-                } => {
-                    min_back = merge_min_back(min_back, Some(child_back));
-                }
-                IdentityOutcome::Truncated => {
-                    return Ok(IdentityOutcome::Truncated);
-                }
+            }
+            IdentityOutcome::CycleOnly {
+                min_back: child_back,
+            } => {
+                min_back = merge_min_back(min_back, Some(child_back));
+            }
+            IdentityOutcome::Truncated => {
+                return Ok(IdentityOutcome::Truncated);
             }
         }
     }
