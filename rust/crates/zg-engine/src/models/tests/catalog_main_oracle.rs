@@ -24,15 +24,21 @@ fn is_post_typescript_freeze(reference: &str) -> bool {
 }
 
 #[test]
-fn catalog_matches_main_typescript_field_for_field() {
-    let expected: Value = serde_json::from_str(include_str!("fixtures/catalog-main-oracle.json"))
+fn catalog_matches_frozen_typescript_except_for_jina_input_limit() {
+    let mut expected: Vec<Value> = serde_json::from_str(include_str!("fixtures/catalog-main-oracle.json"))
         .unwrap_or_else(|error| {
             panic!(
                 "TypeScript catalog oracle from {MAIN_CATALOG_SOURCE_REVISION} must be valid JSON: {error}"
             )
         });
-    let actual = actual_catalog();
-    assert_eq!(actual, expected);
+    // Rust limits Jina inputs to reduce peak memory. Keep the historical fixture intact.
+    let jina = expected
+        .iter_mut()
+        .find(|entry| entry["reference"] == "local/jina-embeddings-v2-base-code")
+        .expect("Jina in the frozen catalog");
+    assert_eq!(jina["maxInputTokens"], 8_192);
+    jina["maxInputTokens"] = json!(2_048);
+    assert_eq!(actual_catalog(), Value::Array(expected));
 }
 
 fn actual_catalog() -> Value {
@@ -66,6 +72,7 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
             model,
             uri,
             cache_file,
+            projector: _,
             download,
             dimension,
             metric,

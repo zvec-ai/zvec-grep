@@ -1,6 +1,8 @@
+import { QA_SCORING } from "../core/suite.mjs";
+
 export const PILOT_PROTOCOL = "retrieval-pilots-mcp-full-v1";
 export const PILOT_PREVIEW = "full";
-export const PILOT_QA_SCORING = Object.freeze({
+const TEXT_QA_SCORING = Object.freeze({
   version: 2,
   entity_match: "contains",
   range: "source_bytes",
@@ -13,14 +15,17 @@ export const PILOT_FILE_RECALL_METRICS = [1, 5, 10].map(
 // Suite metadata lives here; original queries, gold labels, and source hashes
 // remain in the corresponding data/*.json lock files.
 // targetKind selects document qrels or unique source-file paths; a null
-// breakdownBy omits the grouped score table.
+// breakdownBy omits the grouped score table; a null ftsLang preserves zg's
+// default FTS settings instead of passing --fts-lang.
 export const PILOT_SUITES = {
   beir: {
     suite: "beir20",
+    qaScoring: TEXT_QA_SCORING,
     goldVersion: 2,
     lockFile: "beir20.json",
     taskCount: 20,
     model: "local/bekko-256-int8",
+    ftsLang: null,
     targetKind: "qrels",
     breakdownBy: "dataset",
     indexTimeoutMinutes: 180,
@@ -38,10 +43,12 @@ export const PILOT_SUITES = {
   },
   duretrieval: {
     suite: "duretrieval10",
+    qaScoring: TEXT_QA_SCORING,
     goldVersion: 1,
     lockFile: "duretrieval10.json",
     taskCount: 10,
     model: "local/bekko-256-int8",
+    ftsLang: "zh",
     targetKind: "qrels",
     breakdownBy: null,
     indexTimeoutMinutes: 300,
@@ -58,10 +65,12 @@ export const PILOT_SUITES = {
   },
   quarry: {
     suite: "quarry20",
+    qaScoring: QA_SCORING,
     goldVersion: 1,
     lockFile: "quarry20.json",
     taskCount: 20,
     model: "local/potion-code-16m-v2",
+    ftsLang: null,
     targetKind: "positive_units",
     breakdownBy: "language",
     indexTimeoutMinutes: 40,
@@ -88,6 +97,15 @@ export const PILOT_SUITES = {
 };
 
 export const PILOT_NAMES = Object.keys(PILOT_SUITES);
+export const PILOT_QA_SCORING = Object.freeze(
+  Object.fromEntries(
+    PILOT_NAMES.map((name) => [name, PILOT_SUITES[name].qaScoring]),
+  ),
+);
+export function pilotUsesBytes(name) {
+  return PILOT_QA_SCORING[name].range === "source_bytes";
+}
+
 // Reports carry the pinned suite ID, while CLI arguments and CI jobs use names.
 export const PILOT_SUITES_BY_ID = Object.fromEntries(
   Object.values(PILOT_SUITES).map((config) => [config.suite, config]),

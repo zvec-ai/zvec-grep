@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   assertFullPreviewSchema,
+  benchmarkFtsArguments,
   findSchemaVariant,
   isProductPreparationFailure,
   nativeCandidate,
@@ -655,4 +656,87 @@ test("public index-readiness failures are product errors", () => {
     isProductPreparationFailure("mcp_contract", new Error("schema mismatch")),
     false,
   );
+});
+
+test("benchmarkFtsArguments preserves zg defaults unless a language preset is configured", async () => {
+  let calls = 0;
+  const unexpectedCall = async () => {
+    calls += 1;
+    throw new Error("should not inspect index help for default FTS");
+  };
+  assert.deepEqual(
+    await benchmarkFtsArguments("zg", { runCommand: unexpectedCall }),
+    [],
+  );
+  assert.deepEqual(
+    await benchmarkFtsArguments("zg", {
+      ftsLang: null,
+      cwd: "/tmp/corpus",
+      runCommand: unexpectedCall,
+    }),
+    [],
+  );
+  assert.equal(calls, 0);
+
+  const modernHelp = `Index options:
+  --fts-lang <name>  Expand an FTS language preset
+  --embedding <model>  Single text embedding model
+`;
+  const legacyHelp = `Index options:
+  --embedding <model>  Single text embedding model
+`;
+  let seen;
+  assert.deepEqual(
+    await benchmarkFtsArguments("zg", {
+      ftsLang: "zh",
+      cwd: "/tmp/corpus",
+      env: { HOME: "/tmp/home" },
+      runCommand: async (cli, args, options) => {
+        seen = { cli, args, options };
+        return { stdout: modernHelp };
+      },
+    }),
+    ["--fts-lang", "zh"],
+  );
+  assert.deepEqual(seen, {
+    cli: "zg",
+    args: ["--index", "--help"],
+    options: { cwd: "/tmp/corpus", env: { HOME: "/tmp/home" } },
+  });
+  assert.deepEqual(
+    await benchmarkFtsArguments("zg", {
+      ftsLang: "zh",
+      runCommand: async () => ({ stdout: legacyHelp }),
+    }),
+    [],
+  );
+  assert.deepEqual(
+    await benchmarkFtsArguments("zg", {
+      ftsLang: "en",
+      runCommand: async () => ({ stdout: modernHelp }),
+    }),
+    ["--fts-lang", "en"],
+  );
+  await assert.rejects(
+    benchmarkFtsArguments("zg", {
+      ftsLang: "en",
+      runCommand: async () => ({ stdout: legacyHelp }),
+    }),
+    /does not support --fts-lang en/,
+  );
+  await assert.rejects(
+    benchmarkFtsArguments("zg", {
+      ftsLang: "zh",
+      runCommand: async () => ({ stdout: "Usage: zg\n" }),
+    }),
+    /expected index help/,
+  );
+  for (const invalid of ["", "zh en", 123])
+    await assert.rejects(
+      benchmarkFtsArguments("zg", {
+        ftsLang: invalid,
+        runCommand: unexpectedCall,
+      }),
+      /invalid benchmark FTS language preset/,
+    );
 });

@@ -1,6 +1,8 @@
-# Search a Git commit with managed grep
+# Search a Git commit with embedded ripgrep
 
-Run from the root of a Git worktree with the requested objects available locally.
+Run from any directory in a Git worktree with the requested objects available
+locally. The CLI searches that directory and its descendants at the selected
+commit. The Rust API uses the supplied search root.
 
 ```sh
 zg --rg --rev HEAD -F -i 'SearchOptions' -- src/
@@ -9,43 +11,44 @@ commit=$(git rev-parse HEAD)
 zg --rg --rev "$commit" -F -m 101 -e 'SearchOptions'
 ```
 
-Without `--rev`, managed grep retains its working-tree behavior. With `--rev`,
-it searches regular files tracked in the requested tree, including hidden and
+With `--rev`, ripgrep searches regular files tracked in the tree, including hidden and
 ignored files. Symlinks and submodule entries are skipped. No checkout, index
 build, model or running daemon is needed. Direct, server and auto modes all
 run this search locally.
 
-A revision is resolved once per call. Pin a full commit ID across calls when a
-branch might move. gix reads local objects in process for full commit IDs.
-Named revisions, abbreviations and tags use `git rev-parse` to resolve the
-tree. If gix cannot open the repository, Git can supply the tree and blobs via
-`ls-tree` and `cat-file`. Missing objects and invalid revisions fail the
-query. A revision search never substitutes working-tree files for Git blobs.
+Each query resolves one commit. The embedded gix library reads trees and
+blobs directly and handles branches, tags, abbreviated or full commit IDs
+and expressions such as `HEAD~1`. Commit-message searches such as
+`HEAD^{/fix|revert}` and named references in reftable repositories require
+`git rev-parse` to select the commit.
+Pin a full ID across calls when a branch might move. Unsupported revision
+expressions and unreadable objects return errors. Searches never substitute
+working files for Git blobs.
 
-Use repository-relative UTF-8 arguments to select files and directory prefixes.
-On Unix, searches also include tracked files with non-UTF-8 names. Text output
-quotes those paths and escapes non-ASCII bytes, for example `"src/a-\xff.rs"`.
-Paths beginning with a double quote are also quoted to avoid ambiguity.
-Other platforms skip selected paths they cannot represent and report a count
-on stderr. Paths excluded by filters produce no warning.
+Paths are relative to the search root. Absolute paths inside that root also
+work. As with `git grep <pattern> <rev> -- <paths>`, paths absent from the
+tree are ignored. A directory absent from that commit has no matches.
+Search and `--files` exit with 0 for matches and 1 for no matches. Invalid
+revisions, paths outside the search root and object read errors exit with 2.
 
-Use managed grep globs and file types to narrow the selection. The matching
-syntax and binary detection follow the embedded grep engine. Git pathspec
-magic, PCRE, text conversion drivers and Git attribute overrides are outside
-this interface. File discovery (`--files`), symlink traversal (`--follow`),
-custom ignore files and filesystem modification times cannot be combined
-with `--rev`. Pattern files supplied with `-f` are local query inputs.
+Both modes label paths as `REV:path`. Use `--files -0` for NUL-delimited
+paths or `--json` for structured matches. On Unix, ripgrep preserves raw
+filename bytes. Other platforms report skipped unrepresentable paths.
 
-The same matcher processes every selected blob, with context from the
-same tree. Hits are ordered by relative path bytes and position before the
-global limit is applied. Matching lines retain trailing whitespace and CR
-unless `--crlf` treats CR as part of the line terminator. Use `-j` to limit
-search threads and `--debug` to see the revision and object reader.
+Use ripgrep globs, file types and `-P` for PCRE2. A pattern file supplied
+with `-f` is a local input. Git blobs are searched as stored, including PDFs.
+Use `--encoding` for transcoding. Symlink traversal, custom ignore files,
+modification times, `--pre` and compressed search require working files.
+Revision searches support ascending path order. `--rev --files` does not
+accept `--max-filesize`.
+
+Matches are printed in Git path order. Use `-j` to limit search threads
+and `-m` to limit matches per file.
 
 ## Regression tests
 
 From the Rust workspace, run the cross-process tests in a temporary repository.
 
 ```sh
-cargo test --locked -p zg --test rg_revision
+cargo test --locked -p zg-cli --test rg_revision
 ```

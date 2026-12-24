@@ -1,5 +1,7 @@
 //! Engine-owned file matching and filesystem selection policy.
 
+use ripgrep::ignore;
+
 mod matcher;
 mod policy;
 

@@ -3,7 +3,9 @@
 //! are available.
 use super::{
     ChunkOptions, ExtractionOutput, TextSource,
-    extractors::pdf::{PdfExtractionPort, PdfExtractionService, PdfMarkdownSource},
+    extractors::pdf::{
+        PdfExtractionError, PdfExtractionPort, PdfExtractionService, PdfMarkdownSource,
+    },
 };
 use crate::{
     EngineError, ErrorReport,
@@ -17,6 +19,31 @@ use tokio_util::sync::CancellationToken;
 /// Whether file preparation supports the detected formats.
 pub(crate) fn supports(formats: &[FileFormat]) -> bool {
     source_kind(formats).is_some()
+}
+
+/// Preview searchable content for consent without rendering PDF pages, loading
+/// layout models, or collecting the file graph.
+pub(crate) fn preview_fragments(
+    path: &SourcePath,
+    formats: &[FileFormat],
+    bytes: Vec<u8>,
+    signal: &CancellationToken,
+) -> Result<Vec<super::ExtractedEntity>, EngineError> {
+    let source = match source_kind(formats) {
+        Some(SourceKind::Text) => prepare_text(path, formats, bytes)?,
+        Some(SourceKind::Image) => prepare_image(bytes)?,
+        Some(SourceKind::Pdf) => Some(PreparedSource::Pdf(
+            super::extractors::pdf::native_text(&bytes, signal)
+                .map_err(PdfExtractionError::into_engine_error)?,
+        )),
+        None => None,
+    };
+    let Some(source) = source else {
+        return Ok(Vec::new());
+    };
+    Ok(source
+        .extract(path, formats, ChunkOptions::default(), false)?
+        .fragments)
 }
 
 pub(crate) struct ExtractionService {
@@ -64,7 +91,7 @@ pub(crate) struct ExtractionOperation<'a> {
 
 impl ExtractionOperation<'_> {
     /// Prepares a source for extraction. Returns `Ok(None)` for binary content
-    /// at a text-typed path or for an empty image of a supported format.
+    /// at a text-typed path or for an empty or unsupported image.
     pub(crate) async fn prepare(
         &mut self,
         request: ExtractionRequest<'_>,
@@ -90,7 +117,9 @@ impl ExtractionOperation<'_> {
         }
         match kind {
             SourceKind::Text => prepare_text(path, formats, bytes),
-            SourceKind::Image(format) => prepare_image(format, bytes),
+            SourceKind::Image => {
+                super::image::run_image_task(Some(signal), move || prepare_image(bytes)).await
+            }
             SourceKind::Pdf => self
                 .prepare_pdf(path, bytes, signal, on_progress)
                 .await
@@ -212,23 +241,15 @@ fn prepare_text(
     }
 }
 
-fn prepare_image(
-    format: FileFormat,
-    bytes: Vec<u8>,
-) -> Result<Option<PreparedSource>, EngineError> {
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    ImageContent::new(bytes, format)
-        .map(PreparedSource::Image)
-        .map(Some)
+fn prepare_image(bytes: Vec<u8>) -> Result<Option<PreparedSource>, EngineError> {
+    Ok(super::image::index_image(bytes)?.map(PreparedSource::Image))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum SourceKind {
     Text,
     Pdf,
-    Image(FileFormat),
+    Image,
 }
 
 fn source_kind(formats: &[FileFormat]) -> Option<SourceKind> {
@@ -239,8 +260,8 @@ fn source_kind(formats: &[FileFormat]) -> Option<SourceKind> {
         return formats
             .iter()
             .copied()
-            .find(|format| is_supported_image(*format))
-            .map(SourceKind::Image);
+            .any(is_supported_image)
+            .then_some(SourceKind::Image);
     }
     if FileCategory::Code.matches_any(formats)
         || FileCategory::Data.matches_any(formats)
