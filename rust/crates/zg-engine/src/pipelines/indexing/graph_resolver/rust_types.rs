@@ -7,57 +7,16 @@ use std::sync::Arc;
 
 use tree_sitter::{Node, Parser};
 
-use crate::domain::{EntityId, SymbolType};
+use crate::domain::EntityId;
 
-use super::super::pipeline::throw_if_cancelled;
 use super::{ConfigDependencies, IndexStore, ResolutionSnapshot, RuleCaches, is_type_scope};
-use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub(super) struct TypeCache {
-    identities: HashMap<(u32, String), CachedIdentity>,
-    expanded: HashMap<(u32, String), NodeExpansion>,
-    declared_types: HashMap<(u32, String), bool>,
-    rust_parser: Option<Parser>,
+    identities: HashMap<(u32, String), (u32, String)>,
     imports: HashMap<u32, Arc<Imports>>,
     modules: HashMap<u32, Module>,
     crate_directories: HashMap<String, Option<String>>,
-    #[cfg(test)]
-    pub(super) metadata_fetches: usize,
-}
-
-/// Bounded join-semilattice over the terminal type declarations reachable from
-/// one `(file, scope)` node in the static import graph. Caching each queried
-/// root node (and any acyclic single-successor prefix leading out of it) as
-/// `F(T(node))` and joining cached entries during subsequent traversals is
-/// provably order-independent across arbitrary DAGs and cycles.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum CachedIdentity {
-    /// Zero terminal declarations reachable (a pure import cycle).
-    Unresolved,
-    /// Exactly one terminal declaration reachable.
-    Unique((u32, String)),
-    /// Two or more distinct terminal declarations reachable.
-    Ambiguous,
-}
-
-impl CachedIdentity {
-    fn join(&mut self, other: &Self) {
-        match (&*self, other) {
-            (_, Self::Unresolved) | (Self::Ambiguous, _) => {}
-            (Self::Unresolved, _) | (_, Self::Ambiguous) => *self = other.clone(),
-            (Self::Unique(left), Self::Unique(right)) if left == right => {}
-            (Self::Unique(_), Self::Unique(_)) => *self = Self::Ambiguous,
-        }
-    }
-
-    fn record_terminal(&mut self, terminal: (u32, String)) {
-        match self {
-            Self::Unresolved => *self = Self::Unique(terminal),
-            Self::Unique(existing) if *existing == terminal => {}
-            Self::Unique(_) | Self::Ambiguous => *self = Self::Ambiguous,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -72,130 +31,54 @@ struct Module {
     directory: String,
 }
 
-#[derive(Clone)]
-enum NodeExpansion {
-    Terminal,
-    Neighbors(Vec<(u32, String)>),
-}
-
-/// Resolves a Rust type identity by full iterative reachability over the
-/// finite `(file, scope)` import graph (named reexports and glob reexports),
-/// with no arbitrary hop cutoff, memoized node expansion/metadata checks,
-/// order-independent semilattice caching, and cancellation checks. Pure cycles
-/// and ambiguous multi-target globs fall back to `(file, scope)` so same-file
-/// calls keep resolving while cross-file mismatches stay blocked.
 pub(super) fn identity(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     file: u32,
     scope: &str,
     caches: &mut RuleCaches,
-    signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<(u32, String)> {
-    throw_if_cancelled(signal)?;
-    let root = (file, scope.to_owned());
-    if let Some(cached) = caches.rust_types.identities.get(&root) {
-        return Ok(materialize_identity(cached, &root));
-    }
-    let mut visited = HashSet::from([root.clone()]);
-    let mut worklist = vec![root.clone()];
-    // Nodes along the initial single-successor prefix (out-degree 1) share the
-    // exact same reachable terminal set as `root`, so all of them can be
-    // backfilled into `identities` once `outcome` is known.
-    let mut single_chain = vec![root.clone()];
-    let mut tracing_chain = true;
-    let mut outcome = CachedIdentity::Unresolved;
-    while let Some(current) = worklist.pop() {
-        throw_if_cancelled(signal)?;
-        if current != root
-            && let Some(cached) = caches.rust_types.identities.get(&current)
-        {
-            outcome.join(cached);
-            if outcome == CachedIdentity::Ambiguous {
-                break;
-            }
-            continue;
-        }
-        match expand_node_cached(store, snapshot, &current, caches)? {
-            NodeExpansion::Terminal => {
-                outcome.record_terminal(current);
-                if outcome == CachedIdentity::Ambiguous {
-                    break;
-                }
-            }
-            NodeExpansion::Neighbors(neighbors) => {
-                if neighbors.len() != 1 {
-                    tracing_chain = false;
-                }
-                for next in neighbors {
-                    if visited.insert(next.clone()) {
-                        if tracing_chain {
-                            single_chain.push(next.clone());
-                        }
-                        worklist.push(next);
-                    }
-                }
-            }
-        }
-    }
-    let resolved = materialize_identity(&outcome, &root);
-    for node in single_chain {
-        caches
-            .rust_types
-            .identities
-            .entry(node)
-            .or_insert_with(|| outcome.clone());
-    }
-    Ok(resolved)
+    identity_inner(store, snapshot, file, scope, caches, 8)
 }
 
-fn expand_node_cached(
+fn identity_inner(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
-    current: &(u32, String),
+    file: u32,
+    scope: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<NodeExpansion> {
-    if let Some(cached) = caches.rust_types.expanded.get(current) {
-        return Ok(cached.clone());
+    remaining: usize,
+) -> crate::EngineResult<(u32, String)> {
+    let key = (file, scope.to_owned());
+    if let Some(identity) = caches.rust_types.identities.get(&key) {
+        return Ok(identity.clone());
     }
-    let expansion = expand_node(store, snapshot, current, caches)?;
+    // Seed the local identity to bound cycles in reexports. Keep arguments:
+    // dropping them would conflate concrete specialized impls.
     caches
         .rust_types
-        .expanded
-        .insert(current.clone(), expansion.clone());
-    Ok(expansion)
-}
-
-fn expand_node(
-    store: &IndexStore,
-    snapshot: &ResolutionSnapshot,
-    current: &(u32, String),
-    caches: &mut RuleCaches,
-) -> crate::EngineResult<NodeExpansion> {
-    let (cur_file, cur_scope) = current;
-    let (name, arguments) = cur_scope
-        .find('<')
-        .map_or((cur_scope.as_str(), ""), |at| cur_scope.split_at(at));
-    // A local type declaration in this file defines `name`'s canonical
-    // identity; file-aggregated imports from nested `mod tests` or local
-    // function scopes must never override the file's own declaration.
-    if declares_type(store, snapshot, *cur_file, name, caches)? {
-        return Ok(NodeExpansion::Terminal);
+        .identities
+        .insert(key.clone(), key.clone());
+    if remaining == 0 {
+        return Ok(key);
     }
-    let imports = imports(store, *cur_file, caches)?;
+    let (name, arguments) = scope.find('<').map_or((scope, ""), |at| scope.split_at(at));
+    let imports = imports(store, file, caches)?;
     let path = match imports.named.get(name) {
         Some(Some(path)) => Some(path.as_str()),
-        Some(None) => return Ok(NodeExpansion::Terminal),
-        None if imports.globs.is_empty() => return Ok(NodeExpansion::Terminal),
+        Some(None) => return Ok(key),
+        None if imports.globs.is_empty() || declares_type(store, snapshot, file, name)? => {
+            return Ok(key);
+        }
         None => None,
     };
-    let Some(source) = snapshot.file_path(*cur_file) else {
-        return Ok(NodeExpansion::Terminal);
+    let Some(source) = snapshot.file_path(file) else {
+        return Ok(key);
     };
     let context = caches
         .rust_types
         .modules
-        .entry(*cur_file)
+        .entry(file)
         .or_insert_with(|| {
             Module::new(
                 source,
@@ -205,157 +88,115 @@ fn expand_node(
             )
         })
         .clone();
-    if let Some(path) = path {
-        return Ok(
-            match named_target(snapshot, *cur_file, path, arguments, &context) {
-                Some(next) => NodeExpansion::Neighbors(vec![next]),
-                None => NodeExpansion::Terminal,
-            },
-        );
-    }
-    let Some(targets) = collect_glob_targets(snapshot, current, &context, &imports.globs) else {
-        return Ok(NodeExpansion::Terminal);
+    let Some(path) = path else {
+        let result = glob_identity(
+            store,
+            snapshot,
+            &key,
+            &context,
+            &imports.globs,
+            caches,
+            remaining,
+        )?
+        .unwrap_or_else(|| key.clone());
+        caches.rust_types.identities.insert(key, result.clone());
+        return Ok(result);
     };
-    if targets.is_empty() {
-        return Ok(NodeExpansion::Terminal);
-    }
-    Ok(NodeExpansion::Neighbors(
-        targets
-            .into_iter()
-            .map(|target_file| (target_file, cur_scope.clone()))
-            .collect(),
-    ))
-}
-
-fn materialize_identity(cached: &CachedIdentity, root: &(u32, String)) -> (u32, String) {
-    match cached {
-        CachedIdentity::Unique(target) => target.clone(),
-        CachedIdentity::Unresolved | CachedIdentity::Ambiguous => root.clone(),
-    }
-}
-
-fn named_target(
-    snapshot: &ResolutionSnapshot,
-    file: u32,
-    path: &str,
-    arguments: &str,
-    context: &Module,
-) -> Option<(u32, String)> {
-    let (module, original) = path.rsplit_once("::")?;
+    let Some((module, original)) = path.rsplit_once("::") else {
+        return Ok(key);
+    };
     let mut targets = context.files(snapshot, file, module);
     if targets.len() > 1 {
         // A package may have both lib.rs and main.rs; the indexed type must
         // select one rather than arbitrarily picking an entry point.
-        targets.retain(|target_file| {
+        targets.retain(|file| {
             snapshot
                 .lookup_candidates(original)
                 .unwrap_or_default()
                 .iter()
                 .any(|hit| {
-                    hit.file_id == *target_file
+                    hit.file_id == *file
                         && hit.qualified_name == original
                         && hit.symbol_type.is_some_and(is_type_scope)
                 })
         });
     }
-    if targets.len() == 1 {
-        Some((
+    let result = if targets.len() == 1 {
+        identity_inner(
+            store,
+            snapshot,
             *targets.iter().next().expect("one module"),
-            format!("{original}{arguments}"),
-        ))
+            &format!("{original}{arguments}"),
+            caches,
+            remaining - 1,
+        )?
     } else {
-        None
-    }
+        key.clone()
+    };
+    caches.rust_types.identities.insert(key, result.clone());
+    Ok(result)
 }
 
 /// An impl block is indexed as a class too, but does not declare a local type
-/// that can shadow a glob or nested import. Read signatures only for this
-/// file's type candidates when `declares_type` was not already recorded, and
-/// memoize the result per `(file, name)` across the sweep.
+/// that can shadow a glob. Read signatures only for this file's type candidates.
 fn declares_type(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     file: u32,
     name: &str,
-    caches: &mut RuleCaches,
 ) -> crate::EngineResult<bool> {
-    let cache_key = (file, name.to_owned());
-    if let Some(&declared) = caches.rust_types.declared_types.get(&cache_key) {
-        return Ok(declared);
-    }
-    let tail = name.rsplit("::").next().unwrap_or(name);
-    let matches: Vec<_> = snapshot
-        .lookup_candidates(tail)
+    let ids = snapshot
+        .lookup_candidates(name)
         .unwrap_or_default()
         .iter()
-        .filter(|hit| {
-            hit.file_id == file
-                && hit.qualified_name == name
-                && hit
-                    .symbol_type
-                    .is_none_or(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
+        .filter(|hit| hit.file_id == file && hit.qualified_name == name)
+        .map(|hit| EntityId::from_string(hit.entity_id.clone()))
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let metadata = store.read_snapshot(|view| view.fetch_code_metadata(&ids))?;
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .expect("Rust grammar");
+    Ok(metadata.values().any(|(_, metadata)| {
+        let Some(signature) = &metadata.signature else {
+            // Without a signature, this could be a local type declaration.
+            return true;
+        };
+        let Some(tree) = parser.parse(format!("{signature} {{}}"), None) else {
+            return true;
+        };
+        let mut cursor = tree.root_node().walk();
+        tree.root_node().named_children(&mut cursor).any(|node| {
+            matches!(
+                node.kind(),
+                "struct_item" | "enum_item" | "trait_item" | "union_item" | "type_item"
+            )
         })
-        .collect();
-    let declared = if matches.is_empty() {
-        false
-    } else if matches.iter().any(|hit| hit.declares_type) {
-        true
-    } else {
-        let ids = matches
-            .into_iter()
-            .map(|hit| EntityId::from_string(hit.entity_id.clone()))
-            .collect::<Vec<_>>();
-        #[cfg(test)]
-        {
-            caches.rust_types.metadata_fetches += 1;
-        }
-        let metadata = store.read_snapshot(|view| view.fetch_code_metadata(&ids))?;
-        let parser = caches.rust_types.rust_parser.get_or_insert_with(|| {
-            let mut parser = Parser::new();
-            parser
-                .set_language(&tree_sitter_rust::LANGUAGE.into())
-                .expect("Rust grammar");
-            parser
-        });
-        metadata.values().any(|(_, metadata)| {
-            let Some(signature) = &metadata.signature else {
-                // Without a signature, this could be a local type declaration.
-                return true;
-            };
-            let Some(tree) = parser.parse(format!("{signature} {{}}"), None) else {
-                return true;
-            };
-            let mut cursor = tree.root_node().walk();
-            tree.root_node().named_children(&mut cursor).any(|node| {
-                matches!(
-                    node.kind(),
-                    "struct_item" | "enum_item" | "trait_item" | "union_item" | "type_item"
-                )
-            })
-        })
-    };
-    caches.rust_types.declared_types.insert(cache_key, declared);
-    Ok(declared)
+    }))
 }
 
-/// Collects the deterministic set of indexed candidate files reachable in one
-/// glob step from `key`. Returns `None` when `key`'s name has no indexed
-/// candidates or any glob names an unindexed module that could introduce a
-/// conflicting type.
-fn collect_glob_targets(
+fn glob_identity(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     key: &(u32, String),
     context: &Module,
     globs: &[String],
-) -> Option<Vec<u32>> {
+    caches: &mut RuleCaches,
+    remaining: usize,
+) -> crate::EngineResult<Option<(u32, String)>> {
     let name = key.1.split('<').next().unwrap_or(&key.1);
-    let candidates = snapshot.lookup_candidates(name)?;
-    let mut targets = Vec::new();
+    let Some(candidates) = snapshot.lookup_candidates(name) else {
+        return Ok(None);
+    };
+    let mut target = None;
     for module in globs {
         let files = context.files(snapshot, key.0, module);
         if files.is_empty() {
             // An unindexed glob could introduce another same-named type.
-            return None;
+            return Ok(None);
         }
         for file in files {
             if !candidates.iter().any(|hit| {
@@ -365,13 +206,17 @@ fn collect_glob_targets(
             }) {
                 continue;
             }
-            if !targets.contains(&file) {
-                targets.push(file);
+            let identity = identity_inner(store, snapshot, file, &key.1, caches, remaining - 1)?;
+            if target
+                .as_ref()
+                .is_some_and(|previous| previous != &identity)
+            {
+                return Ok(None);
             }
+            target = Some(identity);
         }
     }
-    targets.sort_unstable();
-    Some(targets)
+    Ok(target)
 }
 
 fn imports(

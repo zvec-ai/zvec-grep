@@ -281,26 +281,6 @@ fn type_definition(
     })
 }
 
-pub(super) fn resolve_java_type(
-    store: &IndexStore,
-    snapshot: &ResolutionSnapshot,
-    stored: &StoredPendingRef,
-    caches: &mut RuleCaches,
-    ty: &str,
-    file_id: u32,
-) -> crate::EngineResult<Option<NameIndexEntry>> {
-    java_type_definition(
-        store,
-        snapshot,
-        stored,
-        caches,
-        &Binding {
-            ty: ty.to_owned(),
-            file_id,
-        },
-    )
-}
-
 /// Java types are scoped by their declaration/import and package. An explicit
 /// external import must not fall back to an unrelated same-named local class.
 fn java_type_definition(
@@ -331,15 +311,20 @@ fn java_type_definition(
     let imports = caches.imports(store, binding.file_id)?;
     let explicit: Vec<_> = imports
         .iter()
-        .filter(|import| {
-            java_wildcard_prefix(import).is_none()
-                && import.specifier.rsplit('.').next() == Some(short)
-        })
+        .filter(|import| import.specifier.rsplit('.').next() == Some(short))
         .collect();
-    let package = snapshot.file_package(binding.file_id);
+    let package = snapshot
+        .entity_record(&stored.reference.owner_id)
+        .and_then(|owner| snapshot.lookup_candidates(&owner.name))
+        .and_then(|hits| {
+            hits.iter()
+                .find(|hit| hit.entity_id == stored.reference.owner_id)
+        })
+        .and_then(|hit| hit.package.as_deref());
     // A current-package type wins over on-demand imports. Single-type
     // imports remain authoritative, including imports we cannot resolve.
     let same_package = binding.file_id == stored.file_id
+        && package.is_some()
         && candidates
             .iter()
             .any(|hit| hit.package.as_deref() == package && hit.qualified_name == name);
@@ -377,7 +362,7 @@ fn java_type_definition(
     })
 }
 
-pub(super) fn java_wildcard_prefix(import: &super::ImportReference) -> Option<&str> {
+fn java_wildcard_prefix(import: &super::ImportReference) -> Option<&str> {
     import.specifier.strip_suffix(".*").or_else(|| {
         // Earlier extraction omitted `.*` from the saved path, but retained
         // the original import declaration. Existing indexes need not be rebuilt.
@@ -473,7 +458,7 @@ pub(super) fn resolve_java_constructor(
         stored
             .reference
             .arity
-            .and_then(|arity| super::unique_scoped_arity_match(constructors.into_iter(), arity))
+            .and_then(|arity| super::unique_arity_match(constructors.into_iter(), arity))
     };
     Ok(Some(target.map_or(Outcome::Deferred, |hit| {
         Outcome::Resolved {
@@ -810,7 +795,6 @@ pub(super) fn resolve(
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
-    signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> crate::EngineResult<Option<Resolution>> {
     if stored.reference.ref_kind != super::GraphEdgeKind::Calls {
         return Ok(None);
@@ -849,17 +833,31 @@ pub(super) fn resolve(
             _ => None,
         });
     }
-    let Some((binding, static_receiver)) = receiver_root_binding(
-        store,
-        snapshot,
-        stored,
-        caches,
-        receiver,
-        root,
-        parts.peek().is_none(),
-    )?
-    else {
-        return Ok(None);
+    let binding = if receiver.starts_with("ReturnType<typeof ") {
+        Binding {
+            ty: receiver.to_owned(),
+            file_id: stored.file_id,
+        }
+    } else if root == "this" {
+        let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
+            return Ok(None);
+        };
+        let Some((scope, _)) = owner.qualified_name.rsplit_once("::") else {
+            return Ok(None);
+        };
+        Binding {
+            ty: scope.to_owned(),
+            file_id: stored.file_id,
+        }
+    } else {
+        match lexical_binding(store, snapshot, stored, caches, root)? {
+            Some(binding) => binding,
+            None if stored.language == "java" => Binding {
+                ty: root.to_owned(),
+                file_id: stored.file_id,
+            },
+            None => return Ok(None),
+        }
     };
     let Some(mut owner) = type_definition(store, snapshot, stored, caches, &binding)? else {
         return Ok(None);
@@ -890,70 +888,7 @@ pub(super) fn resolve(
         };
         owner = next;
     }
-    resolve_member(
-        store,
-        snapshot,
-        stored,
-        hits,
-        MemberTarget {
-            owner: &owner,
-            static_only: static_receiver,
-        },
-        caches,
-        signal,
-    )
-}
-
-fn receiver_root_binding(
-    store: &IndexStore,
-    snapshot: &ResolutionSnapshot,
-    stored: &StoredPendingRef,
-    caches: &mut RuleCaches,
-    receiver: &str,
-    root: &str,
-    single_segment: bool,
-) -> crate::EngineResult<Option<(Binding, bool)>> {
-    if receiver.starts_with("ReturnType<typeof ") {
-        return Ok(Some((
-            Binding {
-                ty: receiver.to_owned(),
-                file_id: stored.file_id,
-            },
-            false,
-        )));
-    }
-    if root == "this" {
-        let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
-            return Ok(None);
-        };
-        let Some((scope, _)) = owner.qualified_name.rsplit_once("::") else {
-            return Ok(None);
-        };
-        return Ok(Some((
-            Binding {
-                ty: scope.to_owned(),
-                file_id: stored.file_id,
-            },
-            false,
-        )));
-    }
-    match lexical_binding(store, snapshot, stored, caches, root)? {
-        Some(binding) => Ok(Some((binding, false))),
-        None if stored.language == "java" => Ok(Some((
-            Binding {
-                ty: root.to_owned(),
-                file_id: stored.file_id,
-            },
-            single_segment,
-        ))),
-        None => Ok(None),
-    }
-}
-
-#[derive(Clone, Copy)]
-struct MemberTarget<'a> {
-    owner: &'a NameIndexEntry,
-    static_only: bool,
+    resolve_member(store, snapshot, stored, hits, &owner, caches)
 }
 
 fn resolve_member(
@@ -961,11 +896,9 @@ fn resolve_member(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
-    target: MemberTarget<'_>,
+    owner: &NameIndexEntry,
     caches: &mut RuleCaches,
-    signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> crate::EngineResult<Option<Resolution>> {
-    let owner = target.owner;
     let own: Vec<_> = hits
         .iter()
         .filter(|hit| {
@@ -980,25 +913,11 @@ fn resolve_member(
                     .rsplit_once("::")
                     .is_some_and(|(scope, _)| scope == owner.qualified_name)
         })
-        .copied()
         .collect();
     if let [hit] = own.as_slice() {
         return Ok(Some(member_resolution(stored, hit)));
     }
     if !own.is_empty() {
-        if stored.language == "java" {
-            return resolve_java_scoped_overload(
-                store,
-                snapshot,
-                stored,
-                &own,
-                &owner.entity_id,
-                (!target.static_only).then_some(owner.entity_id.as_str()),
-                target.static_only,
-                caches,
-                signal,
-            );
-        }
         return Ok(None);
     }
     if stored.language == "go" {
@@ -1031,120 +950,14 @@ fn resolve_member(
         })
         .copied()
         .collect();
-    if let Some(resolution) = bind_hierarchy_member(
+    Ok(bind_hierarchy_member(
         snapshot,
         stored,
         &hierarchy_hits,
         Some(&root),
         &scopes,
         branched,
-    ) {
-        return Ok(Some(resolution));
-    }
-    if stored.language == "java" && !branched {
-        return resolve_java_inherited_overload(
-            store,
-            snapshot,
-            stored,
-            &hierarchy_hits,
-            &scopes[1..],
-            target,
-            caches,
-            signal,
-        );
-    }
-    Ok(None)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "carries store, snapshot, ref, hierarchy hits/scopes, receiver target, cache, and signal"
-)]
-fn resolve_java_inherited_overload(
-    store: &IndexStore,
-    snapshot: &ResolutionSnapshot,
-    stored: &StoredPendingRef,
-    hierarchy_hits: &[&NameIndexEntry],
-    base_scopes: &[super::ClassScope],
-    target: MemberTarget<'_>,
-    caches: &mut RuleCaches,
-    signal: Option<&tokio_util::sync::CancellationToken>,
-) -> crate::EngineResult<Option<Resolution>> {
-    for scope in base_scopes {
-        let declarations =
-            super::declarations_in(snapshot, hierarchy_hits, scope, &stored.language);
-        if declarations.is_empty() {
-            continue;
-        }
-        if let Some(base_id) = scope.entity.as_deref()
-            && scope.declared_in.is_some()
-        {
-            return resolve_java_scoped_overload(
-                store,
-                snapshot,
-                stored,
-                &declarations,
-                base_id,
-                (!target.static_only).then_some(target.owner.entity_id.as_str()),
-                target.static_only,
-                caches,
-                signal,
-            );
-        }
-        break;
-    }
-    Ok(None)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "carries store, snapshot, ref, overload set, declaring/receiver types, static flag, cache, and signal"
-)]
-fn resolve_java_scoped_overload(
-    store: &IndexStore,
-    snapshot: &ResolutionSnapshot,
-    stored: &StoredPendingRef,
-    candidates: &[&NameIndexEntry],
-    declaring_type_id: &str,
-    receiver_type_id: Option<&str>,
-    static_only: bool,
-    caches: &mut RuleCaches,
-    signal: Option<&tokio_util::sync::CancellationToken>,
-) -> crate::EngineResult<Option<Resolution>> {
-    let Some(arity) = stored.reference.arity else {
-        return Ok(None);
-    };
-    let mut accessible = Vec::with_capacity(candidates.len());
-    for &hit in candidates {
-        let require_static = static_only && hit.java_visibility.is_some();
-        if super::java_method_accessible(
-            store,
-            snapshot,
-            stored,
-            hit,
-            require_static,
-            receiver_type_id,
-            caches,
-            signal,
-        )? {
-            accessible.push(hit);
-        }
-    }
-    let Some(hit) = super::unique_scoped_arity_match(accessible.into_iter(), arity) else {
-        return Ok(None);
-    };
-    // Only a fixed 0-arg overload on `declaring_type_id` is guaranteed to beat
-    // any inherited overload from its own bases. For varargs or non-zero
-    // arities, stay conservative when `declaring_type_id` has bases that may
-    // supply a better-matching fixed overload.
-    let fixed_zero = arity == 0 && hit.java_varargs_min_arity.is_none();
-    if !fixed_zero {
-        let (resolved_bases, pending_bases) = store.inheritance_bases(declaring_type_id)?;
-        if !resolved_bases.is_empty() || !pending_bases.is_empty() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(member_resolution(stored, hit)))
+    ))
 }
 
 fn named_import(
@@ -1793,7 +1606,6 @@ pub(super) fn resolve_call(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     caches: &mut RuleCaches,
-    signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> crate::EngineResult<Option<Outcome>> {
     let name = stored.reference.receiver_name.as_ref().map_or_else(
         || stored.name_tail.clone(),
@@ -1802,7 +1614,7 @@ pub(super) fn resolve_call(
     let value = lookup_value(store, snapshot, stored, caches, &name)?;
     if matches!(value, Some(ValueLookup::Receiver)) {
         // Skip namespace-import fallbacks when a lexical receiver shadows them.
-        return super::classify_names(store, snapshot, stored, caches, signal).map(Some);
+        return super::classify_names(store, snapshot, stored, caches).map(Some);
     }
     let authoritative = value.is_some();
     let target = match value {

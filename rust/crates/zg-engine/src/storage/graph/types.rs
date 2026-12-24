@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::domain::{EdgeProvenance, MemberAlias, PendingRef, SymbolType, Visibility};
+use crate::domain::{EdgeProvenance, MemberAlias, PendingRef, SymbolType};
 
 /// Extensible evidence attached to edges and unresolved references.
 pub(crate) type Metadata = BTreeMap<String, Value>;
@@ -59,19 +59,6 @@ pub(crate) struct NameIndexEntry {
     /// Required parameter count and whether a trailing C# `params` accepts
     /// additional arguments. Absent for fixed-arity declarations.
     pub csharp_variable_arity: Option<(u32, bool)>,
-    /// Minimum argument count when a Java method or constructor declares a
-    /// trailing varargs (`spread_parameter`), accepting any count `>= min_arity`.
-    /// Derived for the in-memory snapshot; `None` for fixed-arity declarations
-    /// and other languages.
-    pub java_varargs_min_arity: Option<u8>,
-    /// Whether a Java declaration carries the `static` modifier. Derived for
-    /// the in-memory snapshot; `false` for other languages and instance
-    /// declarations.
-    pub is_static: bool,
-    /// Declared Java access modifier (`Public`, `Protected`, `Private`, or
-    /// `Internal` for package-private). Derived for the in-memory snapshot;
-    /// `None` for other languages or missing signatures.
-    pub java_visibility: Option<Visibility>,
     /// The parameter list the declared signature states, whitespace and
     /// pointer/reference spacing normalized; `None` when the signature carries
     /// no parameter list. An equal count can describe a different C++ overload,

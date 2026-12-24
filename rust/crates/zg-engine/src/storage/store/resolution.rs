@@ -19,10 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::{IndexStore, StoreState, graph_disabled, graph_error};
 use crate::{
     EngineError, EngineResult,
-    domain::{
-        FileFormat, FileId, FileIndexStatus, FileRecord, GraphEdgeKind, SymbolType, Visibility,
-        formats_for_path,
-    },
+    domain::{FileFormat, FileId, FileIndexStatus, FileRecord, SymbolType, formats_for_path},
     storage::{
         graph::{
             DeclaredBinding, EntityRecord, ImportReference, NameIndexEntry, PendingRefPage,
@@ -50,17 +47,9 @@ pub(crate) struct ResolutionSnapshot {
     /// Owning file of every entity, metadata-bearing or not: writeback
     /// visibility must answer for any endpoint, not only named symbols.
     owners: HashMap<String, u32>,
-    /// Package declared by each Java file (`""` for default package when
-    /// recorded), used for cross-package accessibility checks.
-    file_packages: HashMap<u32, String>,
     conditional_entities: HashSet<String>,
     paths: PathIndex,
-    /// File-level module imports (`f{file_id}` targets).
     imports: HashMap<u32, Vec<u32>>,
-    /// Entity-level imports (e.g. Java `import` / `import static`, Rust `use`),
-    /// kept distinct so importing one entity does not expose unrelated siblings
-    /// in the same file.
-    imported_entities: HashMap<u32, Vec<String>>,
 }
 
 impl ResolutionSnapshot {
@@ -143,30 +132,12 @@ impl ResolutionSnapshot {
             .any(|path| path.starts_with(&directory))
     }
 
-    /// Package declared by a Java file (`""` for the default package), or
-    /// `None` for non-Java files and legacy indexes lacking package metadata.
-    pub(crate) fn file_package(&self, file_id: u32) -> Option<&str> {
-        self.file_packages.get(&file_id).map(String::as_str)
-    }
-
-    /// Files whose resolved file-level module imports one Indexed file points
-    /// at, deduplicated.
+    /// Files whose resolved imports one Indexed file points at, deduplicated.
     pub(crate) fn imported_file_ids(&self, file_id: u32) -> &[u32] {
         if !self.paths.indexed.contains(&file_id) {
             return &[];
         }
         self.imports.get(&file_id).map_or(&[], Vec::as_slice)
-    }
-
-    /// Entity IDs whose resolved entity-level imports one Indexed file names,
-    /// deduplicated.
-    pub(crate) fn imported_entity_ids(&self, file_id: u32) -> &[String] {
-        if !self.paths.indexed.contains(&file_id) {
-            return &[];
-        }
-        self.imported_entities
-            .get(&file_id)
-            .map_or(&[], Vec::as_slice)
     }
 
     /// The Indexed file owning one endpoint, or `None` when the endpoint is
@@ -270,14 +241,12 @@ struct SymbolIndex {
     names: HashMap<String, Vec<NameIndexEntry>>,
     records: HashMap<String, EntityRecord>,
     owners: HashMap<String, u32>,
-    file_packages: HashMap<u32, String>,
     conditional_entities: HashSet<String>,
 }
 
 impl SymbolIndex {
     fn read(state: &StoreState, signal: Option<&CancellationToken>) -> EngineResult<Self> {
         let mut index = Self::default();
-        let mut java_parser: Option<tree_sitter::Parser> = None;
         for (entity_id, file_id, metadata) in state.entities.list_symbol_projection(signal)? {
             index.owners.insert(entity_id.clone(), file_id.get());
             // Unnamed entities cannot be referenced by name, so they stay out
@@ -289,13 +258,7 @@ impl SymbolIndex {
             if metadata.is_conditional {
                 index.conditional_entities.insert(entity_id.clone());
             }
-            if let Some(package) = metadata.package.as_ref() {
-                index
-                    .file_packages
-                    .entry(file_id.get())
-                    .or_insert_with(|| package.clone());
-            }
-            let Some(ref name) = metadata.symbol_name else {
+            let Some(name) = metadata.symbol_name else {
                 continue;
             };
             let qualified_name = match &metadata.scope {
@@ -303,15 +266,58 @@ impl SymbolIndex {
                 None => name.clone(),
             };
             let arity = metadata.arity.and_then(|arity| u32::try_from(arity).ok());
-            let entry = build_name_index_entry(
-                &entity_id,
-                file_id.get(),
-                name,
-                &qualified_name,
+            let signature = metadata.signature.as_deref();
+            let is_csharp = metadata
+                .language
+                .is_some_and(|language| language.as_str() == "csharp");
+            let entry = NameIndexEntry {
+                entity_id: entity_id.clone(),
+                file_id: file_id.get(),
+                qualified_name: qualified_name.clone(),
+                symbol_type: metadata.symbol_type,
+                is_exported: metadata.is_exported,
                 arity,
-                &metadata,
-                &mut java_parser,
-            );
+                is_declaration: metadata.is_declaration,
+                is_constructor: (metadata
+                    .language
+                    .is_some_and(|language| language.as_str() == "java")
+                    && signature
+                        .is_some_and(|signature| java_constructor_signature(signature, &name)))
+                    || (is_csharp
+                        && metadata.symbol_type == Some(SymbolType::Function)
+                        && signature.is_some_and(|signature| {
+                            csharp_constructor_signature(signature, &name)
+                        })),
+                is_csharp_struct: is_csharp
+                    && metadata.declares_type
+                    && signature.is_some_and(csharp_struct_signature),
+                is_partial: is_csharp
+                    && metadata.declares_type
+                    && signature.is_some_and(csharp_partial_signature),
+                csharp_generic_arity: signature.filter(|_| is_csharp).and_then(|signature| {
+                    csharp_declared_generic_arity(
+                        signature,
+                        &name,
+                        metadata.declares_type,
+                        metadata.symbol_type,
+                    )
+                }),
+                csharp_variable_arity: if is_csharp && arity.is_some() {
+                    metadata
+                        .signature
+                        .as_deref()
+                        .and_then(csharp_variable_arity)
+                } else {
+                    None
+                },
+                parameters: parameter_evidence(signature),
+                package: metadata.package.clone(),
+                has_internal_linkage: metadata.has_internal_linkage,
+                declares_type: metadata.declares_type,
+                alias_of: metadata.alias_of.clone(),
+                object_members: metadata.object_members.clone(),
+                overwritten_by: metadata.overwritten_by.clone(),
+            };
             // An `export { local as exported }` clause publishes this
             // declaration under another name without the declaration spelling
             // it, so the index answers that name too: a call or import written
@@ -331,7 +337,7 @@ impl SymbolIndex {
                 entity_id.clone(),
                 EntityRecord {
                     entity_id,
-                    name: name.clone(),
+                    name,
                     qualified_name,
                     is_exported: metadata.is_exported,
                     arity,
@@ -348,73 +354,6 @@ impl SymbolIndex {
             candidates.sort_by(|left, right| left.entity_id.cmp(&right.entity_id));
         }
         Ok(index)
-    }
-}
-
-/// Builds one in-memory [`NameIndexEntry`] from projected entity code metadata.
-fn build_name_index_entry(
-    entity_id: &str,
-    file_id: u32,
-    name: &str,
-    qualified_name: &str,
-    arity: Option<u32>,
-    metadata: &crate::domain::CodeMetadata,
-    java_parser: &mut Option<tree_sitter::Parser>,
-) -> NameIndexEntry {
-    let signature = metadata.signature.as_deref();
-    let is_java = metadata
-        .language
-        .is_some_and(|language| language.as_str() == "java");
-    let is_csharp = metadata
-        .language
-        .is_some_and(|language| language.as_str() == "csharp");
-    NameIndexEntry {
-        entity_id: entity_id.to_owned(),
-        file_id,
-        qualified_name: qualified_name.to_owned(),
-        symbol_type: metadata.symbol_type,
-        is_exported: metadata.is_exported,
-        arity,
-        is_declaration: metadata.is_declaration,
-        is_constructor: (is_java
-            && signature.is_some_and(|signature| java_constructor_signature(signature, name)))
-            || (is_csharp
-                && metadata.symbol_type == Some(SymbolType::Function)
-                && signature
-                    .is_some_and(|signature| csharp_constructor_signature(signature, name))),
-        is_csharp_struct: is_csharp
-            && metadata.declares_type
-            && signature.is_some_and(csharp_struct_signature),
-        is_partial: is_csharp
-            && metadata.declares_type
-            && signature.is_some_and(csharp_partial_signature),
-        csharp_generic_arity: signature.filter(|_| is_csharp).and_then(|signature| {
-            csharp_declared_generic_arity(
-                signature,
-                name,
-                metadata.declares_type,
-                metadata.symbol_type,
-            )
-        }),
-        csharp_variable_arity: if is_csharp && arity.is_some() {
-            signature.and_then(csharp_variable_arity)
-        } else {
-            None
-        },
-        java_varargs_min_arity: if is_java && arity.is_some() {
-            signature.and_then(|signature| java_varargs_min_arity(signature, java_parser))
-        } else {
-            None
-        },
-        is_static: is_java && signature.is_some_and(java_is_static_signature),
-        java_visibility: signature.filter(|_| is_java).map(java_signature_visibility),
-        parameters: parameter_evidence(signature),
-        package: metadata.package.clone(),
-        has_internal_linkage: metadata.has_internal_linkage,
-        declares_type: metadata.declares_type,
-        alias_of: metadata.alias_of.clone(),
-        object_members: metadata.object_members.clone(),
-        overwritten_by: metadata.overwritten_by.clone(),
     }
 }
 
@@ -894,135 +833,6 @@ fn csharp_variable_arity(signature: &str) -> Option<(u32, bool)> {
     required.map(|count| (count, false))
 }
 
-/// Scans top-level identifier tokens in a Java declaration header (before its
-/// parameter list or initializer), invoking `visit` for each token outside
-/// annotations, generic brackets, and string/char literals.
-fn scan_java_header_tokens(signature: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
-    let header_end = outer_parameter_group(signature)
-        .map(|(start, _)| start.saturating_sub(1))
-        .or_else(|| signature.find('='))
-        .unwrap_or(signature.len());
-    let header = &signature[..header_end];
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut in_char = false;
-    let mut escaped = false;
-    let mut token = String::new();
-    for ch in header.chars().chain(std::iter::once(' ')) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if in_char {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '\'' {
-                in_char = false;
-            }
-            continue;
-        }
-        if depth == 0 && (ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')) {
-            token.push(ch);
-            continue;
-        }
-        if !token.is_empty() {
-            if visit(&token) {
-                return true;
-            }
-            token.clear();
-        }
-        match ch {
-            '"' => in_string = true,
-            '\'' => in_char = true,
-            '(' | '[' | '{' | '<' => depth += 1,
-            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Whether a Java declaration signature carries the top-level `static` modifier
-/// before its parameter list or initializer.
-fn java_is_static_signature(signature: &str) -> bool {
-    signature.contains("static") && scan_java_header_tokens(signature, |token| token == "static")
-}
-
-/// Declared access level of a Java signature (`Internal` represents default
-/// package-private access).
-fn java_signature_visibility(signature: &str) -> Visibility {
-    let mut visibility = Visibility::Internal;
-    scan_java_header_tokens(signature, |token| match token {
-        "public" => {
-            visibility = Visibility::Public;
-            true
-        }
-        "protected" => {
-            visibility = Visibility::Protected;
-            true
-        }
-        "private" => {
-            visibility = Visibility::Private;
-            true
-        }
-        _ => false,
-    });
-    visibility
-}
-
-/// Minimum argument count when a Java method or constructor signature declares
-/// a trailing varargs (`spread_parameter`), parsed via tree-sitter-java only
-/// when the parameter list contains `...`. Returns `None` for fixed-arity
-/// declarations.
-fn java_varargs_min_arity(signature: &str, parser: &mut Option<tree_sitter::Parser>) -> Option<u8> {
-    let (start, end) = outer_parameter_group(signature)?;
-    let params = &signature[start..end];
-    if !params.contains("...") {
-        return None;
-    }
-    let parser = parser.get_or_insert_with(|| {
-        let mut java = tree_sitter::Parser::new();
-        java.set_language(&tree_sitter_java::LANGUAGE.into())
-            .expect("Java grammar");
-        java
-    });
-    let wrapped = format!("class C {{ void m({params}) {{}} }}");
-    let tree = parser.parse(&wrapped, None)?;
-    if tree.root_node().has_error() {
-        return None;
-    }
-    let mut root_cursor = tree.root_node().walk();
-    let class_decl = tree
-        .root_node()
-        .named_children(&mut root_cursor)
-        .find(|node| node.kind() == "class_declaration")?;
-    let body = class_decl.child_by_field_name("body")?;
-    let mut body_cursor = body.walk();
-    let method = body
-        .named_children(&mut body_cursor)
-        .find(|node| node.kind() == "method_declaration")?;
-    let formal_parameters = method.child_by_field_name("parameters")?;
-    let mut fixed = 0_u8;
-    let mut has_spread = false;
-    let mut param_cursor = formal_parameters.walk();
-    for child in formal_parameters.named_children(&mut param_cursor) {
-        match child.kind() {
-            "formal_parameter" => fixed = fixed.checked_add(1)?,
-            "spread_parameter" => has_spread = true,
-            _ => {}
-        }
-    }
-    has_spread.then_some(fixed)
-}
-
 /// Constructors have no return type. Skip annotations, visibility and generic
 /// parameters before the class name; `void X()` is a method, not X's constructor.
 fn java_constructor_signature(signature: &str, name: &str) -> bool {
@@ -1230,42 +1040,27 @@ fn is_parameter_name(token: &str) -> bool {
         )
 }
 
-struct ImportScopes {
-    files: HashMap<u32, Vec<u32>>,
-    entities: HashMap<u32, Vec<String>>,
-}
-
-/// File-level (`f{file_id}`) and entity-level resolved imports of each file,
-/// deduplicated. Keeping entity targets separate prevents an entity import
-/// (such as Java `import p.B;` or Rust `use crate::b::Foo;`) from exposing
-/// unrelated definitions in `B`'s file during bare-name resolution.
+/// Files whose modules one file's resolved imports point at, deduplicated:
+/// `f{file_id}` endpoints from import-scoped resolution plus the owning files
+/// of name-unique entity targets. This is the import scope that anchors
+/// bare-name resolution.
 fn import_scopes(
     state: &StoreState,
     owners: &HashMap<String, u32>,
     indexed: &HashSet<u32>,
-) -> EngineResult<ImportScopes> {
-    let mut files: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut entities: HashMap<u32, Vec<String>> = HashMap::new();
+) -> EngineResult<HashMap<u32, Vec<u32>>> {
+    let mut scopes: HashMap<u32, Vec<u32>> = HashMap::new();
     for (file_id, target) in graph(state)?.resolved_imports().map_err(graph_error)? {
-        if let Some(target_file) = parse_file_endpoint(&target) {
-            if !indexed.contains(&target_file) {
-                continue;
-            }
-            let targets = files.entry(file_id).or_default();
-            if !targets.contains(&target_file) {
-                targets.push(target_file);
-            }
-        } else if owners
-            .get(&target)
-            .is_some_and(|owner_file| indexed.contains(owner_file))
-        {
-            let targets = entities.entry(file_id).or_default();
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
+        let target = parse_file_endpoint(&target).or_else(|| owners.get(&target).copied());
+        let Some(target) = target.filter(|target| indexed.contains(target)) else {
+            continue;
+        };
+        let targets = scopes.entry(file_id).or_default();
+        if !targets.contains(&target) {
+            targets.push(target);
         }
     }
-    Ok(ImportScopes { files, entities })
+    Ok(scopes)
 }
 
 impl IndexStore {
@@ -1291,79 +1086,30 @@ impl IndexStore {
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
-            let scopes = import_scopes(state, &symbols.owners, &paths.indexed)?;
+            let imports = import_scopes(state, &symbols.owners, &paths.indexed)?;
             Ok(ResolutionSnapshot {
                 names: symbols.names,
                 hidden_names,
                 records: symbols.records,
                 owners: symbols.owners,
-                file_packages: symbols.file_packages,
                 conditional_entities: symbols.conditional_entities,
                 paths,
-                imports: scopes.files,
-                imported_entities: scopes.entities,
+                imports,
             })
         })
     }
 
-    /// Refreshes `snapshot.imports` and `snapshot.imported_entities` from
-    /// committed `resolved` import edges without re-reading canonical symbols
-    /// from zvec. Called after Phase 1 resolves pending `imports` so Phase 2
-    /// (inheritance) and Phase 3 (calls) observe newly bound file and entity
-    /// import scopes in the same sweep.
+    /// Refreshes `snapshot.imports` from committed `resolved` import edges
+    /// without re-reading canonical symbols from zvec. Called between
+    /// convergence passes so subsequent passes observe newly resolved import
+    /// scopes identically to a follow-up sweep.
     pub(crate) fn refresh_snapshot_imports(
         &self,
         snapshot: &mut ResolutionSnapshot,
     ) -> EngineResult<()> {
-        let scopes =
+        snapshot.imports =
             self.read(|state| import_scopes(state, &snapshot.owners, &snapshot.paths.indexed))?;
-        snapshot.imports = scopes.files;
-        snapshot.imported_entities = scopes.entities;
         Ok(())
-    }
-
-    /// Read one bounded page of pending refs of `kind`, hiding refs whose
-    /// source file is not Indexed.
-    pub(crate) fn list_pending_refs_by_kind(
-        &self,
-        kind: GraphEdgeKind,
-        limit: usize,
-        cursor: i64,
-        snapshot: &ResolutionSnapshot,
-    ) -> EngineResult<PendingRefPage> {
-        self.write(|state| {
-            let mut page = state
-                .graph
-                .as_ref()
-                .map_err(|_| graph_disabled())?
-                .list_pending_refs_by_kind(kind, limit, cursor)
-                .map_err(graph_error)?;
-            page.refs
-                .retain(|r| snapshot.visible_file_id(&r.reference.owner_id) == Some(r.file_id));
-            Ok(page)
-        })
-    }
-
-    /// Read one bounded page of pending refs outside the dependency phases
-    /// (`imports`, `extends`, `implements`), hiding refs whose source file is
-    /// not Indexed.
-    pub(crate) fn list_pending_refs_excluding_dependency_kinds(
-        &self,
-        limit: usize,
-        cursor: i64,
-        snapshot: &ResolutionSnapshot,
-    ) -> EngineResult<PendingRefPage> {
-        self.write(|state| {
-            let mut page = state
-                .graph
-                .as_ref()
-                .map_err(|_| graph_disabled())?
-                .list_pending_refs_excluding_dependency_kinds(limit, cursor)
-                .map_err(graph_error)?;
-            page.refs
-                .retain(|r| snapshot.visible_file_id(&r.reference.owner_id) == Some(r.file_id));
-            Ok(page)
-        })
     }
 
     /// Read one bounded page, hiding refs whose source file is not Indexed.
@@ -1371,7 +1117,6 @@ impl IndexStore {
     /// Visibility is answered from the sweep's snapshot: the caller's
     /// workspace write lock keeps it current for the whole pass.
     /// Requires writable storage and the outer workspace write lock.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn list_pending_refs(
         &self,
         limit: usize,
@@ -1905,108 +1650,5 @@ mod parameter_evidence_tests {
         assert_eq!(evidence("void f(const Foo* bar);"), "const Foo*");
         assert_eq!(evidence("void f(std::string s);"), "std::string");
         assert_eq!(evidence("void f(Foo<Bar> baz);"), "Foo<Bar>");
-    }
-
-    #[test]
-    fn java_varargs_min_arity_extracts_required_prefix_count() {
-        let mut parser = None;
-        let check =
-            |sig, p: &mut Option<tree_sitter::Parser>| super::java_varargs_min_arity(sig, p);
-        assert_eq!(
-            check("public static void work(String... xs)", &mut parser),
-            Some(0)
-        );
-        assert_eq!(
-            check("public static void work(int a, String... xs)", &mut parser),
-            Some(1)
-        );
-        assert_eq!(
-            check(
-                "public static void work(int a, final java.util.List<String>... xs) throws Exception",
-                &mut parser
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            check("public static void work(String[]... matrix)", &mut parser),
-            Some(0)
-        );
-        assert_eq!(
-            check("public Foo(int a, int b, String... xs)", &mut parser),
-            Some(2)
-        );
-        assert_eq!(
-            check(
-                "public void work(App this, int a, String... xs)",
-                &mut parser
-            ),
-            Some(1)
-        );
-        assert_eq!(check("public static void work(int a)", &mut parser), None);
-        assert_eq!(
-            check(
-                r#"public static void work(@Desc("...") int a)"#,
-                &mut parser
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn java_is_static_signature_distinguishes_modifier_from_names_and_literals() {
-        assert!(super::java_is_static_signature(
-            "public static void work(int i)"
-        ));
-        assert!(super::java_is_static_signature("static void work()"));
-        assert!(super::java_is_static_signature(
-            "private static final <T> List<T> work(T... xs)"
-        ));
-        assert!(super::java_is_static_signature("public static class Inner"));
-        assert!(super::java_is_static_signature(
-            r#"public static final String X = "a""#
-        ));
-        assert!(!super::java_is_static_signature("public void work()"));
-        assert!(!super::java_is_static_signature(
-            "public void staticHelper()"
-        ));
-        assert!(!super::java_is_static_signature(
-            "public void work(int static_x)"
-        ));
-        assert!(!super::java_is_static_signature(
-            r#"@Desc("static") public void work()"#
-        ));
-        assert!(!super::java_is_static_signature(
-            r#"public final String X = "static""#
-        ));
-    }
-
-    #[test]
-    fn java_signature_visibility_reads_access_modifiers() {
-        use crate::domain::Visibility;
-
-        assert_eq!(
-            super::java_signature_visibility("public static void work()"),
-            Visibility::Public
-        );
-        assert_eq!(
-            super::java_signature_visibility("protected static void work()"),
-            Visibility::Protected
-        );
-        assert_eq!(
-            super::java_signature_visibility("private static void work()"),
-            Visibility::Private
-        );
-        assert_eq!(
-            super::java_signature_visibility("static void work()"),
-            Visibility::Internal
-        );
-        assert_eq!(
-            super::java_signature_visibility(r#"@Desc("private") public void privateHelper()"#),
-            Visibility::Public
-        );
-        assert_eq!(
-            super::java_signature_visibility(r#"static final String X = "private""#),
-            Visibility::Internal
-        );
     }
 }
