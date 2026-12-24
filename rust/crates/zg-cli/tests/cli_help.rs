@@ -83,6 +83,19 @@ fn integration_help_documents_pi_and_its_configuration_directory() {
 }
 
 #[test]
+fn integration_help_describes_kiro_profile_selection() {
+    for topic in ["install", "uninstall"] {
+        let help = stdout(&["--help", topic]);
+        assert!(help.contains("|kiro|"));
+        assert!(help.contains("KIRO_HOME"));
+    }
+    let install = stdout(&["--help", "install"]);
+    assert!(install.contains("~/.kiro/settings/mcp.json"));
+    assert!(install.contains("~/.kiro/steering/zvec-grep.md"));
+    assert!(stdout(&["--help", "environment"]).contains("KIRO_HOME"));
+}
+
+#[test]
 fn search_help_describes_preview_modes_and_stable_defaults() {
     let help = stdout(&["--help", "search"]);
     assert!(help.starts_with("Usage:\n  zg <query> [options]\n"));

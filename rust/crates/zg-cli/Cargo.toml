@@ -36,6 +36,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 unicode-width.workspace = true
+url.workspace = true
 uuid.workspace = true
 zg-app = { path = "../zg-app" }
 zg-daemon = { path = "../zg-daemon" }
