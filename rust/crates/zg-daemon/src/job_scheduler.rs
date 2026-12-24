@@ -69,6 +69,39 @@ pub(crate) struct IndexJobSnapshot {
 pub(crate) struct SubmitIndexJobResult {
     pub job: IndexJobSnapshot,
     pub reused: bool,
+    pub(crate) handle: JobWaitHandle,
+}
+
+/// Stable completion handle for a submitted job, independent of the bounded
+/// finished-job history table.
+#[derive(Clone)]
+pub(crate) struct JobWaitHandle {
+    job: Arc<ScheduledJob>,
+}
+
+impl std::fmt::Debug for JobWaitHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobWaitHandle")
+            .field("id", &self.job.id)
+            .finish()
+    }
+}
+
+impl JobWaitHandle {
+    pub(crate) async fn wait(&self) -> IndexJobCompletion {
+        wait_for_job(&self.job, None).await
+    }
+
+    pub(crate) async fn wait_with_progress(
+        &self,
+        reporter: Option<zg_engine::api::index::progress::IndexProgressReporter>,
+    ) -> IndexJobCompletion {
+        wait_for_job(&self.job, reporter).await
+    }
+
+    pub(crate) fn reconfigure_watcher(&self) -> bool {
+        self.job.reconfigure_watcher.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +137,8 @@ pub(crate) enum SchedulerError {
     Closed,
     #[error("the daemon index queue is full")]
     QueueFull,
+    #[error("index request was cancelled")]
+    Cancelled,
     #[error("unknown daemon index job {0}")]
     UnknownJob(Uuid),
 }
@@ -152,13 +187,25 @@ struct ScheduledJob {
     snapshot: Mutex<IndexJobSnapshot>,
     options: Mutex<Option<IndexOptions>>,
     cancellation: CancellationToken,
+    request_signal: Option<CancellationToken>,
     separate_job: bool,
     configured_endpoints_only: bool,
     storage_directory: Option<PathBuf>,
+    reconfigure_watcher: AtomicBool,
     shared: AtomicBool,
     result: Mutex<Option<IndexResult>>,
     finished: AtomicBool,
     completed: Notify,
+}
+
+impl ScheduledJob {
+    fn is_exclusive_request_cancelled(&self) -> bool {
+        !self.shared.load(Ordering::Acquire)
+            && self
+                .request_signal
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
 }
 
 impl IndexJobScheduler {
@@ -197,12 +244,23 @@ impl IndexJobScheduler {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(SchedulerError::Closed);
         }
-        if let Some(active) = state.active_by_root.get(&canonical_root) {
-            let tail = state
-                .followup_by_root
-                .get(&canonical_root)
-                .and_then(VecDeque::back)
-                .unwrap_or(active);
+        // Reject already-cancelled requests inside the scheduler mutex so they
+        // cannot mutate queued shared jobs or reserve slots.
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(SchedulerError::Cancelled);
+        }
+        self.prune_cancelled_exclusive_tail(&mut state, &canonical_root);
+        if let Some(tail) = state
+            .followup_by_root
+            .get(&canonical_root)
+            .and_then(VecDeque::back)
+            .or_else(|| state.active_by_root.get(&canonical_root))
+            .cloned()
+        {
             let snapshot = lock(&tail.snapshot).clone();
             // A graph switch cannot be absorbed by a job already running
             // under the other value.
@@ -214,6 +272,7 @@ impl IndexJobScheduler {
             // FTS and model changes must check the saved configuration
             // with their own rebuild flag, credentials and one-time grants.
             if !tail.cancellation.is_cancelled()
+                && !tail.is_exclusive_request_cancelled()
                 && tail.configured_endpoints_only == options.configured_endpoints_only
                 && !tail.separate_job
                 && !requires_separate_job(&options)
@@ -226,6 +285,9 @@ impl IndexJobScheduler {
             {
                 // Once another caller relies on a job, request cancellation must not stop it.
                 tail.shared.store(true, Ordering::Release);
+                if has_selection_update(&options) {
+                    tail.reconfigure_watcher.store(true, Ordering::Release);
+                }
                 if needs_followup {
                     let mut current = lock(&tail.options);
                     let queued_full_manual = snapshot.reason == JobReason::Manual
@@ -240,9 +302,11 @@ impl IndexJobScheduler {
                         lock(&tail.snapshot).reason = JobReason::Manual;
                     }
                 }
+                let snapshot = lock(&tail.snapshot).clone();
                 return Ok(SubmitIndexJobResult {
-                    job: lock(&tail.snapshot).clone(),
+                    job: snapshot,
                     reused: true,
+                    handle: JobWaitHandle { job: tail },
                 });
             }
             self.reserve_slot()?;
@@ -253,10 +317,11 @@ impl IndexJobScheduler {
                 .followup_by_root
                 .entry(canonical_root)
                 .or_default()
-                .push_back(followup);
+                .push_back(Arc::clone(&followup));
             return Ok(SubmitIndexJobResult {
                 job: snapshot,
                 reused: true,
+                handle: JobWaitHandle { job: followup },
             });
         }
 
@@ -271,12 +336,35 @@ impl IndexJobScheduler {
             .latest_by_root
             .insert(job.canonical_root.clone(), Arc::clone(&job));
         drop(state);
-        spawn_job(Arc::clone(&self.inner), job);
+        spawn_job(Arc::clone(&self.inner), Arc::clone(&job));
 
         Ok(SubmitIndexJobResult {
             job: snapshot,
             reused: false,
+            handle: JobWaitHandle { job },
         })
+    }
+
+    fn prune_cancelled_exclusive_tail(&self, state: &mut SchedulerState, canonical_root: &PathBuf) {
+        while let Some(tail) = state
+            .followup_by_root
+            .get(canonical_root)
+            .and_then(VecDeque::back)
+            .or_else(|| state.active_by_root.get(canonical_root))
+            .cloned()
+        {
+            // If an exclusive tail job's submitting request is already cancelled
+            // (e.g. its HTTP future dropped before the async forwarder ran),
+            // cancel it now instead of upgrading it to `shared = true`.
+            if tail.is_exclusive_request_cancelled() {
+                cancel_exclusive_job_locked(&self.inner, state, &tail);
+                if !tail.finished.load(Ordering::Acquire) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     pub(crate) async fn wait(&self, id: Uuid) -> Result<IndexJobCompletion, SchedulerError> {
@@ -335,10 +423,18 @@ impl IndexJobScheduler {
 
     /// Cancels `id` if it is still exclusive to its submitting request.
     pub(crate) fn cancel_exclusive(&self, id: Uuid) {
-        let job = lock(&self.inner.state).jobs.get(&id).cloned();
-        if let Some(job) = job {
-            cancel_exclusive_job(&self.inner, &job);
+        let mut state = lock(&self.inner.state);
+        if let Some(job) = state.jobs.get(&id).cloned() {
+            cancel_exclusive_job_locked(&self.inner, &mut state, &job);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shared(&self, id: Uuid) -> bool {
+        lock(&self.inner.state)
+            .jobs
+            .get(&id)
+            .is_some_and(|job| job.shared.load(Ordering::Acquire))
     }
 
     pub(crate) fn cancel_root(&self, canonical_root: &PathBuf) -> bool {
@@ -483,6 +579,8 @@ fn create_job(
             .expected_index_dir
             .clone()
             .or_else(|| options.index_dir.clone()),
+        reconfigure_watcher: AtomicBool::new(has_selection_update(&options)),
+        request_signal: request_signal.clone(),
         options: Mutex::new(Some(options)),
         cancellation: CancellationToken::new(),
         shared: AtomicBool::new(reason == JobReason::Watch),
@@ -511,6 +609,14 @@ fn create_job(
 
 fn cancel_exclusive_job(inner: &SchedulerInner, job: &ScheduledJob) {
     let mut state = lock(&inner.state);
+    cancel_exclusive_job_locked(inner, &mut state, job);
+}
+
+fn cancel_exclusive_job_locked(
+    inner: &SchedulerInner,
+    state: &mut SchedulerState,
+    job: &ScheduledJob,
+) {
     if job.shared.load(Ordering::Acquire) || job.finished.load(Ordering::Acquire) {
         return;
     }
@@ -525,7 +631,7 @@ fn cancel_exclusive_job(inner: &SchedulerInner, job: &ScheduledJob) {
             state.followup_by_root.remove(&job.canonical_root);
         }
         finish_cancelled(job, "indexing was cancelled");
-        mark_finished(inner, &mut state, job);
+        mark_finished(inner, state, job);
     }
 }
 
@@ -1344,9 +1450,11 @@ mod tests {
         let first = scheduler
             .submit(root.clone(), IndexOptions::default(), JobReason::Manual)
             .expect("first job");
+        let first_id = first.job.id;
+        drop(first);
         executor.started.notified().await;
-        let first_job = Arc::downgrade(&super::lock(&scheduler.inner.state).jobs[&first.job.id]);
-        let waiter = scheduler.wait(first.job.id);
+        let first_job = Arc::downgrade(&super::lock(&scheduler.inner.state).jobs[&first_id]);
+        let waiter = scheduler.wait(first_id);
         tokio::pin!(waiter);
         tokio::select! {
             biased;
@@ -1354,10 +1462,7 @@ mod tests {
             () = std::future::ready(()) => {},
         }
         executor.releases.add_permits(1);
-        scheduler
-            .wait(first.job.id)
-            .await
-            .expect("first completion");
+        scheduler.wait(first_id).await.expect("first completion");
         let active = scheduler
             .submit(root.clone(), IndexOptions::default(), JobReason::Manual)
             .expect("replacement job");
@@ -1391,7 +1496,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            scheduler.wait(first.job.id).await,
+            scheduler.wait(first_id).await,
             Err(SchedulerError::UnknownJob(_))
         ));
         assert_eq!(super::lock(&scheduler.inner.state).jobs.len(), 259);
