@@ -52,7 +52,7 @@ use zg_engine::{
         index::{
             IndexOptions,
             options::{
-                Device, EmbeddingModelSpec, GlobRule, ScanRules, ScanRulesUpdate,
+                Device, EmbeddingModelSpec, GlobRule, ImageIndexing, ScanRules, ScanRulesUpdate,
                 deserialize_optional_update,
             },
         },
@@ -136,7 +136,7 @@ pub const FULL_INSTRUCTIONS: &str = concat!(
     "- Use returned search evidence without a status preflight; call zvec_grep_index_status only for a missing index, failed or cancelled indexing, diagnostics, or explicit progress monitoring.\n",
     "- Use sufficient returned evidence immediately; do not call status merely because the index may refresh in the background.\n",
     "- Call zvec_grep_index only when persistent indexing or index deletion is explicitly requested. Never silently create, rebuild, or drop an index.\n",
-    "- Use a user-selected embedding or a known default. A multimodal default indexes text, code and images. Override individual collections with embeddingRoutes.text or embeddingRoutes.image. Use \"default\" to restore inheritance.\n",
+    "- Use a user-selected embedding or a known default. With imageIndexing set to auto, a multimodal default indexes text, code and images. Use enabled to require image indexing or disabled to skip it. Override individual models with embeddingRoutes.text or embeddingRoutes.image. Use \"default\" to restore inheritance.\n",
     "- zvec_grep_index wait defaults to false; poll zvec_grep_index_status for background progress and set wait to true only when completion is required before continuing.\n",
     "- Use zvec_grep_index with drop: true, or zvec_grep_index_drop, only when index deletion is explicitly requested.\n",
     "- Call zvec_grep_server_status only for daemon diagnostics, not before ordinary searches.",
@@ -163,7 +163,7 @@ const CLAUDE_AGENT_INSTRUCTIONS: &str =
     compact_workspace_rules!("native Grep or rg", "Read, Grep, or rg");
 const CLAUDE_FULL_INSTRUCTIONS: &str = concat!(
     compact_workspace_rules!("zvec_grep_rg", "Read or zvec_grep_rg"),
-    "\n- Use zvec_grep_index only for requested indexing or deletion. Use a user-selected embedding or a known default. A multimodal default includes images. Override it with embeddingRoutes.text or embeddingRoutes.image. wait defaults to false. Use zvec_grep_index_status for missing indexes, failures, or progress, and zvec_grep_server_status for daemon diagnostics.",
+    "\n- Use zvec_grep_index only for requested indexing or deletion. Use a selected or default embedding, imageIndexing for image policy and embeddingRoutes.text or embeddingRoutes.image for model overrides. wait defaults to false. Use zvec_grep_index_status for missing indexes, failures, or progress, and zvec_grep_server_status for daemon diagnostics.",
 );
 
 const MAX_QUERY_GROUPS: usize = 32;
@@ -1202,7 +1202,13 @@ pub struct IndexInput {
     /// Override individual collections. Omitted keys keep their saved settings.
     /// Changing the effective model or adding or removing a collection requires rebuild.
     pub embedding_routes: Option<EmbeddingRoutesInput>,
-    /// Default model for text and code, and for images when the model supports them.
+    /// Omit to keep the saved policy. New indexes use "auto", following the default model or embeddingRoutes.image.
+    /// "enabled" requires an image-capable model. "disabled" clears the image override and still allows queryImage.
+    /// Adding or removing the image collection requires rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("enum" = ["auto", "enabled", "disabled"]))]
+    pub image_indexing: Option<ImageIndexing>,
+    /// Default model for text and code, and for images when enabled and supported.
     #[schemars(length(min = 1, max = 256))]
     pub embedding: Option<String>,
     /// Explicitly rebuild the existing index.
@@ -1527,6 +1533,8 @@ struct WorkspaceIndexOutput {
     embedding: Option<IndexedEmbeddingOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     image_embedding: Option<IndexedEmbeddingOutput>,
+    #[schemars(with = "String", extend("enum" = ["auto", "enabled", "disabled"]))]
+    image_indexing: ImageIndexing,
     #[serde(skip_serializing_if = "Option::is_none")]
     fts: Option<IndexedFtsOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2123,6 +2131,7 @@ impl IndexInput {
                 embedding,
                 text_embedding: routes.text,
                 image_embedding: routes.image,
+                image_indexing: self.image_indexing,
                 endpoint: self.endpoint,
                 device: self.device.map(Into::into),
                 configured_endpoints_only: true,
@@ -2140,6 +2149,7 @@ impl IndexInput {
             || self.endpoint.is_some()
             || self.embedding.is_some()
             || self.embedding_routes.is_some()
+            || self.image_indexing.is_some()
             || self.rebuild.is_some()
             || self.graph_indexing.is_some()
             || self.fts_lang.is_some()
@@ -2620,6 +2630,7 @@ impl From<InfoResult> for IndexStatusOutput {
             root_paths: vec![RootSpecOutput::new(&info.root, &info.scan)],
             embedding: info.embedding.map(Into::into),
             image_embedding: info.image_embedding.map(Into::into),
+            image_indexing: info.image_indexing,
             fts: info.fts.map(|fts| IndexedFtsOutput {
                 tokenizer: fts.tokenizer,
                 filters: fts.filters,
@@ -3087,6 +3098,7 @@ mod tests {
             index_policy: super::WorkspaceIndexPolicy::Enabled,
             source: super::InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_indexing: super::ImageIndexing::Enabled,
                 image_embedding: Some(zg_engine::api::info::result::WorkspaceIndexEmbedding {
                     provider: "qwen".into(),
                     model: "qwen3-vl-embedding".into(),
@@ -3142,6 +3154,7 @@ mod tests {
         assert!(workspace.get("embeddings").is_none());
         assert!(workspace.get("embedding_routes").is_none());
         assert_eq!(workspace["image_embedding"]["model"], "qwen3-vl-embedding");
+        assert_eq!(workspace["image_indexing"], "enabled");
         assert_eq!(files["entities"], count);
         assert_eq!(files["indexed_size_bytes"], count + 3);
         assert!(files.get("truncated_fragments").is_none());
@@ -3541,6 +3554,7 @@ mod tests {
             source: super::InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
                 image_embedding: None,
+                image_indexing: super::ImageIndexing::Disabled,
                 path: root.join(".zvec-grep"),
                 root,
                 scan,
@@ -3582,6 +3596,9 @@ mod tests {
         .expect("status output");
         let validator = output_validator("zvec_grep_index_status");
         assert_schema_validates(&validator, &output);
+        let workspace = &output["persistent"]["workspace_index"];
+        assert_eq!(workspace["image_indexing"], "disabled");
+        assert!(workspace.get("image_embedding").is_none());
         let mut invalid = output;
         invalid["persistent"]["workspace_index"]["root_paths"][0]["include_hidden"] =
             serde_json::json!("true");
@@ -3662,6 +3679,7 @@ mod tests {
                     source: super::InfoSource::Index,
                     workspace_index: Some(WorkspaceIndexInfo {
                         image_embedding: None,
+                        image_indexing: super::ImageIndexing::Auto,
                         root,
                         path: home,
                         scan: super::ScanRules::default(),
@@ -4003,6 +4021,7 @@ mod tests {
                         ("drop", "boolean"),
                         ("rebuild", "boolean"),
                         ("graphIndexing", "boolean"),
+                        ("imageIndexing", "string"),
                         ("resetPaths", "boolean"),
                         ("includeHidden", "boolean"),
                         ("useDefaultIgnores", "boolean"),
@@ -4229,6 +4248,73 @@ mod tests {
         ] {
             assert!(request(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn image_indexing_distinguishes_inheritance_from_explicit_auto() {
+        use super::ImageIndexing;
+        use serde_json::json;
+        let schema = serde_json::to_value(schemars::schema_for!(IndexInput)).expect("schema");
+        assert_eq!(
+            schema["properties"]["imageIndexing"]["enum"],
+            json!(["auto", "enabled", "disabled"])
+        );
+        let base = json!({"root": test_root()});
+        for (value, policy) in [
+            (None, None),
+            (Some("auto"), Some(ImageIndexing::Auto)),
+            (Some("enabled"), Some(ImageIndexing::Enabled)),
+            (Some("disabled"), Some(ImageIndexing::Disabled)),
+        ] {
+            let mut args = base.clone();
+            if let Some(value) = value {
+                args["imageIndexing"] = json!(value);
+            }
+            let input: IndexInput = serde_json::from_value(args).expect("image policy");
+            let IndexToolRequest::Index { options, .. } = input.into_request().expect("index")
+            else {
+                panic!("index");
+            };
+            assert_eq!(options.image_indexing, policy);
+        }
+        for invalid in [json!(true), json!("false"), json!("off")] {
+            let mut args = base.clone();
+            args["imageIndexing"] = invalid;
+            assert!(serde_json::from_value::<IndexInput>(args).is_err());
+        }
+        let drop_input: IndexInput = serde_json::from_value(json!({
+            "root": test_root(), "drop": true, "imageIndexing": "auto",
+        }))
+        .expect("drop");
+        assert!(drop_input.into_request().is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_image_policies_fail_consent_preflight_before_background_indexing() {
+        use serde_json::json;
+
+        let root = tempfile::tempdir().expect("workspace");
+        let signal = tokio_util::sync::CancellationToken::new();
+        for mut args in [
+            json!({"imageIndexing": "enabled"}),
+            json!({"imageIndexing": "disabled", "embeddingRoutes": {"image": "qwen/qwen3-vl-embedding"}}),
+        ] {
+            args["root"] = json!(root.path());
+            args["embedding"] = json!("local/potion-code-16m-v2");
+            let input: IndexInput = serde_json::from_value(args).expect("tool input");
+            let IndexToolRequest::Index { options, wait, .. } =
+                input.into_request().expect("index")
+            else {
+                panic!("index");
+            };
+            assert!(!wait);
+            let error = super::consent::index_targets(&options, &signal)
+                .await
+                .expect_err("invalid image policy");
+            assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+            assert!(error.message().contains("Image indexing"));
+        }
+        assert!(!root.path().join(".zvec-grep").exists());
     }
 
     #[test]
@@ -4812,6 +4898,7 @@ mod tests {
             endpoint: None,
             drop: None,
             embedding_routes: None,
+            image_indexing: None,
             embedding: Some("potion-base-8M".to_owned()),
             rebuild: Some(false),
             reset_paths: None,

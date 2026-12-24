@@ -313,6 +313,7 @@ Embedding options:
   --embedding <model>               Default model for all supported collections
   --embedding text=<model|default>  Override the shared text and code model
   --embedding image=<model|default> Override the image model
+  --image[=auto|true|false]         Save the image indexing policy (bare --image means true)
   --api-key <key>                   Embedding provider API key
   --endpoint <url>                  Embedding provider endpoint
   --model-cache <path>              Local model cache directory
@@ -378,11 +379,18 @@ or cancel. Non-interactive uploads require --allow-remote or a workspace grant.
 
 Workspaces are identified by their root paths; different roots may share a directory name.
 
-Text and code share the text collection. A multimodal default such as
-local/embeddinggemma-2 or qwen/qwen3-vl-embedding also indexes images in a
-separate collection. Repeat --embedding to override either collection.
-Omitted overrides stay saved. Use text=default or image=default to inherit
-the default model again. Adding or removing a collection requires --rebuild.
+Text and code share the text collection. Repeat --embedding to override
+either collection. Use text=default or image=default to resume inheritance.
+If you omit an override or --image, zg keeps the saved setting.
+
+New indexes use --image=auto. Images get a separate collection when the default
+model supports images (e.g. local/embeddinggemma-2 or qwen/qwen3-vl-embedding)
+or you specify an image model with --embedding image=<model>.
+Use --image to require an image-capable model. Use --image=false to skip
+workspace images and clear any saved image model override. You can still use
+--input to search text and code with a multimodal text model. To set an image
+model after disabling indexing, pass --image=auto or --image with the model.
+Adding or removing a collection requires --rebuild.
 Remote image embedding sends the image file to the provider. Configure credentials
 and endpoints per model when using two different remote models.
 For a new index, zg --index uses --embedding, then ZVEC_GREP_EMBEDDING, then
@@ -427,6 +435,7 @@ const STATUS_HELP: &str = r"Usage:
 Shows Coverage and Index dir for the nearest workspace.
 Text lists the embedding model and FTS settings shared by documents and code.
 Image lists its embedding model when image indexing is enabled.
+Image also shows the saved policy for --image=true or --image=false.
 Coverage includes file counts and any non-ready state. Missing statistics
 appear as Unavailable with the current state.
 
@@ -452,7 +461,8 @@ Model options:
 
 Remote models support --endpoint; local models support --device. At least one
 model option is required. --default may be used alone or with a runtime option.
-The default model applies to text and code, and to images if supported.
+The default model applies to text and code, and to images if supported
+unless you disable image indexing with zg --index --image=false.
 Override individual collections with zg --index --embedding text=<model>
 or --embedding image=<model>. Use default as the value to resume inheritance.
 
@@ -646,6 +656,7 @@ Supported embedding models:
 Local models are downloaded to the model cache on first use.
 Use --embedding local/embeddinggemma-2 for text, code and images, or
 --embedding image=local/embeddinggemma-2 to set just the image model.
+Add --image=false to a multimodal default to index only text and code.
 The first image input downloads about 555 MB of additional vision weights.
 Remote models require provider credentials and either --allow-remote or
 workspace authorization.

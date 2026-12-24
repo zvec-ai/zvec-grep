@@ -6,7 +6,7 @@ use std::{
 };
 
 use zg_engine::{
-    api::index::options::{FileFormat, ScanRules},
+    api::index::options::{FileFormat, ImageIndexing, ScanRules},
     api::info::{
         InfoResult,
         result::{IndexStats, IndexStatus, WorkspaceIndexEmbedding, WorkspaceIndexInfo},
@@ -182,8 +182,19 @@ fn write_collections(
         },
     );
     write_status_field_at(writer, theme, "    ", "FTS", &[fts])?;
-    if let Some(image) = index.and_then(|index| index.image_embedding.as_ref()) {
+    let image = index.and_then(|index| index.image_embedding.as_ref());
+    let policy = match index.map(|index| index.image_indexing) {
+        Some(ImageIndexing::Enabled) => Some("enabled"),
+        Some(ImageIndexing::Disabled) => Some("disabled"),
+        Some(ImageIndexing::Auto) | None => None,
+    };
+    if image.is_some() || policy.is_some() {
         writeln!(writer, "\n  Image")?;
+    }
+    if let Some(policy) = policy {
+        write_status_field_at(writer, theme, "    ", "Indexing", &[policy.into()])?;
+    }
+    if let Some(image) = image {
         write_status_field_at(writer, theme, "    ", "Embedding", &describe(image))?;
     }
     Ok(())
@@ -266,6 +277,7 @@ mod tests {
             index_path: "/workspace/.zvec-grep/index".into(),
             source: InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_indexing: ImageIndexing::Auto,
                 image_embedding: None,
                 path: "/workspace/.zvec-grep".into(),
                 root: "/workspace".into(),

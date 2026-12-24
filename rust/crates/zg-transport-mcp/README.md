@@ -37,8 +37,12 @@ distinction between omission and an explicit reset.
 
 On `zvec_grep_index`, a multimodal `embedding` can index both text and images.
 Set `embeddingRoutes.text` or `embeddingRoutes.image` to override one collection.
-Omit a setting to keep it or use `"default"` to inherit again.
-See [embedding models](../zg-engine/README.md#embedding-models).
+Use `"default"` in a route to inherit again. Set `imageIndexing` to `"auto"`
+(new workspace default), `"enabled"` (require an image model) or `"disabled"`
+(skip workspace images and clear the image override). Omitted settings persist.
+Disabling image indexing still allows explicit `queryImage` input.
+See [embedding models](../zg-engine/README.md#embedding-models) for rebuild rules.
+
 For `zvec_grep_search`, set `kinds` to `["image"]` to search images by description
 or supply `queryImage` with an absolute path inside `root`. Paths that resolve
 outside the workspace are rejected. Send external images as Base64 data.

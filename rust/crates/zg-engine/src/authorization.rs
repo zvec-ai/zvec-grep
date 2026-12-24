@@ -1682,10 +1682,8 @@ mod tests {
     }
 
     fn remote_workspace(layout: WorkspaceLayout, endpoint: &str) -> Workspace {
-        use crate::domain::{
-            IndexDescriptor, IndexState,
-            model::{EmbeddingMetric, EmbeddingModelInfo},
-        };
+        use crate::domain::{IndexDescriptor, IndexState};
+        let model = "qwen/text-embedding-v4";
         let source_root = layout
             .storage_dir()
             .parent()
@@ -1704,32 +1702,18 @@ mod tests {
                 IndexDescriptor::new(
                     crate::domain::FtsConfig::default(),
                     std::collections::BTreeMap::from([(
-                        "qwen/text-embedding-v4".into(),
+                        model.into(),
                         crate::domain::model::ModelConfig {
                             endpoint: Some(endpoint.into()),
                             ..Default::default()
                         },
                     )]),
                     std::collections::BTreeMap::new(),
-                    EmbeddingModelInfo::new(
-                        crate::domain::model::ModelInfo::new(
-                            "qwen",
-                            "text-embedding-v4",
-                            [
-                                crate::domain::ContentKind::Text,
-                                crate::domain::ContentKind::Code,
-                                crate::domain::ContentKind::Image,
-                            ],
-                            32,
-                        )
-                        .expect("valid model metadata"),
-                        1024,
-                        EmbeddingMetric::Cosine,
-                        None,
-                        None,
-                    )
-                    .expect("valid embedding metadata"),
+                    get_embedding_model_catalog_entry(model)
+                        .expect("catalog model")
+                        .embedding_info(),
                     false,
+                    crate::domain::ImageIndexing::Auto,
                 )
                 .expect("index descriptor"),
             )),
@@ -1826,6 +1810,33 @@ mod tests {
             .expect("default local model")
             .is_none()
         );
+    }
+
+    #[test]
+    fn image_indexing_errors_precede_remote_consent() {
+        use crate::api::index::options::ImageIndexing;
+
+        let directory = tempfile::tempdir().expect("workspace");
+        fs::write(directory.path().join("note.md"), "note").expect("source");
+        let mut options = IndexOptions {
+            root: Some(directory.path().into()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: "qwen/text-embedding-v4".into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: None,
+                device: Device::Auto,
+            }),
+            image_indexing: Some(ImageIndexing::Enabled),
+            ..IndexOptions::default()
+        };
+        let error = index_authorization(&options).expect_err("missing image model");
+        assert!(error.message().contains("--embedding image="));
+        options.image_indexing = Some(ImageIndexing::Disabled);
+        options.image_embedding = Some("local/embeddinggemma-2".into());
+        let error = index_authorization(&options).expect_err("conflicting image options");
+        assert!(error.message().contains("--image=auto"));
+        assert!(!directory.path().join(".zvec-grep").exists());
     }
 
     #[test]

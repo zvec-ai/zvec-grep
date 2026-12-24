@@ -55,7 +55,7 @@ use zg_engine::api::{
     definitions::{DefinitionOptions, DefinitionPreview},
     index::{
         IndexOptions,
-        options::{Device, EmbeddingModelSpec, GlobRule, ScanRulesUpdate},
+        options::{Device, EmbeddingModelSpec, GlobRule, ImageIndexing, ScanRulesUpdate},
     },
     info::InfoOptions,
     pattern::parse_modified_time,
@@ -657,6 +657,16 @@ pub struct IndexArgs {
     /// Persist graph indexing; changing an existing index requires --rebuild.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub graph: Option<bool>,
+    /// Save whether to infer, require or disable image indexing.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "auto|true|false",
+        value_parser = parse_image_indexing
+    )]
+    pub image: Option<ImageIndexing>,
     pub root: Option<PathBuf>,
     /// Save the full workspace storage directory; later commands only need root.
     #[arg(long, value_name = "DIR")]
@@ -1679,6 +1689,15 @@ fn parse_kind(value: &str) -> Result<CollectionKind, String> {
     }
 }
 
+fn parse_image_indexing(value: &str) -> Result<ImageIndexing, &'static str> {
+    match value {
+        "auto" => Ok(ImageIndexing::Auto),
+        "true" => Ok(ImageIndexing::Enabled),
+        "false" => Ok(ImageIndexing::Disabled),
+        _ => Err("expected auto, true or false"),
+    }
+}
+
 #[derive(Default)]
 struct EmbeddingModels {
     default: Option<String>,
@@ -1729,6 +1748,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
         if args.rebuild
             || args.index_dir.is_some()
             || args.graph.is_some()
+            || args.image.is_some()
             || args.no_auto_code_filter
             || args.reset_paths
             || !args.embedding.is_empty()
@@ -1789,6 +1809,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
                 .map(|path| resolve_from(current_dir, Some(path))),
             rebuild: args.rebuild,
             graph_indexing: args.graph,
+            image_indexing: args.image,
             fts: args.fts.into_update()?,
             auto_code_filter: args.no_auto_code_filter.then_some(false),
             reset_paths: args.reset_paths,
@@ -3520,6 +3541,45 @@ mod tests {
             assert!(Cli::try_parse_from(["zg", "--", option]).is_ok());
             assert_forwarded(&["zg", "--rg", "-e", option]);
         }
+    }
+
+    #[test]
+    fn image_indexing_distinguishes_saved_policy_from_explicit_auto() {
+        use super::ImageIndexing;
+
+        for (flag, expected) in [
+            (None, None),
+            (Some("--image"), Some(ImageIndexing::Enabled)),
+            (Some("--image=true"), Some(ImageIndexing::Enabled)),
+            (Some("--image=false"), Some(ImageIndexing::Disabled)),
+            (Some("--image=auto"), Some(ImageIndexing::Auto)),
+        ] {
+            let args = ["zg", "--index"].into_iter().chain(flag).chain(["repo"]);
+            let CliPlan::Index {
+                operation: IndexOperation::Build(options),
+                ..
+            } = Cli::try_parse_from(args)
+                .expect("image setting")
+                .into_plan(std::env::temp_dir())
+                .expect("index plan")
+            else {
+                panic!("index");
+            };
+            assert_eq!(options.image_indexing, expected);
+            assert!(options.root.expect("root").ends_with("repo"));
+        }
+        assert!(Cli::try_parse_from(["zg", "--index", "--image=off"]).is_err());
+        let drop = Cli::try_parse_from(["zg", "--index", "--drop", "--image=auto"])
+            .expect("argument shape");
+        assert!(matches!(
+            drop.into_plan(std::env::temp_dir()),
+            Err(CliError::DropWithIndexOptions)
+        ));
+        let query = Cli::try_parse_from(["zg", "needle", "--image=false"]).expect("query syntax");
+        assert!(matches!(
+            query.into_plan(std::env::temp_dir()),
+            Err(CliError::UnknownQueryOption(_))
+        ));
     }
 
     #[test]

@@ -1241,6 +1241,7 @@ mod tests {
             routes,
             text.info.clone(),
             false,
+            crate::domain::ImageIndexing::Auto,
         )
         .expect("routes");
         Workspace::new(

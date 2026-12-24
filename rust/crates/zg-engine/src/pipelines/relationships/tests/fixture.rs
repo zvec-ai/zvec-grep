@@ -30,6 +30,7 @@ impl Fixture {
                     BTreeMap::new(),
                     schema(),
                     true,
+                    crate::domain::ImageIndexing::Auto,
                 )
                 .expect("index descriptor"),
             )),

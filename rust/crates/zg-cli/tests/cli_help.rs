@@ -169,6 +169,8 @@ fn index_help_distinguishes_explicit_indexing_from_automatic_search_indexing() {
     for option in [
         "text=<model|default>",
         "image=<model|default>",
+        "--image[=auto|true|false]",
+        "--image=false",
         "local/embeddinggemma-2",
     ] {
         assert!(help.contains(option), "{help}");

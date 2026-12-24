@@ -4550,6 +4550,7 @@ mod tests {
                     )
                     .expect("valid embedding metadata"),
                     false,
+                    crate::domain::ImageIndexing::Auto,
                 )
                 .expect("index descriptor"),
             )),
@@ -5286,6 +5287,7 @@ mod tests {
             std::collections::BTreeMap::from([(ContentKind::Image, image.info.clone())]),
             text.info.clone(),
             false,
+            crate::domain::ImageIndexing::Auto,
         )
         .expect("index descriptor");
         Workspace::new(

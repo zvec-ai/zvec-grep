@@ -1690,6 +1690,7 @@ mod status_diagnostics_tests {
             index_path: "/workspace/.zvec-grep/index".into(),
             source: InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_indexing: zg_engine::api::index::options::ImageIndexing::Auto,
                 image_embedding: None,
                 path: "/workspace/.zvec-grep".into(),
                 root: "/workspace".into(),

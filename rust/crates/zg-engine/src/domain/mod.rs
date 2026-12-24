@@ -29,11 +29,11 @@ pub(crate) use entity::content_has_value;
 pub use glob::GlobRule;
 
 // Indexes.
-pub use index::CollectionKind;
 pub(crate) use index::ContentIndex;
 pub(crate) use index::IndexDescriptor;
 pub(crate) use index::IndexLayout;
 pub(crate) use index::IndexState;
+pub use index::{CollectionKind, ImageIndexing};
 pub use index::{FtsConfig, FtsConfigUpdate};
 
 // Metadata.

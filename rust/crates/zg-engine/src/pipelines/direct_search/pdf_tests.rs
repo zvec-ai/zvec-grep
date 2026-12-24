@@ -151,8 +151,15 @@ fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets:
         1,
         None,
         IndexState::Enabled(Box::new(
-            IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
-                .expect("descriptor"),
+            IndexDescriptor::new(
+                fts,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                schema,
+                false,
+                crate::domain::ImageIndexing::Auto,
+            )
+            .expect("descriptor"),
         )),
     )
     .expect("workspace");

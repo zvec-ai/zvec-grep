@@ -194,6 +194,7 @@ mod tests {
         let options = zg_engine::api::index::IndexOptions {
             text_embedding: Some("qwen/qwen3-vl-embedding".into()),
             image_embedding: Some("default".into()),
+            image_indexing: Some(zg_engine::api::index::options::ImageIndexing::Disabled),
             embedding_default: Some(EmbeddingSelection {
                 model: "local/bekko-256-int8".into(),
                 source: EmbeddingSelectionSource::Automatic,
@@ -205,6 +206,7 @@ mod tests {
         assert!(wire["request"]["embedding"].is_null());
         assert_eq!(wire["request"]["text_embedding"], "qwen/qwen3-vl-embedding");
         assert_eq!(wire["request"]["image_embedding"], "default");
+        assert_eq!(wire["request"]["image_indexing"], "disabled");
         assert_eq!(wire["request"]["embedding_default"]["source"], "automatic");
         assert_eq!(
             serde_json::from_value::<DaemonCommand>(wire).expect("request roundtrip"),
@@ -436,6 +438,7 @@ mod tests {
             source: InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
                 image_embedding: None,
+                image_indexing: zg_engine::api::index::options::ImageIndexing::Disabled,
                 path: "/workspace/.zvec-grep".into(),
                 root: "/workspace".into(),
                 scan: ScanRules::default(),
@@ -466,6 +469,10 @@ mod tests {
         );
         assert!(encoded["reply"]["workspace_index"].get("name").is_none());
         assert_eq!(encoded["reply"]["workspace_index"]["root"], "/workspace");
+        assert_eq!(
+            encoded["reply"]["workspace_index"]["image_indexing"],
+            "disabled"
+        );
         assert!(encoded["reply"]["workspace_index"].get("id").is_none());
         assert_eq!(
             encoded["reply"]["workspace_index"]["fts"]["tokenizer"],

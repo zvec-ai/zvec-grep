@@ -31,7 +31,7 @@ use crate::{
     },
     domain::{
         CollectionKind, ContentKind, EmbeddingModelInfo, FileRecord, FtsConfigUpdate,
-        IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
+        ImageIndexing, IndexDescriptor, IndexState, Workspace, WorkspaceLayout,
         model::{Device, EncryptedApiKey, HttpAuth, HttpEmbeddingConfig, ModelConfig},
     },
     models::{
@@ -902,6 +902,7 @@ fn index_workspace_state(
         descriptor.embedding_routes().clone(),
         descriptor.default_embedding_model().clone(),
         descriptor.graph(),
+        descriptor.image_indexing(),
     )?;
     Workspace::new(
         source_root,
@@ -1061,7 +1062,14 @@ fn index_descriptor(
             );
         }
     }
-    let descriptor = IndexDescriptor::new(fts, configs, routes, fallback, graph)?;
+    let descriptor = IndexDescriptor::new(
+        fts,
+        configs,
+        routes,
+        fallback,
+        graph,
+        collections.image_indexing,
+    )?;
     if descriptor.embedding_model_for(ContentKind::Text).is_none() {
         return Err(EngineError::unsupported(
             "text indexing requires a model that supports text content",
@@ -1457,6 +1465,7 @@ pub(crate) struct EffectiveModels {
     pub(crate) image: Option<String>,
     text_override: Option<String>,
     image_override: Option<String>,
+    image_indexing: ImageIndexing,
 }
 
 pub(crate) fn effective_models(
@@ -1485,16 +1494,52 @@ pub(super) fn resolve_collections(
             .map(|model| model.model().reference()),
     };
     let text_override = route(ContentKind::Text, options.text_embedding.as_deref());
-    let image_override = route(ContentKind::Image, options.image_embedding.as_deref());
     let text = text_override.as_deref().or(default).map(str::to_owned);
-    let image = if let Some(reference) = &image_override {
-        image_model(reference)?;
-        Some(reference.clone())
+    let image_indexing = options
+        .image_indexing
+        .or_else(|| saved.map(IndexDescriptor::image_indexing))
+        .unwrap_or_default();
+    // Disabling image indexing drops a saved override, so Auto cannot silently
+    // restore an old destination. An explicit conflicting model is an error.
+    let image_override = if image_indexing == ImageIndexing::Disabled {
+        if options
+            .image_embedding
+            .as_deref()
+            .is_some_and(|model| model != "default")
+        {
+            return Err(EngineError::invalid_argument(
+                "Image indexing is disabled. To set an image model, use --image=auto or --image=true (set MCP imageIndexing to auto or enabled).",
+            ));
+        }
+        None
     } else {
-        default
-            .filter(|reference| image_catalog_info(reference).is_some())
-            .map(str::to_owned)
+        route(ContentKind::Image, options.image_embedding.as_deref())
     };
+    let image = match image_override.as_deref() {
+        Some(reference) => {
+            image_model(reference)?;
+            Some(reference.to_owned())
+        }
+        None if image_indexing == ImageIndexing::Disabled => None,
+        None => default
+            .filter(|reference| image_catalog_info(reference).is_some())
+            .map(str::to_owned),
+    };
+    if image_indexing == ImageIndexing::Enabled && image.is_none() {
+        return Err(EngineError::invalid_argument(
+            "Image indexing requires an image-capable model. Set --embedding local/embeddinggemma-2 or --embedding image=local/embeddinggemma-2 (MCP embedding or embeddingRoutes.image).",
+        ));
+    }
+    // Detect a collection change before requesting consent or queuing a build.
+    if !options.rebuild
+        && let Some(index) = saved
+        && index.embedding_model_for(ContentKind::Image).is_some() != image.is_some()
+    {
+        return Err(EngineError::invalid_argument(
+            "Adding or removing the image collection requires a rebuild.",
+        )
+        .with_help("Repeat the same index request with --rebuild or set rebuild=true in MCP."));
+    }
     // Consent and execution must validate the same active routes. An unresolved
     // automatic text model is always local.
     let remote = |model: &str| !model.starts_with("local/");
@@ -1526,6 +1571,7 @@ pub(super) fn resolve_collections(
         image,
         text_override,
         image_override,
+        image_indexing,
     })
 }
 
@@ -2020,6 +2066,7 @@ mod tests {
                 std::collections::BTreeMap::new(),
                 model.info().clone(),
                 false,
+                crate::domain::ImageIndexing::Auto,
             )
             .expect("index descriptor");
             let updated = super::index_workspace_state(
@@ -2080,6 +2127,7 @@ mod tests {
             std::collections::BTreeMap::new(),
             model_info.clone(),
             false,
+            crate::domain::ImageIndexing::Auto,
         )
         .expect("bearer HTTP index may store encrypted API key");
         let workspace = Workspace::new(
@@ -2149,6 +2197,7 @@ mod tests {
                 std::collections::BTreeMap::new(),
                 model_info,
                 false,
+                crate::domain::ImageIndexing::Auto
             )
             .is_err()
         );
@@ -2862,6 +2911,7 @@ mod tests {
                 index.embedding_routes().clone(),
                 index.default_embedding_model().clone(),
                 index.graph(),
+                index.image_indexing(),
             )
             .expect("descriptor");
             crate::domain::Workspace::new(

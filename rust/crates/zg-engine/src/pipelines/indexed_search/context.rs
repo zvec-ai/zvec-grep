@@ -1215,6 +1215,7 @@ mod tests {
                 )
                 .expect("valid embedding metadata"),
                 false,
+                crate::domain::ImageIndexing::Auto,
             )
             .expect("index descriptor"),
         ));

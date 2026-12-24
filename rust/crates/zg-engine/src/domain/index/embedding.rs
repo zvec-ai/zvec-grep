@@ -6,7 +6,7 @@ use crate::domain::{
 };
 use crate::{EngineError, EngineResult};
 
-use super::IndexDescriptor;
+use super::{ImageIndexing, IndexDescriptor};
 
 impl IndexDescriptor {
     pub(super) fn configured_models(&self) -> impl Iterator<Item = &EmbeddingModelInfo> {
@@ -14,6 +14,19 @@ impl IndexDescriptor {
     }
 
     pub(super) fn validate_embedding_config(&self) -> EngineResult<()> {
+        match self.image_indexing {
+            ImageIndexing::Enabled if self.embedding_model_for(ContentKind::Image).is_none() => {
+                return Err(EngineError::invalid_argument(
+                    "image indexing requires an image-capable model",
+                ));
+            }
+            ImageIndexing::Disabled if self.embedding_routes.contains_key(&ContentKind::Image) => {
+                return Err(EngineError::invalid_argument(
+                    "disabled image indexing cannot have an image model override",
+                ));
+            }
+            _ => {}
+        }
         for (kind, embedding) in &self.embedding_routes {
             if *kind == ContentKind::Code {
                 return Err(EngineError::invalid_argument(

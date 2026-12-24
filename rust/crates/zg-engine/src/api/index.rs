@@ -72,6 +72,10 @@ pub mod options {
         /// Override for images. `default` restores inheritance.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub image_embedding: Option<String>,
+        /// Omission keeps the saved policy, or uses Auto for a new workspace.
+        /// Disabling image indexing clears the saved image model override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub image_indexing: Option<ImageIndexing>,
         /// Caller-resolved default. An explicit or saved model takes precedence,
         /// but first builds can reuse the workspace analysis after model selection.
         /// Daemon clients must check setup capabilities before sending this
@@ -145,7 +149,7 @@ pub mod options {
         super::FtsConfigUpdate::deserialize(deserializer).map(Some)
     }
 
-    pub use crate::domain::{ContentKind, FileFormat, GlobRule, ScanRules};
+    pub use crate::domain::{ContentKind, FileFormat, GlobRule, ImageIndexing, ScanRules};
 
     /// Changes to filesystem scanning. `null` clears an optional limit.
     #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

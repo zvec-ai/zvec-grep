@@ -388,6 +388,7 @@ async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
                 BTreeMap::new(),
                 schema(),
                 false,
+                crate::domain::ImageIndexing::Auto,
             )
             .expect("graph-disabled descriptor"),
         )),

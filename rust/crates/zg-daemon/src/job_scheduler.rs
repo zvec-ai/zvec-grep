@@ -636,10 +636,11 @@ fn finish_job(inner: &Arc<SchedulerInner>, job: &Arc<ScheduledJob>) {
 }
 
 fn has_model_update(options: &IndexOptions) -> bool {
-    // A new default can also enable or disable image indexing.
+    // Model and policy updates can change the set of indexed files.
     options.embedding.is_some()
         || options.text_embedding.is_some()
         || options.image_embedding.is_some()
+        || options.image_indexing.is_some()
 }
 
 fn requires_separate_job(options: &IndexOptions) -> bool {
@@ -2239,7 +2240,7 @@ mod tests {
 
     #[test]
     fn embedding_settings_schedule_a_separate_full_scan() {
-        use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
+        use zg_engine::api::index::options::{Device, EmbeddingModelSpec, ImageIndexing};
         let model = "qwen/qwen3-vl-embedding";
         let default = IndexOptions {
             embedding: Some(EmbeddingModelSpec {
@@ -2253,6 +2254,18 @@ mod tests {
         };
         assert!(super::has_selection_update(&default));
         assert!(super::requires_separate_job(&default));
+        for policy in [
+            ImageIndexing::Auto,
+            ImageIndexing::Enabled,
+            ImageIndexing::Disabled,
+        ] {
+            let update = IndexOptions {
+                image_indexing: Some(policy),
+                ..IndexOptions::default()
+            };
+            assert!(super::has_selection_update(&update));
+            assert!(super::requires_separate_job(&update));
+        }
         for (text, image) in [
             (Some(model), None),
             (Some("default"), None),

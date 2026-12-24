@@ -157,6 +157,86 @@ fn shared_vision_model_across_cli_daemon_and_mcp() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
+fn image_policy_persists_without_blocking_explicit_image_queries() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let root = workspace.path();
+    let backend = embeddings()?;
+    let endpoint = format!("http://{}/vision", backend.address);
+    std::fs::write(root.join("tiny.png"), PNG)?;
+    std::fs::write(root.join("report.txt"), "A report about fruit")?;
+    let configure = |command: &mut Command| {
+        isolate(command, root, home.path());
+        command.env("ZVEC_GREP_ENDPOINT", &endpoint);
+    };
+    let run = |mode: &str, args: &[&str]| -> std::io::Result<String> {
+        let mut command = Command::new(&binary);
+        configure(&mut command);
+        let output = command.args(["--mode", mode]).args(args).output()?;
+        assert_command_success(&output);
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    run(
+        "direct",
+        &[
+            "--index",
+            "--embedding",
+            MODEL,
+            "--image=false",
+            "--allow-remote",
+        ],
+    )?;
+    let image_dir = root.join(".zvec-grep/index/image");
+    assert!(!image_dir.exists());
+    let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
+    for mode in ["server", "direct"] {
+        // An unchanged refresh must leave the image file out without a grant.
+        let before = backend.requests.load(Ordering::SeqCst);
+        run(mode, &["--index"])?;
+        assert_eq!(backend.requests.load(Ordering::SeqCst), before);
+        let status = run(mode, &["--status", "--color", "never"])?;
+        assert!(
+            status.contains("\n  Image\n    Indexing    disabled\n"),
+            "{status}"
+        );
+        let result = run(
+            mode,
+            &[
+                "--input",
+                "tiny.png",
+                "--kind",
+                "text",
+                "--refresh",
+                "off",
+                "--allow-remote",
+            ],
+        )?;
+        assert!(result.contains("report.txt"), "{result}");
+    }
+    run(
+        "server",
+        &["--index", "--rebuild", "--image", "--allow-remote"],
+    )?;
+    assert!(image_dir.is_dir());
+    let enabled = run("direct", &["--status", "--color", "never"])?;
+    assert!(
+        enabled.contains("\n  Image\n    Indexing    enabled\n"),
+        "{enabled}"
+    );
+    // The same multimodal model still indexes both collections in auto mode.
+    run("server", &["--index", "--image=auto"])?;
+    let automatic = run("direct", &["--status", "--color", "never"])?;
+    assert!(
+        automatic.contains(&format!("\n  Image\n    Embedding   {MODEL}\n")),
+        "{automatic}"
+    );
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+#[test]
 fn waited_refresh_repairs_image_watcher_after_direct_rebuild() -> Result<(), Box<dyn Error>> {
     check_image_watch_repair("wait")
 }

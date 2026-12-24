@@ -24,7 +24,10 @@ use zg_engine::{
             result::{ContextItem, ContextItemStatus, EntityMetadata},
         },
         definitions::{DefinitionOptions, DefinitionPreview, DefinitionSource},
-        index::{FtsConfigUpdate, IndexOptions, options::WorkspaceChange},
+        index::{
+            FtsConfigUpdate, IndexOptions,
+            options::{ImageIndexing, WorkspaceChange},
+        },
         info::InfoOptions,
         relationships::RelationshipOptions,
     },
@@ -1205,6 +1208,147 @@ fn qwen_index_options(root: &Path, server: &EmbeddingServer, model: &str) -> Ind
         endpoint: Some(format!("http://{}/embeddings", server.address)),
         ..index_options(root)
     }
+}
+
+#[tokio::test]
+async fn disabled_image_indexing_keeps_explicit_image_queries_separate_from_refresh() -> TestResult
+{
+    use zg_engine::{
+        api::context::options::{CollectionKind, QueryImage},
+        authorization::{index_authorizations, query_authorizations},
+    };
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    let photo = root.join("photo.png");
+    image::RgbImage::new(2, 2).save(&photo)?;
+    fs::write(root.join("lib.rs"), "pub fn image() {}")?;
+    let engine = ZvecGrep::new();
+    let mut index = IndexOptions {
+        image_indexing: Some(ImageIndexing::Disabled),
+        allow_remote: false,
+        ..qwen_index_options(root, &server, "qwen/qwen3-vl-embedding")
+    };
+    index.authorized_remote = index_authorizations(&index)?;
+    assert_eq!(index.authorized_remote.len(), 1);
+    assert!(!index.authorized_remote[0].images);
+    let built = engine.index(index).await?;
+    assert_eq!((built.files_added, built.files_failed), (1, 0));
+    let text_inputs = server.inputs.load(Ordering::Acquire);
+    assert!(text_inputs > 0);
+    engine.close();
+
+    let engine = ZvecGrep::new();
+    let info = engine.info(info_options(root)).await?;
+    let workspace = info.workspace_index.expect("workspace");
+    assert_eq!(workspace.image_indexing, ImageIndexing::Disabled);
+    assert!(workspace.image_embedding.is_none());
+    assert!(!info.index_path.join("image").exists());
+    image::RgbImage::new(8, 8).save(&photo)?;
+    let refresh = IndexOptions {
+        root: Some(root.to_owned()),
+        changes: vec![WorkspaceChange::Upsert("photo.png".into())],
+        ..IndexOptions::default()
+    };
+    assert!(index_authorizations(&refresh)?.is_empty());
+    assert_eq!(engine.index(refresh).await?.files_failed, 0);
+    assert_eq!(server.inputs.load(Ordering::Acquire), text_inputs);
+
+    let mut query = ContextOptions {
+        root: Some(root.to_owned()),
+        query_image: Some(QueryImage::Path { path: photo }),
+        target_kinds: vec![CollectionKind::Text],
+        refresh: Some(RefreshPolicy::Wait),
+        ..ContextOptions::default()
+    };
+    let targets = query_authorizations(&query)?;
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].query_image && !targets[0].workspace_images);
+    query.authorize_once(&targets[0]);
+    let result = engine.context(query).await?;
+    assert_eq!(result.items[0].relative_path, Path::new("lib.rs"));
+    assert_eq!(server.inputs.load(Ordering::Acquire), text_inputs + 1);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_policy_changes_require_rebuild_only_for_effective_collection_changes() -> TestResult
+{
+    use zg_engine::authorization::index_authorizations;
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    image::RgbImage::new(2, 2).save(root.join("diagram.png"))?;
+    let engine = ZvecGrep::new();
+    let with_image = IndexOptions {
+        image_embedding: Some("qwen/qwen3-vl-embedding".into()),
+        ..qwen_index_options(root, &server, "local/potion-code-16m-v2")
+    };
+    assert_eq!(engine.index(with_image.clone()).await?.files_added, 1);
+    let update = |policy| IndexOptions {
+        root: Some(root.to_owned()),
+        image_indexing: Some(policy),
+        ..IndexOptions::default()
+    };
+    for policy in [ImageIndexing::Enabled, ImageIndexing::Auto] {
+        let request = update(policy);
+        assert!(index_authorizations(&request)?.is_empty());
+        assert_eq!(engine.index(request).await?.files_unchanged, 1);
+        let info = engine.info(info_options(root)).await?;
+        let workspace = info.workspace_index.expect("workspace");
+        assert_eq!(workspace.image_indexing, policy);
+        assert!(workspace.image_embedding.is_some());
+    }
+    assert_eq!(server.inputs.load(Ordering::Acquire), 1);
+
+    let mut disable = update(ImageIndexing::Disabled);
+    let early = index_authorizations(&disable).expect_err("detect removal before consent");
+    let error = engine
+        .index(disable.clone())
+        .await
+        .expect_err("removing the image collection requires a rebuild");
+    assert_eq!(early.message(), error.message());
+    assert!(error.help().is_some_and(|help| help.contains("--rebuild")));
+    disable.rebuild = true;
+    engine.index(disable).await?;
+    engine.close();
+
+    let engine = ZvecGrep::new();
+    let info = engine.info(info_options(root)).await?;
+    let workspace = info.workspace_index.expect("workspace");
+    assert_eq!(workspace.image_indexing, ImageIndexing::Disabled);
+    assert!(workspace.image_embedding.is_none());
+    assert!(!info.index_path.join("image").exists());
+    let error = index_authorizations(&with_image)
+        .expect_err("a model override alone cannot undo a saved opt-out");
+    assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+
+    // Returning to Auto must not silently restore the discarded remote image route.
+    let inherit = update(ImageIndexing::Auto);
+    assert!(index_authorizations(&inherit)?.is_empty());
+    assert_eq!(engine.index(inherit).await?.files_added, 0);
+    let early = index_authorizations(&with_image).expect_err("detect addition before consent");
+    let error = engine
+        .index(with_image.clone())
+        .await
+        .expect_err("adding the image collection requires a rebuild");
+    assert_eq!(early.message(), error.message());
+    assert!(error.help().is_some_and(|help| help.contains("--rebuild")));
+    assert_eq!(server.inputs.load(Ordering::Acquire), 1);
+    let restored = engine
+        .index(IndexOptions {
+            rebuild: true,
+            image_indexing: Some(ImageIndexing::Enabled),
+            ..with_image
+        })
+        .await?;
+    assert_eq!((restored.files_added, restored.files_failed), (1, 0));
+    assert_eq!(server.inputs.load(Ordering::Acquire), 2);
+    engine.close();
+    Ok(())
 }
 
 #[tokio::test]

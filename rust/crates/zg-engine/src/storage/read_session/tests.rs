@@ -71,6 +71,7 @@ impl Fixture {
                     std::collections::BTreeMap::new(),
                     schema(),
                     false,
+                    crate::domain::ImageIndexing::Auto,
                 )
                 .expect("index descriptor"),
             )),

@@ -147,6 +147,10 @@ zg --index --embedding qwen/qwen3-vl-embedding --embedding text=local/potion-cod
 
 # Assign a model specifically to images
 zg --index --embedding local/potion-code-16m-v2 --embedding image=qwen/qwen3-vl-embedding
+
+# Search code by screenshot without indexing workspace images
+zg --index --embedding local/embeddinggemma-2 --image=false
+zg --input screenshot.png --kind text --category code
 ```
 
 EmbeddingGemma 2 uses the same local model for text, code and images.
@@ -154,12 +158,21 @@ Its first text or code input needs only the base weights (310 MB).
 The first image input downloads an additional 555 MB of vision weights.
 After that, both indexing and search work offline.
 
-Overrides persist when omitted. Use `--embedding text=default` or
-`--embedding image=default` to resume inheritance. With a text-only default,
-`--embedding text=local/embeddinggemma-2` lets you search documents and code
-by image without indexing image files. Changing a collection's effective
-model, adding or removing a collection, or changing the index format
-requires `zg --index --rebuild`.
+The workspace saves the image indexing policy and model overrides. Omitting a
+setting keeps its saved value. Use `--embedding text=default` or
+`--embedding image=default` to resume model inheritance.
+
+| Index option | Workspace image files |
+| --- | --- |
+| `--image=auto` (new workspace default) | Index when the default model supports images or an image model is set. |
+| `--image` or `--image=true` | Require an image-capable default or image model. If neither is available, indexing fails. |
+| `--image=false` | Skip images on builds and refreshes, including watcher updates. Clear the saved image model override. |
+
+To set an image model after disabling indexing, include `--image=auto` or
+`--image` in the same command. `zg --status` shows non-default policies.
+Adding or removing a collection, changing its effective model or changing
+the index format requires `zg --index --rebuild`. A policy change alone
+can reuse the index when the active collections and models stay the same.
 
 For standalone PNG, JPEG and WebP files, the index stores the path, format,
 byte count and embedding. The index keeps no copy of the image or its

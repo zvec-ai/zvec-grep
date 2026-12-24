@@ -1656,6 +1656,7 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.embedding = None;
     template.text_embedding = None;
     template.image_embedding = None;
+    template.image_indexing = None;
     template.embedding_default = None;
     template
 }
@@ -1774,6 +1775,7 @@ mod tests {
             auto_code_filter: Some(false),
             text_embedding: Some("default".into()),
             image_embedding: Some("qwen/qwen3-vl-embedding".into()),
+            image_indexing: Some(zg_engine::api::index::options::ImageIndexing::Enabled),
             api_key: Some("one-operation-key".into()),
             endpoint: Some("https://example.test/embeddings".into()),
             device: Some(Device::Cpu),
@@ -1805,6 +1807,7 @@ mod tests {
         assert!(template.embedding.is_none());
         assert!(template.text_embedding.is_none());
         assert!(template.image_embedding.is_none());
+        assert!(template.image_indexing.is_none());
         assert!(template.embedding_default.is_none());
         assert!(template.auto_code_filter.is_none());
         assert!(template.device.is_none());
