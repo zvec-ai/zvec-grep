@@ -85,7 +85,29 @@ fn only_a_route_flag_selects_rg() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn directory_search_without_a_home_still_excludes_internal_files() -> Result<(), Box<dyn Error>> {
+fn embedded_help_and_version_use_the_release_number() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let short = String::from_utf8(fixture.run(ZG, &["--rg", "-V"], 0).stdout)?;
+    let version = short
+        .trim_end()
+        .strip_prefix("ripgrep ")
+        .expect("rg version");
+    assert_eq!(version.split('.').count(), 3);
+    assert!(version.split('.').all(|part| part.parse::<u32>().is_ok()));
+    for flag in ["--version", "-h", "--help"] {
+        let output = fixture.run(ZG, &["--rg", flag], 0);
+        assert!(output.stdout.starts_with(short.as_bytes()), "{flag}");
+        assert!(output.stderr.is_empty());
+    }
+    let man = String::from_utf8(fixture.run(ZG, &["--rg", "--generate", "man"], 0).stdout)?;
+    assert!(man.contains(&format!("\"{version}\"")));
+    assert!(!man.contains(" (rev "));
+    Ok(())
+}
+
+#[test]
+fn unrestricted_search_includes_git_but_excludes_storage_without_a_home()
+-> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
     let root = fixture.root.path();
     for name in [".git", ".zvec-grep"] {
@@ -97,10 +119,21 @@ fn directory_search_without_a_home_still_excludes_internal_files() -> Result<(),
         .current_dir(root)
         .env_remove("HOME")
         .env_remove("USERPROFILE")
-        .args(["--rg", "--no-config", "-uu", "-l", "needle"])
+        .args([
+            "--rg",
+            "--no-config",
+            "-uu",
+            "--sort",
+            "path",
+            "-l",
+            "needle",
+        ])
         .output()?;
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"visible\n");
+    assert_eq!(
+        String::from_utf8(output.stdout)?.replace('\\', "/"),
+        ".git/private\nvisible\n"
+    );
     assert!(output.stderr.is_empty());
 
     let config = fixture.home.path().join(".zvec-grep");
@@ -154,8 +187,21 @@ fn hidden_files_do_not_expose_workspace_storage() -> Result<(), Box<dyn Error>> 
             "workspaceStorage": {root.to_str().expect("UTF-8 root"): root.join("store")}
         }))?,
     )?;
-    let output = fixture.run(ZG, &["--rg", "--hidden", "--files"], 0);
-    assert_eq!(output.stdout, b".visible\n");
+    for mode in ["direct", "server"] {
+        let output = fixture.run(
+            ZG,
+            &[
+                "--mode", mode, "--rg", "--hidden", "--files", "--sort", "path",
+            ],
+            0,
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)?.replace('\\', "/"),
+            ".git/private\n.visible\n"
+        );
+        let ordinary = fixture.run(ZG, &["--mode", mode, "--rg", "--files"], 1);
+        assert!(ordinary.stdout.is_empty());
+    }
     let named = fixture.run(ZG, &["--rg", "needle", "store/private"], 0);
     assert_eq!(named.stdout, b"needle\n");
     Ok(())

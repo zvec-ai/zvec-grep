@@ -206,14 +206,29 @@ pub fn resolve_match_path(root: &Path, path: &Path) -> PathBuf {
     resolved
 }
 
-/// The walker bypasses its filter for explicit roots. Resolve aliases once
-/// per directory argument and prune their children. Explicit files still win.
+/// Structured searches always skip Git metadata and workspace storage.
 pub fn workspace_filter(
     root: &Path,
     inputs: &[PathBuf],
     storage: StorageExclusions,
 ) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
-    let internal = move |path: &Path| is_hard_ignored_path(path) || storage.contains(path, false);
+    filter_entries(root, inputs, storage, &HARD_IGNORED_DIRECTORIES)
+}
+
+/// The walker bypasses its filter for explicit roots. Resolve aliases once
+/// per directory argument and prune their children. Explicit files still win.
+pub(crate) fn filter_entries(
+    root: &Path,
+    inputs: &[PathBuf],
+    storage: StorageExclusions,
+    excluded: &'static [&str],
+) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
+    let ignored = move |name: &std::ffi::OsStr| excluded.iter().any(|dir| name == *dir);
+    let internal = move |path: &Path| {
+        path.components()
+            .any(|c| matches!(c, Component::Normal(name) if ignored(name)))
+            || storage.contains(path, false)
+    };
     let mut blocked = HashSet::new();
     let root = root.to_path_buf();
     let roots = inputs
@@ -243,25 +258,12 @@ pub fn workspace_filter(
         // The parent already passed the filter. No allocation or metadata
         // lookup is needed for an ordinary file.
         if !entry.path_is_symlink() && entry.file_type().is_some_and(|kind| kind.is_file()) {
-            return !HARD_IGNORED_DIRECTORIES
-                .iter()
-                .any(|name| entry.file_name() == *name);
+            return !ignored(entry.file_name());
         }
         let full = root.join(path);
         !(internal(&full)
             || (entry.path_is_symlink() && full.canonicalize().is_ok_and(|real| internal(&real))))
     }
-}
-
-fn is_hard_ignored_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        let Component::Normal(name) = component else {
-            return false;
-        };
-        HARD_IGNORED_DIRECTORIES
-            .iter()
-            .any(|directory| name == *directory)
-    })
 }
 
 #[cfg(test)]
