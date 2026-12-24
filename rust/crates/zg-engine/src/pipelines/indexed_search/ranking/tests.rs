@@ -980,9 +980,9 @@ fn paths_use_components_and_do_not_stack_penalties() {
     }
     assert_eq!(
         Roles::from_path("vendor/tests/fixtures/foo.test.ts").factor(none),
-        0.60
+        0.55
     );
-    assert_eq!(Roles::from_path(r"src\__tests__\foo.ts").factor(none), 0.65);
+    assert_eq!(Roles::from_path(r"src\__tests__\foo.ts").factor(none), 0.55);
     assert_eq!(
         Roles::from_path("THIRD_PARTY/lib/index.ts").factor(none),
         0.60
@@ -1024,13 +1024,98 @@ fn explicit_test_intent_and_narrow_filters_restore_path_prior() {
     filter.globs.push("src/**".into());
     assert_eq!(
         roles.factor(Roles::overrides(&QueryFeatures::default(), &filter)),
-        0.65
+        0.55
     );
     filter.globs = vec!["!src/**".into()];
     assert_eq!(
         roles.factor(Roles::overrides(&QueryFeatures::default(), &filter)),
-        0.65
+        0.55
     );
+}
+
+#[test]
+fn expanded_test_paths_and_integration_test_override() {
+    let none = Roles::default();
+    for test_path in [
+        "src/testcases/Foo.java",
+        "pkg/unittest/bar.py",
+        "pkg/unittests/bar.py",
+        "pkg/unit_tests/bar.py",
+        "pkg/Foo.Test/Bar.cs",
+        "pkg/Foo.Tests/Bar.cs",
+        "e2e/checkout.ts",
+        "jest/setup.js",
+        "pkg/testutil/mock.go",
+        "pkg/testdata/sample.go",
+        "src/Vault.t.sol",
+        "src/router_tests.py",
+        "src/RouterTest.java",
+        "src/TestRouter.java",
+        "src/RouterTests.cs",
+        "src/Activity-test.js",
+        "src/Activity-test.internal.js",
+        "src/Activity-spec.ts",
+        "src/Activity-spec.internal.tsx",
+        "src/widget-test.jsx",
+        "src/widget-test.mjs",
+        "src/widget-spec.cjs",
+        "src/widget-test.mts",
+        "src/widget-spec.cts",
+        "app/models/router_spec.rb",
+        "src/RouterSpec.scala",
+        "src/OrderSpec.groovy",
+    ] {
+        assert_eq!(
+            Roles::from_path(test_path).factor(none),
+            0.55,
+            "{test_path}"
+        );
+    }
+    // Lowercase "test" prefixes and extension-scoped `*Spec`/`-spec` names outside
+    // their target languages must not be penalized as tests.
+    for production_path in [
+        "src/Testify.java",
+        "src/contest.rs",
+        "src/testdata.rs",
+        "pkg/PodSpec.go",
+        "src/KeySpec.java",
+        "src/ToolSpec.ts",
+        "src/ToolSpec.js",
+        "src/RouterSpec.cs",
+        "src/router_spec.py",
+        "src/router_spec.rs",
+        "docs/openapi-spec.yaml",
+        "config/schema-spec.json",
+        "docs/api-spec.md",
+        "src/Spec.scala",
+        "src/Spec.groovy",
+        "src/routerspec.scala",
+        "lib/spec.rb",
+        "src/my-test-utils.js",
+    ] {
+        assert_eq!(
+            Roles::from_path(production_path).factor(none),
+            1.0,
+            "{production_path}"
+        );
+    }
+
+    let roles = Roles::from_path("e2e/RouterTest.java");
+    for query in [
+        "integration test for router",
+        "integration tests for router",
+        "e2e test for router",
+        "e2e tests for router",
+        "end-to-end test for router",
+        "end-to-end tests for router",
+    ] {
+        let intent = QueryFeatures::new(query);
+        assert_eq!(
+            roles.factor(Roles::overrides(&intent, &QueryFilter::default())),
+            1.0,
+            "{query}"
+        );
+    }
 }
 
 #[test]

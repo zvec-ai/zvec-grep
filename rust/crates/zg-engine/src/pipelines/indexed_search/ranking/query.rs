@@ -107,6 +107,11 @@ impl QueryFeatures {
             tests: [
                 "unit test",
                 "unit tests",
+                "integration test",
+                "integration tests",
+                "e2e test",
+                "e2e tests",
+                "end-to-end test",
                 "test case",
                 "test cases",
                 "test file",
