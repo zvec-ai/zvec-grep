@@ -259,17 +259,11 @@ pub(crate) fn resolve_pending(
         if pass > 0 {
             throw_if_cancelled(signal)?;
             store.refresh_snapshot_imports(&mut snapshot)?;
-            let config_deps = std::mem::take(&mut caches.config_deps);
-            let source_root = caches.source_root.take();
-            caches = RuleCaches {
-                source_root,
-                config_deps,
-                ..RuleCaches::default()
-            };
+            caches.reset_for_next_pass();
         }
-        let (dependency_resolved, unresolved_refs) =
+        let (pass_resolved, unresolved_refs) =
             sweep_pending_pass(store, &snapshot, &mut caches, &mut sweep, signal)?;
-        if dependency_resolved == 0 || unresolved_refs == 0 {
+        if pass_resolved == 0 || unresolved_refs == 0 {
             converged = true;
             break;
         }
@@ -284,9 +278,10 @@ pub(crate) fn resolve_pending(
     Ok(sweep)
 }
 
-/// Runs one full pending-queue pass and returns `(dependency_resolved, unresolved_refs)`:
-/// the count of resolved dependency edges (`Imports`, `Extends`, `Implements`)
-/// and the count of non-`Declares` references left unresolved in this pass.
+/// Runs one full pending-queue pass and returns `(pass_resolved, unresolved_refs)`:
+/// the count of references resolved and committed in this pass (across all edge
+/// kinds, including `Calls`) and the count of non-`Declares` references left
+/// unresolved.
 fn sweep_pending_pass(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -294,7 +289,7 @@ fn sweep_pending_pass(
     sweep: &mut ResolutionSweep,
     signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<(usize, usize)> {
-    let mut dependency_resolved = 0;
+    let mut pass_resolved = 0;
     let mut unresolved_refs = 0;
     let mut cursor = 0;
     loop {
@@ -317,12 +312,6 @@ fn sweep_pending_pass(
                 Outcome::Failed => batch.failures.push(stored.id),
                 Outcome::Resolved { resolution, rule } => {
                     sweep.record(rule);
-                    if matches!(
-                        stored.reference.ref_kind,
-                        GraphEdgeKind::Imports | GraphEdgeKind::Extends | GraphEdgeKind::Implements
-                    ) {
-                        batch.dependency_resolutions += 1;
-                    }
                     batch.resolutions.push(resolution);
                 }
                 Outcome::Ambiguous(candidates) => {
@@ -338,8 +327,8 @@ fn sweep_pending_pass(
         // Write back at the page boundary: everything decided so far is
         // durable, so a cancelled or failing later page leaves its references
         // pending without discarding the work already done.
-        let (batch_deps, batch_stale) = batch.write_back(store, snapshot, sweep)?;
-        dependency_resolved += batch_deps;
+        let (batch_resolved, batch_stale) = batch.write_back(store, snapshot, sweep)?;
+        pass_resolved += batch_resolved;
         unresolved_refs += batch_stale;
         let Some(next) = page.next_cursor else {
             break;
@@ -347,7 +336,7 @@ fn sweep_pending_pass(
         throw_if_cancelled(signal)?;
         cursor = next;
     }
-    Ok((dependency_resolved, unresolved_refs))
+    Ok((pass_resolved, unresolved_refs))
 }
 
 /// References per queue page: large enough to amortize the cursor query and
@@ -359,14 +348,13 @@ const PENDING_PAGE: usize = 1000;
 #[derive(Default)]
 struct QueuedBatch {
     resolutions: Vec<Resolution>,
-    dependency_resolutions: usize,
     failures: Vec<i64>,
     candidates: Vec<(i64, Vec<String>)>,
 }
 
 impl QueuedBatch {
     /// Applies this page's decisions and folds their counts into `sweep`,
-    /// returning `(dependency_resolved, stale)` for this batch.
+    /// returning `(resolved, stale)` for this batch.
     /// Storage revalidates every row, so proposals whose reference or endpoint
     /// a concurrent write hid are dropped into the stale count instead of
     /// binding.
@@ -376,13 +364,13 @@ impl QueuedBatch {
         snapshot: &ResolutionSnapshot,
         sweep: &mut ResolutionSweep,
     ) -> crate::EngineResult<(usize, usize)> {
-        let mut dependency_resolved = 0;
+        let mut resolved = 0;
         let mut stale = 0;
         if !self.resolutions.is_empty() {
             let stats = store.apply_resolutions(&self.resolutions, snapshot)?;
             sweep.resolved += stats.resolved;
             sweep.stale += stats.stale;
-            dependency_resolved = self.dependency_resolutions.min(stats.resolved);
+            resolved = stats.resolved;
             stale = stats.stale;
         }
         if !self.failures.is_empty() {
@@ -391,7 +379,7 @@ impl QueuedBatch {
         if !self.candidates.is_empty() {
             sweep.candidates_recorded += store.record_candidates(&self.candidates, snapshot)?;
         }
-        Ok((dependency_resolved, stale))
+        Ok((resolved, stale))
     }
 }
 
@@ -488,6 +476,26 @@ struct RuleCaches {
 }
 
 impl RuleCaches {
+    /// Clears graph-derived per-pass memos between convergence passes while
+    /// preserving disk-read project/config layout snapshots so every pass uses
+    /// the same filesystem view recorded in `csharp_projects` and `config_deps`.
+    fn reset_for_next_pass(&mut self) {
+        let mut csharp = std::mem::take(&mut self.csharp);
+        csharp.reset_for_next_pass();
+        let mut rust_types = std::mem::take(&mut self.rust_types);
+        rust_types.reset_for_next_pass();
+        *self = Self {
+            source_root: self.source_root.take(),
+            config_deps: std::mem::take(&mut self.config_deps),
+            module_configs: std::mem::take(&mut self.module_configs),
+            tsconfigs: std::mem::take(&mut self.tsconfigs),
+            go_modules: std::mem::take(&mut self.go_modules),
+            rust_types,
+            csharp,
+            ..Self::default()
+        };
+    }
+
     // The workspace writer serializes the sweep, so imports cannot change
     // until it finishes. Drop this cache before the next indexing pass.
     fn imports(
@@ -5542,6 +5550,73 @@ mod member_evidence_tests {
         assert_eq!(
             member_binding_type(&bindings, "service", "python"),
             MemberBinding::Known("Right".to_owned())
+        );
+    }
+
+    #[test]
+    fn reset_for_next_pass_preserves_csharp_project_layout_snapshot_when_csproj_flickers() {
+        use super::super::resolution_tests::{index_source, open};
+        use super::{Outcome, RuleCaches, classify, csharp};
+
+        let home = tempfile::tempdir().expect("csharp layout flicker workspace");
+        std::fs::create_dir(home.path().join("Lib")).expect("lib dir");
+        std::fs::write(home.path().join("App.csproj"), "<Project/>").expect("app csproj");
+        let lib_csproj = home.path().join("Lib/Lib.csproj");
+        std::fs::write(&lib_csproj, "<Project/>").expect("lib csproj");
+
+        let store = open(&home.path().join("index"));
+        index_source(
+            &store,
+            "Lib/Worker.cs",
+            "class Worker { public static void Run() {} }",
+        );
+        let caller = index_source(
+            &store,
+            "Caller.cs",
+            "class Caller { void Go() { Worker.Run(); } }",
+        );
+
+        let snapshot = store.resolution_snapshot(None).expect("snapshot");
+        let mut caches = RuleCaches {
+            source_root: Some(home.path().to_path_buf()),
+            ..RuleCaches::default()
+        };
+        csharp::sync_project_layout(&store, &snapshot, &mut caches, None)
+            .expect("sync project layout");
+        let pending = store
+            .list_pending_refs(64, 0, &snapshot)
+            .expect("pending refs");
+        let call_ref = pending
+            .refs
+            .iter()
+            .find(|r| r.file_id == caller.get() && r.name_tail == "Run")
+            .expect("Worker.Run pending ref");
+
+        // Pass 0 sees two separate projects and keeps Worker.Run() pending.
+        assert!(matches!(
+            classify(&store, &snapshot, call_ref, &mut caches).expect("pass 0 classify"),
+            Outcome::Deferred
+        ));
+
+        // Simulate `Lib/Lib.csproj` briefly disappearing during atomic replace
+        // before Pass 1; resetting caches must retain the Pass-0 project layout
+        // snapshot instead of re-probing disk and folding Lib/Worker.cs into App.
+        let hidden = home.path().join("Lib/Lib.csproj.tmp");
+        std::fs::rename(&lib_csproj, &hidden).expect("hide lib csproj");
+        caches.reset_for_next_pass();
+        assert!(
+            matches!(
+                classify(&store, &snapshot, call_ref, &mut caches).expect("pass 1 classify"),
+                Outcome::Deferred
+            ),
+            "Pass 1 must keep using the synced C# project layout snapshot"
+        );
+
+        // Once Lib/Lib.csproj is back, disk matches the persisted fingerprint.
+        std::fs::rename(&hidden, &lib_csproj).expect("restore lib csproj");
+        assert!(
+            !csharp::project_layout_changed_for_unchanged_index(&store, Some(home.path()), None)
+                .expect("layout check")
         );
     }
 }

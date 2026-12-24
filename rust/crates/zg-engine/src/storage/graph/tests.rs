@@ -2102,7 +2102,26 @@ fn sweep_completion_marker_clears_on_graph_writes_and_requeues() {
     assert_eq!(db.requeue_stale_resolutions().expect("requeue"), 1);
     assert!(!db.has_completed_sweep().expect("cleared by requeue"));
 
-    // Re-resolve and verify language-wide requeue clears the marker too.
+    // Re-resolve and verify atomic layout update requeues resolved language
+    // references (`requeued > 0`) and clears the completion marker.
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("re-resolve");
+    db.mark_sweep_complete()
+        .expect("mark before layout requeue");
+    assert_eq!(
+        db.update_language_layout_state("csharp", "csharp_projects", r#"{"App":"v1"}"#, true)
+            .expect("layout requeue"),
+        1
+    );
+    assert!(!db.has_completed_sweep().expect("cleared by layout requeue"));
+    assert_eq!(
+        db.resolver_state("csharp_projects")
+            .expect("layout value")
+            .as_deref(),
+        Some(r#"{"App":"v1"}"#)
+    );
+
+    // Re-resolve and verify direct language-wide requeue clears the marker too.
     let resolution = proposal(&db, "b");
     db.apply_resolutions(&[resolution]).expect("re-resolve");
     db.mark_sweep_complete()

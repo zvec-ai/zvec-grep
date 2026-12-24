@@ -311,11 +311,7 @@ impl SqliteGraphStorage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let requeued = if requeue_language {
-            tx.execute(
-                "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
-                 WHERE language = ?1 AND status IN ('resolved', 'failed') AND reference_name IS NOT NULL",
-                [language],
-            )?
+            requeue_language_resolutions_tx(&tx, language)?
         } else {
             0
         };
@@ -353,11 +349,7 @@ impl SqliteGraphStorage {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let requeued = tx.execute(
-            "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
-             WHERE language = ?1 AND status IN ('resolved', 'failed') AND reference_name IS NOT NULL",
-            [language],
-        )?;
+        let requeued = requeue_language_resolutions_tx(&tx, language)?;
         tx.execute(
             "DELETE FROM zg_resolver_state WHERE key = ?1",
             [SWEEP_COMPLETE_KEY],
@@ -365,6 +357,14 @@ impl SqliteGraphStorage {
         tx.commit()?;
         Ok(requeued)
     }
+}
+
+fn requeue_language_resolutions_tx(tx: &Transaction<'_>, language: &str) -> Result<usize> {
+    Ok(tx.execute(
+        "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
+         WHERE language = ?1 AND status IN ('resolved', 'failed') AND reference_name IS NOT NULL",
+        [language],
+    )?)
 }
 
 /// Requeues resolved/failed C# member calls and aliased constructions whose

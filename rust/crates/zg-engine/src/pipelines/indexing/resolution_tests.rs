@@ -2705,3 +2705,90 @@ fn legacy_in_place_file_emptying_invalidates_sweep_watermark() {
         .expect_err("cancelled watermark digest");
     assert_eq!(err.code(), EngineError::CANCELLED);
 }
+
+#[test]
+fn rust_deep_reexport_chain_converges_in_one_sweep_and_on_calls_only_requeue() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    // F1ai: 9-hop Rust re-export chain (`a -> d -> e -> f -> g -> h -> i -> j
+    // -> z -> helper`) must converge both `a::start -> z::local` and
+    // `z::call -> helper::run` in a single `resolve_pending()` call for BOTH
+    // insertion orders, AND when only call edges are requeued while all imports
+    // stay resolved.
+    for a_first in [true, false] {
+        let home = tempfile::tempdir().expect("rust chain workspace");
+        let store = open(home.path());
+        let helper = index_source(
+            &store,
+            "src/helper.rs",
+            "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+        );
+        for (path, source) in [
+            ("src/d.rs", "pub use crate::e::Worker;\npub fn keep() {}\n"),
+            ("src/e.rs", "pub use crate::f::Worker;\npub fn keep() {}\n"),
+            ("src/f.rs", "pub use crate::g::Worker;\npub fn keep() {}\n"),
+            ("src/g.rs", "pub use crate::h::Worker;\npub fn keep() {}\n"),
+            ("src/h.rs", "pub use crate::i::Worker;\npub fn keep() {}\n"),
+            ("src/i.rs", "pub use crate::j::Worker;\npub fn keep() {}\n"),
+            ("src/j.rs", "pub use crate::z::Worker;\npub fn keep() {}\n"),
+        ] {
+            index_source(&store, path, source);
+        }
+        let a_src =
+            "pub use crate::d::Worker;\nimpl Worker { pub fn start(&self) { self.local(); } }\n";
+        let z_src = "pub use crate::helper::Worker;\nimpl Worker { pub fn local(&self) {} pub fn call(&self) { self.run(); } }\n";
+        let (a_file, z_file) = if a_first {
+            let a = index_source(&store, "src/a.rs", a_src);
+            let z = index_source(&store, "src/z.rs", z_src);
+            (a, z)
+        } else {
+            let z = index_source(&store, "src/z.rs", z_src);
+            let a = index_source(&store, "src/a.rs", a_src);
+            (a, z)
+        };
+        let a_owner = pending_call_owner(&store, a_file, "local");
+        let z_owner = pending_call_owner(&store, z_file, "run");
+
+        resolve_pending(&store, None, None).expect("single sweep");
+        assert_eq!(
+            call_target_files(&store, &a_owner),
+            vec![z_file],
+            "9-hop chain must resolve a::start -> z::local (a_first={a_first})"
+        );
+        assert_eq!(
+            call_target_files(&store, &z_owner),
+            vec![helper],
+            "9-hop chain must resolve z::call -> helper::run (a_first={a_first})"
+        );
+        assert!(!needs_resolution_sweep(&store, None, None).expect("settled"));
+
+        if a_first {
+            // Requeue ONLY call edges while keeping all import edges resolved.
+            // Pass 0 resolves `a::start -> z::local` (`pass_resolved == 1`) and
+            // Pass 1 (with reset `rust_types.identities`) resolves `z::call -> helper::run`.
+            let graph_path = crate::domain::IndexLayout::new(home.path()).graph_db_path();
+            let raw = rusqlite::Connection::open(&graph_path).expect("raw sqlite");
+            raw.execute(
+                "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
+                 WHERE kind = 'calls' AND reference_name IS NOT NULL",
+                [],
+            )
+            .expect("requeue calls only");
+            drop(raw);
+            store.clear_sweep_complete().expect("clear sweep marker");
+
+            resolve_pending(&store, None, None).expect("calls-only convergence sweep");
+            assert_eq!(
+                call_target_files(&store, &a_owner),
+                vec![z_file],
+                "calls-only requeue must resolve a::start -> z::local"
+            );
+            assert_eq!(
+                call_target_files(&store, &z_owner),
+                vec![helper],
+                "calls-only requeue must converge z::call -> helper::run in one sweep"
+            );
+            assert!(!needs_resolution_sweep(&store, None, None).expect("resettled"));
+        }
+    }
+}

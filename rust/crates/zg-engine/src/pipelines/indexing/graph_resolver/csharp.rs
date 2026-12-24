@@ -63,6 +63,16 @@ pub(super) struct CSharpCaches {
     namespace_prefixes: Option<HashMap<String, HashSet<u32>>>,
 }
 
+impl CSharpCaches {
+    /// Clears graph-derived per-pass caches while retaining the disk-read
+    /// `.csproj` discovery and reference maps synced at the start of the sweep.
+    pub(super) fn reset_for_next_pass(&mut self) {
+        self.using_aliases.clear();
+        self.type_identities.clear();
+        self.namespace_prefixes = None;
+    }
+}
+
 /// Canonical C# namespace/type path: collapses dotted namespace segments
 /// (`Acme.Models::Worker`) into the same `::` form as nested namespaces
 /// (`Acme::Models::Worker`) and qualified type references
@@ -100,19 +110,12 @@ pub(super) fn sync_project_layout(
         }
         return Ok(());
     }
-    let mut layout = serde_json::Map::new();
-    for dir in dirs {
-        super::throw_if_cancelled(signal)?;
-        let project = nearest_project(&dir, Some(root.as_path()), &mut caches.csharp.projects);
-        let references = match &project {
-            CSharpProject::Single(path) => project_references(path, caches).clone(),
-            _ => BTreeSet::new(),
-        };
-        layout.insert(
-            dir,
-            serde_json::json!({"project": project.fingerprint(), "references": references}),
-        );
-    }
+    let layout = collect_project_layout(
+        dirs.iter().map(String::as_str),
+        root.as_path(),
+        caches,
+        signal,
+    )?;
     super::throw_if_cancelled(signal)?;
     let previous = store.resolver_state(PROJECT_LAYOUT_KEY)?;
     let fingerprint = Value::Object(layout.clone()).to_string();
@@ -156,20 +159,35 @@ pub(super) fn project_layout_changed_for_unchanged_index(
         source_root: Some(root.to_path_buf()),
         ..RuleCaches::default()
     };
+    let layout = collect_project_layout(
+        previous_map.keys().map(String::as_str),
+        root,
+        &mut caches,
+        signal,
+    )?;
+    Ok(layout != previous_map)
+}
+
+fn collect_project_layout<'a>(
+    dirs: impl IntoIterator<Item = &'a str>,
+    root: &Path,
+    caches: &mut RuleCaches,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<serde_json::Map<String, Value>> {
     let mut layout = serde_json::Map::new();
-    for dir in previous_map.keys() {
+    for dir in dirs {
         super::throw_if_cancelled(signal)?;
         let project = nearest_project(dir, Some(root), &mut caches.csharp.projects);
         let references = match &project {
-            CSharpProject::Single(path) => project_references(path, &mut caches).clone(),
+            CSharpProject::Single(path) => project_references(path, caches).clone(),
             _ => BTreeSet::new(),
         };
         layout.insert(
-            dir.clone(),
+            dir.to_owned(),
             serde_json::json!({"project": project.fingerprint(), "references": references}),
         );
     }
-    Ok(layout != previous_map)
+    Ok(layout)
 }
 
 fn project_ownership_changed(previous: &str, layout: &serde_json::Map<String, Value>) -> bool {

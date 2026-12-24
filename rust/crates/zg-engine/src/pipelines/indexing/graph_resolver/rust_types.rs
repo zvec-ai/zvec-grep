@@ -19,6 +19,17 @@ pub(super) struct TypeCache {
     crate_directories: HashMap<String, Option<String>>,
 }
 
+impl TypeCache {
+    /// Clears graph-derived type/import caches between convergence passes while
+    /// retaining `crate_directories` so `Cargo.toml` discovery stays consistent
+    /// with `config_deps`.
+    pub(super) fn reset_for_next_pass(&mut self) {
+        self.identities.clear();
+        self.imports.clear();
+        self.modules.clear();
+    }
+}
+
 #[derive(Default)]
 struct Imports {
     named: HashMap<String, Option<String>>,
