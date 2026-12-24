@@ -138,6 +138,11 @@ impl WorkspaceRuntime {
         lock(&self.lifecycle).active == 0
     }
 
+    #[cfg(test)]
+    pub(super) fn active_count(&self) -> usize {
+        lock(&self.lifecycle).active
+    }
+
     pub(super) fn retire(&self) {
         lock(&self.lifecycle).retired = true;
     }

@@ -273,6 +273,11 @@ impl WorkspaceRuntime {
         lock(&self.freshness).jobs.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn required_epoch(&self) -> u64 {
+        lock(&self.freshness).required_epoch
+    }
+
     pub(super) fn submit_tracked(
         &self,
         scheduler: &IndexJobScheduler,
