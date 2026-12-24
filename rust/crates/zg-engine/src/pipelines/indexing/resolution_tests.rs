@@ -3243,6 +3243,11 @@ fn java_static_import_ignores_instance_and_inaccessible_methods() {
             "q",
             "package p;\npublic class A {\n  static void work() {}\n  public static void work(int i) {}\n}\n",
         ),
+        (
+            "cross_package_protected_static_method",
+            "q",
+            "package p;\npublic class A {\n  protected static void work() {}\n  public static void work(int i) {}\n}\n",
+        ),
     ] {
         let home = tempfile::tempdir().expect("java static access workspace");
         let store = open(home.path());
@@ -3272,6 +3277,159 @@ fn java_static_import_ignores_instance_and_inaccessible_methods() {
             "static import ({label}) must skip inaccessible A.work() and bind B.work(String...)"
         );
     }
+}
+
+#[test]
+fn java_protected_static_import_allows_same_package_and_cross_package_subclass() {
+    for (label, caller_path, caller_src, expect_a) in [
+        (
+            "same_package_access",
+            "p/App.java",
+            "package p;\nimport static p.A.work;\nimport static p.B.work;\nclass App {\n  void run() { work(); }\n}\n",
+            true,
+        ),
+        (
+            "cross_package_subclass_qualified_extends",
+            "q/Sub.java",
+            "package q;\nimport static p.A.work;\nimport static p.B.work;\nclass Sub extends p.A {\n  void run() { work(); }\n}\n",
+            true,
+        ),
+        (
+            "cross_package_subclass_imported_extends",
+            "q/Sub.java",
+            "package q;\nimport p.A;\nimport static p.A.work;\nimport static p.B.work;\nclass Sub extends A {\n  void run() { work(); }\n}\n",
+            true,
+        ),
+        (
+            "cross_package_unrelated_extends_same_simple_name",
+            "q/Other.java",
+            "package q;\nimport static p.A.work;\nimport static p.B.work;\nclass Other extends external.A {\n  void run() { work(); }\n}\n",
+            false,
+        ),
+        (
+            "default_package_caller_cannot_access_protected_static",
+            "App.java",
+            "import static p.A.work;\nimport static p.B.work;\nclass App {\n  void run() { work(); }\n}\n",
+            false,
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("java protected static workspace");
+        let store = open(home.path());
+        let file_a = index_source(
+            &store,
+            "p/A.java",
+            "package p;\npublic class A {\n  protected static void work() {}\n  public static void work(int i) {}\n}\n",
+        );
+        let file_b = index_source(
+            &store,
+            "p/B.java",
+            "package p;\npublic class B {\n  public static void work(String... xs) {}\n}\n",
+        );
+        index_source(
+            &store,
+            "p/C.java",
+            "package p;\npublic class C {\n  public static void work() {}\n}\n",
+        );
+        let caller = index_source(&store, caller_path, caller_src);
+        let owner = pending_call_owner(&store, caller, "work");
+        resolve_pending(&store, None, None).expect("protected static sweep");
+        let expected = if expect_a { vec![file_a] } else { vec![file_b] };
+        assert_eq!(
+            call_target_files(&store, &owner),
+            expected,
+            "protected static import ({label}) mismatch"
+        );
+    }
+}
+
+#[test]
+fn java_scoped_constructors_and_receivers_support_varargs_overloads() {
+    let home = tempfile::tempdir().expect("java scoped varargs workspace");
+    let store = open(home.path());
+    let file_v = index_source(
+        &store,
+        "p/V.java",
+        concat!(
+            "package p;\n",
+            "public class V {\n",
+            "  public V(String... xs) {}\n",
+            "  public static void work() {}\n",
+            "  public static void work(String... xs) {}\n",
+            "}\n",
+        ),
+    );
+    let file_w = index_source(
+        &store,
+        "p/W.java",
+        concat!(
+            "package p;\n",
+            "public class W {\n",
+            "  public W() {}\n",
+            "  public W(String... xs) {}\n",
+            "}\n",
+        ),
+    );
+    let app = index_source(
+        &store,
+        "p/App.java",
+        concat!(
+            "package p;\n",
+            "class App {\n",
+            "  V one() { return new V(\"x\"); }\n",
+            "  V zero() { return new V(); }\n",
+            "  W wZero() { return new W(); }\n",
+            "  W wTwo() { return new W(\"a\", \"b\"); }\n",
+            "  void callZero() { V.work(); }\n",
+            "  void callVarargs() { V.work(\"a\", \"b\"); }\n",
+            "}\n",
+        ),
+    );
+    let one = pending_call_owner(&store, app, "V");
+    let w_zero = pending_call_owner(&store, app, "W");
+    let call_zero = pending_call_owner(&store, app, "work");
+    resolve_pending(&store, None, None).expect("scoped varargs sweep");
+    assert_eq!(call_target_files(&store, &one), vec![file_v]);
+    assert_eq!(call_target_files(&store, &w_zero), vec![file_w]);
+    assert_eq!(call_target_files(&store, &call_zero), vec![file_v]);
+
+    let snapshot = store.resolution_snapshot(None).expect("snapshot");
+    let resolved_targets_for = |method: &str| -> Vec<String> {
+        let owner_id = snapshot
+            .lookup_candidates(method)
+            .expect("owner lookup")
+            .iter()
+            .find(|hit| hit.file_id == app.get())
+            .expect("owner entity")
+            .entity_id
+            .clone();
+        store
+            .read_snapshot(|view| {
+                view.neighborhood(
+                    &owner_id,
+                    Direction::Out,
+                    Some(&[GraphEdgeKind::Calls]),
+                    |rows| rows.map(|edge| edge.map(|edge| edge.target)).collect(),
+                )
+            })
+            .expect("call targets")
+    };
+    let w_zero_targets = resolved_targets_for("wZero");
+    let w_two_targets = resolved_targets_for("wTwo");
+    let call_zero_targets = resolved_targets_for("callZero");
+    let call_varargs_targets = resolved_targets_for("callVarargs");
+    assert_eq!(w_zero_targets.len(), 1);
+    assert_eq!(w_two_targets.len(), 1);
+    assert_ne!(
+        w_zero_targets, w_two_targets,
+        "new W() must bind fixed 0-arg W() while new W(\"a\", \"b\") binds W(String...)"
+    );
+    assert_eq!(call_zero_targets.len(), 1);
+    assert_eq!(call_varargs_targets.len(), 1);
+    assert_ne!(
+        call_zero_targets, call_varargs_targets,
+        "V.work() must bind fixed 0-arg work() while V.work(\"a\", \"b\") binds work(String...)"
+    );
+    assert_eq!(resolved_targets_for("zero").len(), 1);
 }
 
 #[test]
@@ -3384,10 +3542,15 @@ fn java_inherited_static_method_and_extends_preserve_baseline_behavior() {
             "inherited static method import ({label}) must resolve to Parent.inherited"
         );
     }
+}
 
-    // 2. F1j & F1l: wildcard `import q.*;` must not bind `Child extends Base`
-    // to `q.Base` over same-package `p.Base`, and qualified `extends q.Base`
-    // must not bind to same-package `p.Base`. Explicit `import q.Base;` binds `q.Base`.
+#[test]
+fn java_extends_respects_qualified_explicit_and_wildcard_imports() {
+    // F1j, F1l & F1q: wildcard `import q.*;` must not bind `Child extends Base`
+    // to `q.Base` over same-package `p.Base`; qualified `extends q.Base` must
+    // bind `q.Base` even when `import p.Base;` is in scope; qualified
+    // `extends missing.Base` must stay unresolved instead of binding `p.Base`;
+    // explicit `import q.Base;` binds `q.Base`.
     let extends_targets = |store: &IndexStore, child_file: FileId| -> Vec<FileId> {
         let snapshot = store.resolution_snapshot(None).expect("snapshot");
         let child_id = snapshot
@@ -3418,19 +3581,34 @@ fn java_inherited_static_method_and_extends_preserve_baseline_behavior() {
             .expect("extends targets")
     };
 
-    for (label, child_src, expect_q_base) in [
+    for (label, child_path, child_src, expect_q_base) in [
         (
             "wildcard_does_not_override_same_package",
+            "p/Child.java",
             "package p;\nimport q.*;\npublic class Child extends Base {}\n",
             false,
         ),
         (
-            "qualified_base_does_not_bind_same_package",
+            "qualified_base_binds_qualified_package",
+            "p/Child.java",
             "package p;\npublic class Child extends q.Base {}\n",
+            true,
+        ),
+        (
+            "qualified_base_not_hijacked_by_simple_name_import",
+            "r/Child.java",
+            "package r;\nimport p.Base;\nimport static q.Base.other;\npublic class Child extends q.Base { Base field; void run() { other(); } }\n",
+            true,
+        ),
+        (
+            "qualified_missing_base_not_hijacked_by_import",
+            "r/Child.java",
+            "package r;\nimport p.Base;\npublic class Child extends missing.Base {}\n",
             false,
         ),
         (
             "explicit_import_binds_target",
+            "p/Child.java",
             "package p;\nimport q.Base;\npublic class Child extends Base {}\n",
             true,
         ),
@@ -3438,8 +3616,12 @@ fn java_inherited_static_method_and_extends_preserve_baseline_behavior() {
         let home = tempfile::tempdir().expect("java extends workspace");
         let store = open(home.path());
         index_source(&store, "p/Base.java", "package p;\npublic class Base {}\n");
-        let base_q = index_source(&store, "q/Base.java", "package q;\npublic class Base {}\n");
-        let child = index_source(&store, "p/Child.java", child_src);
+        let base_q = index_source(
+            &store,
+            "q/Base.java",
+            "package q;\npublic class Base { public static void other() {} }\n",
+        );
+        let child = index_source(&store, child_path, child_src);
         resolve_pending(&store, None, None).expect("extends sweep");
         let expected = if expect_q_base { vec![base_q] } else { vec![] };
         assert_eq!(
@@ -3448,4 +3630,21 @@ fn java_inherited_static_method_and_extends_preserve_baseline_behavior() {
             "Java extends resolution ({label}) mismatch"
         );
     }
+
+    // Same-package unqualified outer-class nested inheritance (`extends Outer.Inner`)
+    // must keep resolving cleanly.
+    let home = tempfile::tempdir().expect("java nested extends workspace");
+    let store = open(home.path());
+    let outer = index_source(
+        &store,
+        "p/Outer.java",
+        "package p;\npublic class Outer { public static class Inner {} }\n",
+    );
+    let child = index_source(
+        &store,
+        "p/Child.java",
+        "package p;\npublic class Child extends Outer.Inner {}\n",
+    );
+    resolve_pending(&store, None, None).expect("nested extends sweep");
+    assert_eq!(extends_targets(&store, child), vec![outer]);
 }

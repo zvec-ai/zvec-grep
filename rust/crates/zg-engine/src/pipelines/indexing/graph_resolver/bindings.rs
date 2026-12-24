@@ -458,7 +458,7 @@ pub(super) fn resolve_java_constructor(
         stored
             .reference
             .arity
-            .and_then(|arity| super::unique_arity_match(constructors.into_iter(), arity))
+            .and_then(|arity| super::unique_scoped_arity_match(constructors.into_iter(), arity))
     };
     Ok(Some(target.map_or(Outcome::Deferred, |hit| {
         Outcome::Resolved {
@@ -1606,6 +1606,7 @@ pub(super) fn resolve_call(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     caches: &mut RuleCaches,
+    signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> crate::EngineResult<Option<Outcome>> {
     let name = stored.reference.receiver_name.as_ref().map_or_else(
         || stored.name_tail.clone(),
@@ -1614,7 +1615,7 @@ pub(super) fn resolve_call(
     let value = lookup_value(store, snapshot, stored, caches, &name)?;
     if matches!(value, Some(ValueLookup::Receiver)) {
         // Skip namespace-import fallbacks when a lexical receiver shadows them.
-        return super::classify_names(store, snapshot, stored, caches).map(Some);
+        return super::classify_names(store, snapshot, stored, caches, signal).map(Some);
     }
     let authoritative = value.is_some();
     let target = match value {

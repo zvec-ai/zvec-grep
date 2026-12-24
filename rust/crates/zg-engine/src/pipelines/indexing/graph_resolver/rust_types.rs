@@ -9,20 +9,28 @@ use tree_sitter::{Node, Parser};
 
 use crate::domain::{EntityId, SymbolType};
 
+use super::super::pipeline::throw_if_cancelled;
 use super::{ConfigDependencies, IndexStore, ResolutionSnapshot, RuleCaches, is_type_scope};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub(super) struct TypeCache {
     identities: HashMap<(u32, String), CachedIdentity>,
+    expanded: HashMap<(u32, String), NodeExpansion>,
+    declared_types: HashMap<(u32, String), bool>,
+    rust_parser: Option<Parser>,
     imports: HashMap<u32, Arc<Imports>>,
     modules: HashMap<u32, Module>,
     crate_directories: HashMap<String, Option<String>>,
+    #[cfg(test)]
+    pub(super) metadata_fetches: usize,
 }
 
 /// Bounded join-semilattice over the terminal type declarations reachable from
 /// one `(file, scope)` node in the static import graph. Caching each queried
-/// root node as `F(T(root))` and joining cached entries during subsequent
-/// traversals is provably order-independent across arbitrary DAGs and cycles.
+/// root node (and any acyclic single-successor prefix leading out of it) as
+/// `F(T(node))` and joining cached entries during subsequent traversals is
+/// provably order-independent across arbitrary DAGs and cycles.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum CachedIdentity {
     /// Zero terminal declarations reachable (a pure import cycle).
@@ -64,6 +72,7 @@ struct Module {
     directory: String,
 }
 
+#[derive(Clone)]
 enum NodeExpansion {
     Terminal,
     Neighbors(Vec<(u32, String)>),
@@ -71,24 +80,33 @@ enum NodeExpansion {
 
 /// Resolves a Rust type identity by full iterative reachability over the
 /// finite `(file, scope)` import graph (named reexports and glob reexports),
-/// with no arbitrary hop cutoff and order-independent semilattice caching.
-/// Pure cycles and ambiguous multi-target globs fall back to `(file, scope)`
-/// so same-file calls keep resolving while cross-file mismatches stay blocked.
+/// with no arbitrary hop cutoff, memoized node expansion/metadata checks,
+/// order-independent semilattice caching, and cancellation checks. Pure cycles
+/// and ambiguous multi-target globs fall back to `(file, scope)` so same-file
+/// calls keep resolving while cross-file mismatches stay blocked.
 pub(super) fn identity(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     file: u32,
     scope: &str,
     caches: &mut RuleCaches,
+    signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<(u32, String)> {
+    throw_if_cancelled(signal)?;
     let root = (file, scope.to_owned());
     if let Some(cached) = caches.rust_types.identities.get(&root) {
         return Ok(materialize_identity(cached, &root));
     }
     let mut visited = HashSet::from([root.clone()]);
     let mut worklist = vec![root.clone()];
+    // Nodes along the initial single-successor prefix (out-degree 1) share the
+    // exact same reachable terminal set as `root`, so all of them can be
+    // backfilled into `identities` once `outcome` is known.
+    let mut single_chain = vec![root.clone()];
+    let mut tracing_chain = true;
     let mut outcome = CachedIdentity::Unresolved;
     while let Some(current) = worklist.pop() {
+        throw_if_cancelled(signal)?;
         if current != root
             && let Some(cached) = caches.rust_types.identities.get(&current)
         {
@@ -98,7 +116,7 @@ pub(super) fn identity(
             }
             continue;
         }
-        match expand_node(store, snapshot, &current, caches)? {
+        match expand_node_cached(store, snapshot, &current, caches)? {
             NodeExpansion::Terminal => {
                 outcome.record_terminal(current);
                 if outcome == CachedIdentity::Ambiguous {
@@ -106,8 +124,14 @@ pub(super) fn identity(
                 }
             }
             NodeExpansion::Neighbors(neighbors) => {
+                if neighbors.len() != 1 {
+                    tracing_chain = false;
+                }
                 for next in neighbors {
                     if visited.insert(next.clone()) {
+                        if tracing_chain {
+                            single_chain.push(next.clone());
+                        }
                         worklist.push(next);
                     }
                 }
@@ -115,8 +139,31 @@ pub(super) fn identity(
         }
     }
     let resolved = materialize_identity(&outcome, &root);
-    caches.rust_types.identities.insert(root, outcome);
+    for node in single_chain {
+        caches
+            .rust_types
+            .identities
+            .entry(node)
+            .or_insert_with(|| outcome.clone());
+    }
     Ok(resolved)
+}
+
+fn expand_node_cached(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    current: &(u32, String),
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<NodeExpansion> {
+    if let Some(cached) = caches.rust_types.expanded.get(current) {
+        return Ok(cached.clone());
+    }
+    let expansion = expand_node(store, snapshot, current, caches)?;
+    caches
+        .rust_types
+        .expanded
+        .insert(current.clone(), expansion.clone());
+    Ok(expansion)
 }
 
 fn expand_node(
@@ -132,7 +179,7 @@ fn expand_node(
     // A local type declaration in this file defines `name`'s canonical
     // identity; file-aggregated imports from nested `mod tests` or local
     // function scopes must never override the file's own declaration.
-    if declares_type(store, snapshot, *cur_file, name)? {
+    if declares_type(store, snapshot, *cur_file, name, caches)? {
         return Ok(NodeExpansion::Terminal);
     }
     let imports = imports(store, *cur_file, caches)?;
@@ -223,13 +270,19 @@ fn named_target(
 
 /// An impl block is indexed as a class too, but does not declare a local type
 /// that can shadow a glob or nested import. Read signatures only for this
-/// file's type candidates when `declares_type` was not already recorded.
+/// file's type candidates when `declares_type` was not already recorded, and
+/// memoize the result per `(file, name)` across the sweep.
 fn declares_type(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     file: u32,
     name: &str,
+    caches: &mut RuleCaches,
 ) -> crate::EngineResult<bool> {
+    let cache_key = (file, name.to_owned());
+    if let Some(&declared) = caches.rust_types.declared_types.get(&cache_key) {
+        return Ok(declared);
+    }
     let tail = name.rsplit("::").next().unwrap_or(name);
     let matches: Vec<_> = snapshot
         .lookup_candidates(tail)
@@ -243,37 +296,46 @@ fn declares_type(
                     .is_none_or(|kind| is_type_scope(kind) || kind == SymbolType::Alias)
         })
         .collect();
-    if matches.is_empty() {
-        return Ok(false);
-    }
-    if matches.iter().any(|hit| hit.declares_type) {
-        return Ok(true);
-    }
-    let ids = matches
-        .into_iter()
-        .map(|hit| EntityId::from_string(hit.entity_id.clone()))
-        .collect::<Vec<_>>();
-    let metadata = store.read_snapshot(|view| view.fetch_code_metadata(&ids))?;
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .expect("Rust grammar");
-    Ok(metadata.values().any(|(_, metadata)| {
-        let Some(signature) = &metadata.signature else {
-            // Without a signature, this could be a local type declaration.
-            return true;
-        };
-        let Some(tree) = parser.parse(format!("{signature} {{}}"), None) else {
-            return true;
-        };
-        let mut cursor = tree.root_node().walk();
-        tree.root_node().named_children(&mut cursor).any(|node| {
-            matches!(
-                node.kind(),
-                "struct_item" | "enum_item" | "trait_item" | "union_item" | "type_item"
-            )
+    let declared = if matches.is_empty() {
+        false
+    } else if matches.iter().any(|hit| hit.declares_type) {
+        true
+    } else {
+        let ids = matches
+            .into_iter()
+            .map(|hit| EntityId::from_string(hit.entity_id.clone()))
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        {
+            caches.rust_types.metadata_fetches += 1;
+        }
+        let metadata = store.read_snapshot(|view| view.fetch_code_metadata(&ids))?;
+        let parser = caches.rust_types.rust_parser.get_or_insert_with(|| {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .expect("Rust grammar");
+            parser
+        });
+        metadata.values().any(|(_, metadata)| {
+            let Some(signature) = &metadata.signature else {
+                // Without a signature, this could be a local type declaration.
+                return true;
+            };
+            let Some(tree) = parser.parse(format!("{signature} {{}}"), None) else {
+                return true;
+            };
+            let mut cursor = tree.root_node().walk();
+            tree.root_node().named_children(&mut cursor).any(|node| {
+                matches!(
+                    node.kind(),
+                    "struct_item" | "enum_item" | "trait_item" | "union_item" | "type_item"
+                )
+            })
         })
-    }))
+    };
+    caches.rust_types.declared_types.insert(cache_key, declared);
+    Ok(declared)
 }
 
 /// Collects the deterministic set of indexed candidate files reachable in one

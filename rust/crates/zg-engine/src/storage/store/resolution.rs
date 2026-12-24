@@ -50,6 +50,9 @@ pub(crate) struct ResolutionSnapshot {
     /// Owning file of every entity, metadata-bearing or not: writeback
     /// visibility must answer for any endpoint, not only named symbols.
     owners: HashMap<String, u32>,
+    /// Package declared by each Java file (`""` for default package when
+    /// recorded), used for cross-package accessibility checks.
+    file_packages: HashMap<u32, String>,
     conditional_entities: HashSet<String>,
     paths: PathIndex,
     /// File-level module imports (`f{file_id}` targets).
@@ -138,6 +141,12 @@ impl ResolutionSnapshot {
             .known
             .iter()
             .any(|path| path.starts_with(&directory))
+    }
+
+    /// Package declared by a Java file (`""` for the default package), or
+    /// `None` for non-Java files and legacy indexes lacking package metadata.
+    pub(crate) fn file_package(&self, file_id: u32) -> Option<&str> {
+        self.file_packages.get(&file_id).map(String::as_str)
     }
 
     /// Files whose resolved file-level module imports one Indexed file points
@@ -261,6 +270,7 @@ struct SymbolIndex {
     names: HashMap<String, Vec<NameIndexEntry>>,
     records: HashMap<String, EntityRecord>,
     owners: HashMap<String, u32>,
+    file_packages: HashMap<u32, String>,
     conditional_entities: HashSet<String>,
 }
 
@@ -278,6 +288,12 @@ impl SymbolIndex {
             };
             if metadata.is_conditional {
                 index.conditional_entities.insert(entity_id.clone());
+            }
+            if let Some(package) = metadata.package.as_ref() {
+                index
+                    .file_packages
+                    .entry(file_id.get())
+                    .or_insert_with(|| package.clone());
             }
             let Some(ref name) = metadata.symbol_name else {
                 continue;
@@ -1281,6 +1297,7 @@ impl IndexStore {
                 hidden_names,
                 records: symbols.records,
                 owners: symbols.owners,
+                file_packages: symbols.file_packages,
                 conditional_entities: symbols.conditional_entities,
                 paths,
                 imports: scopes.files,
