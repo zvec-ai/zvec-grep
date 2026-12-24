@@ -7,6 +7,7 @@ mod path_lookup;
 mod paths;
 mod preview;
 mod render;
+mod setup;
 pub mod theme;
 
 use clap::ValueEnum;
@@ -21,8 +22,9 @@ pub use paths::output_path;
 pub use render::{
     drop_cleanup_notice, rg_path_heading, rg_warnings, write_context_status,
     write_context_status_with_options, write_context_with_options, write_definitions,
-    write_relationships,
+    write_mcp_context, write_relationships,
 };
+pub use setup::missing_image_index_error;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum ColorMode {

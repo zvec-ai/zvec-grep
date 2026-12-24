@@ -36,7 +36,7 @@ use zg_host_native::{
 
 use crate::job_scheduler::{
     IndexExecutor, IndexJobScheduler, IndexJobSnapshot, JobReason, JobState, SchedulerConfig,
-    SchedulerError, SchedulerSnapshot,
+    SchedulerError, SchedulerSnapshot, has_selection_update,
 };
 mod lifecycle;
 use lifecycle::{RuntimeActivity, RuntimeLifecycle};
@@ -46,7 +46,7 @@ use zg_transport_mcp::{
 };
 
 mod freshness;
-use freshness::{Freshness, SearchFreshness};
+use freshness::{Freshness, SearchFreshness, WatchSelection};
 
 #[derive(Clone)]
 pub(crate) struct WorkspaceRuntimeManager {
@@ -292,6 +292,18 @@ impl RuntimeWatcherFactory for EngineWatcherFactory {
     }
 }
 
+/// Use the same effective refresh policy for consent and execution.
+pub(crate) fn normalize_query_refresh(request: &mut ContextOptions) -> RefreshPolicy {
+    let policy = request.refresh.unwrap_or(if request.auto_update {
+        RefreshPolicy::Background
+    } else {
+        RefreshPolicy::Off
+    });
+    request.auto_update = false;
+    request.refresh = Some(policy);
+    policy
+}
+
 impl WorkspaceRuntimeManager {
     #[cfg(test)]
     pub(crate) fn native(engine: Arc<ZvecGrep>) -> Self {
@@ -368,11 +380,11 @@ impl WorkspaceRuntimeManager {
             // A submitted background job outlives the request that created it.
             options.signal = None;
         }
-        zg_engine::workspace_location::prepare_index(&mut options)?;
+        options = zg_engine::workspace_location::prepare_index_request(options).await?;
         let canonical_root = canonical_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
         let runtime = self.runtime(canonical_root, &options)?;
-        let reconfigure = options.reset_paths || options.scan != ScanRulesUpdate::default();
+        let reconfigure = has_selection_update(&options);
         let template = index_template(&options);
         runtime.require_reconciliation();
         let target_revision = runtime.dirty_revision.load(Ordering::Acquire);
@@ -458,7 +470,7 @@ impl WorkspaceRuntimeManager {
         &self,
         mut options: IndexOptions,
         wait: bool,
-        scan: Option<Arc<ScanRules>>,
+        scan: Option<WatchSelection>,
     ) -> Result<bool, EngineError> {
         let root = canonical_root(options.root.as_deref())
             .map_err(WorkspaceRuntimeError::into_engine_error)?;
@@ -905,6 +917,22 @@ impl WorkspaceRuntimeManager {
             .and_then(|(_, runtime)| RuntimeActivity::begin(runtime, true)))
     }
 
+    async fn wait_for_search_jobs(&self, request: &ContextOptions) -> Result<(), EngineError> {
+        let requested_root = canonical_root(request.root.as_deref())
+            .map_err(WorkspaceRuntimeError::into_engine_error)?;
+        let root = lock(&self.inner.runtimes)
+            .keys()
+            .filter(|root| requested_root.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .cloned()
+            .unwrap_or(requested_root);
+        self.inner
+            .scheduler
+            .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
+            .await;
+        Ok(())
+    }
+
     pub(crate) async fn search_with_watcher(
         &self,
         engine: &ZvecGrep,
@@ -921,19 +949,14 @@ impl WorkspaceRuntimeManager {
             });
         }
         let activity = self.existing_activity(request.root.as_deref())?;
-        let policy = request.refresh.unwrap_or(if request.auto_update {
-            RefreshPolicy::Background
-        } else {
-            RefreshPolicy::Off
-        });
-        request.auto_update = false;
-        request.refresh = Some(policy);
+        let policy = normalize_query_refresh(&mut request);
         let options = IndexOptions {
             root: request.root.clone(),
             on_progress: request.on_progress.clone(),
             signal: request.signal.clone(),
+            configured_endpoints_only: request.configured_endpoints_only,
             allow_remote: request.allow_remote,
-            authorized_remote: request.authorized_remote.clone(),
+            authorized_remote: request.refresh_authorizations().to_vec(),
             embedding_concurrency: request.embedding_concurrency,
             lock_timeout_ms: request.lock_timeout_ms,
             runtime_device: request.device,
@@ -953,7 +976,7 @@ impl WorkspaceRuntimeManager {
                 let scan = reply
                     .workspace_index
                     .as_ref()
-                    .and_then(|index| index.scan.clone());
+                    .and_then(WatchSelection::from_read);
                 match self.refresh_index_for_scan(options, false, scan).await {
                     Ok(true) => "scheduled".to_owned(),
                     Ok(false) => "idle".to_owned(),
@@ -967,20 +990,11 @@ impl WorkspaceRuntimeManager {
             let after = SearchFreshness::after_read(result_activity.as_ref(), &reply);
             return Ok(self.finalize_search_reply(reply, before, after));
         }
-        let requested_root = canonical_root(request.root.as_deref())
-            .map_err(WorkspaceRuntimeError::into_engine_error)?;
-        let root = lock(&self.inner.runtimes)
-            .keys()
-            .filter(|root| requested_root.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .cloned()
-            .unwrap_or(requested_root);
-        let refresh_activity = wait_for_search_refresh(&request, async {
-            let info = wait_for_search_admission(&request, async {
-                self.inner
-                    .scheduler
-                    .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
-                    .await;
+        let prepared = request.prepare_for_refresh().await?;
+        let request = prepared.options();
+        let refresh_activity = wait_for_search_refresh(request, async {
+            let info = wait_for_search_admission(request, async {
+                self.wait_for_search_jobs(request).await?;
                 // Metadata admission also waits on writers outside this daemon.
                 engine
                     .info(InfoOptions {
@@ -998,10 +1012,14 @@ impl WorkspaceRuntimeManager {
                 // Preserve the engine's missing-index error without silently creating one.
                 return Ok(None);
             }
+            prepared.validate_refresh_targets(&info)?;
             let activity = self.runtime(info.root.clone(), &options)?;
             let mut options = options;
             options.root = Some(info.root);
-            let scan = info.workspace_index.map(|index| Arc::new(index.scan));
+            let scan = info.workspace_index.map(|index| WatchSelection {
+                scan: Arc::new(index.scan),
+                images_enabled: index.image_embedding.is_some(),
+            });
             self.refresh_index_for_scan(options, true, scan).await?;
             Ok(Some(activity))
         })
@@ -1009,7 +1027,7 @@ impl WorkspaceRuntimeManager {
         // Resident Wait reconciles delivered watcher events. OS notifications
         // still in flight belong to a later refresh, not a second disk scan.
         let before = SearchFreshness::capture(refresh_activity.as_ref());
-        let mut reply = engine.context_after_refresh(request).await?;
+        let mut reply = engine.prepared_context_after_refresh(prepared).await?;
         let after = SearchFreshness::after_read(refresh_activity.as_ref(), &reply);
         reply.background_refresh = Some("idle".to_owned());
         Ok(self.finalize_search_reply(reply, before, after))
@@ -1215,6 +1233,25 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
     fn supports_background_indexing(&self) -> bool {
         true
     }
+
+    async fn query_authorizations(
+        &self,
+        mut request: ContextOptions,
+    ) -> Result<Vec<zg_engine::authorization::QueryAuthorization>, EngineError> {
+        if !request.rg && normalize_query_refresh(&mut request) == RefreshPolicy::Wait {
+            let start = tokio::time::Instant::now();
+            wait_for_search_refresh(
+                &request,
+                wait_for_search_admission(&request, self.wait_for_search_jobs(&request)),
+            )
+            .await?;
+            // The scheduler and writers in other processes share one admission budget.
+            let remaining = search_admission_timeout(&request).saturating_sub(start.elapsed());
+            request.lock_timeout_ms = Some(remaining.as_millis().try_into().unwrap_or(u64::MAX));
+        }
+        zg_engine::authorization::preflight_query(request).await
+    }
+
     async fn submit_index(
         &self,
         options: IndexOptions,
@@ -1409,13 +1446,16 @@ async fn wait_for_search_refresh<T>(
     }
 }
 
+fn search_admission_timeout(request: &ContextOptions) -> std::time::Duration {
+    std::time::Duration::from_millis(request.lock_timeout_ms.unwrap_or(30_000))
+}
+
 async fn wait_for_search_admission<T>(
     request: &ContextOptions,
     work: impl std::future::Future<Output = Result<T, EngineError>>,
 ) -> Result<T, EngineError> {
-    let timeout = std::time::Duration::from_millis(request.lock_timeout_ms.unwrap_or(30_000));
     let deadline = tokio::time::Instant::now()
-        .checked_add(timeout)
+        .checked_add(search_admission_timeout(request))
         .ok_or_else(|| EngineError::invalid_argument("workspace lock timeout is too large"))?;
     tokio::time::timeout_at(deadline, work)
         .await
@@ -1592,7 +1632,12 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.lock_timeout_ms = None;
     template.on_progress = None;
     template.allow_remote = false;
+    // Watchers run unattended and can be activated by an MCP request after
+    // a status check has already created the workspace runtime.
+    template.configured_endpoints_only = true;
     template.authorized_remote.clear();
+    template.save_workspace_grant = false;
+    template.expected_key_destination = None;
     template.runtime_api_key = None;
     template.runtime_device = None;
     template.runtime_model_cache = None;
@@ -1609,6 +1654,9 @@ fn index_template(options: &IndexOptions) -> IndexOptions {
     template.fts = None;
     template.auto_code_filter = None;
     template.embedding = None;
+    template.text_embedding = None;
+    template.image_embedding = None;
+    template.image_indexing = None;
     template.embedding_default = None;
     template
 }
@@ -1725,6 +1773,9 @@ mod tests {
 
         let template = super::index_template(&IndexOptions {
             auto_code_filter: Some(false),
+            text_embedding: Some("default".into()),
+            image_embedding: Some("qwen/qwen3-vl-embedding".into()),
+            image_indexing: Some(zg_engine::api::index::options::ImageIndexing::Enabled),
             api_key: Some("one-operation-key".into()),
             endpoint: Some("https://example.test/embeddings".into()),
             device: Some(Device::Cpu),
@@ -1746,6 +1797,7 @@ mod tests {
             }),
             ..IndexOptions::default()
         });
+        assert!(template.configured_endpoints_only);
         assert!(template.runtime_api_key.is_none());
         assert!(template.runtime_device.is_none());
         assert!(template.runtime_model_cache.is_none());
@@ -1753,6 +1805,9 @@ mod tests {
         assert!(template.api_key.is_none());
         assert!(template.endpoint.is_none());
         assert!(template.embedding.is_none());
+        assert!(template.text_embedding.is_none());
+        assert!(template.image_embedding.is_none());
+        assert!(template.image_indexing.is_none());
         assert!(template.embedding_default.is_none());
         assert!(template.auto_code_filter.is_none());
         assert!(template.device.is_none());
@@ -1811,6 +1866,7 @@ mod tests {
             };
             let session = self.watch(&request, control).await?;
             Ok(super::WorkspaceWatch {
+                images_enabled: false,
                 session,
                 scan: ScanRules::default(),
             })
@@ -2124,6 +2180,7 @@ mod tests {
                 &engine,
                 ContextOptions {
                     root: Some(workspace.path().to_path_buf()),
+                    query: Some("orchard".into()),
                     refresh: Some(RefreshPolicy::Wait),
                     lock_timeout_ms: Some(25),
                     ..Default::default()
@@ -2235,6 +2292,7 @@ mod tests {
         let signal = tokio_util::sync::CancellationToken::new();
         let request = ContextOptions {
             root: Some(root.clone()),
+            query: Some("orchard".into()),
             refresh: Some(RefreshPolicy::Wait),
             signal: Some(signal.clone()),
             on_progress: Some(reporter),
@@ -2272,6 +2330,7 @@ mod tests {
                 &ZvecGrep::new(),
                 ContextOptions {
                     root: Some(root.clone()),
+                    query: Some("orchard".into()),
                     refresh: Some(RefreshPolicy::Wait),
                     lock_timeout_ms: Some(10),
                     ..ContextOptions::default()
@@ -2749,7 +2808,9 @@ mod tests {
                     reset_paths: true,
                     allow_remote: true,
                     embedding_concurrency: Some(8),
+                    save_workspace_grant: true,
                     authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
+                        images: false,
                         index_dir: None,
                         root: root.clone(),
                         workspace_roots: vec![root.clone()],
@@ -2795,14 +2856,12 @@ mod tests {
             assert!(watched.fts.is_none());
             assert_eq!(watched.embedding_concurrency, None);
             assert_eq!(watched.scan, ScanRulesUpdate::default());
-            assert_eq!(
-                watched.graph_indexing, None,
-                "the graph switch is a saved setting, never a replayed request"
-            );
+            assert_eq!(watched.graph_indexing, None);
             assert!(!watched.rebuild);
             assert!(!watched.reset_paths);
             assert!(!watched.allow_remote);
             assert!(watched.authorized_remote.is_empty());
+            assert!(!watched.save_workspace_grant);
             assert_eq!(
                 watched.changes,
                 vec![IndexChange::Upsert("changed.rs".into())]

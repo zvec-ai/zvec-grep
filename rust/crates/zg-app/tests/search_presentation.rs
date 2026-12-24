@@ -121,6 +121,61 @@ fn every_preview_separates_queries_and_preserves_hits_and_local_ranks() {
 }
 
 #[test]
+fn content_kind_headings_preserve_the_original_hits_and_redirected_output() {
+    use zg_engine::api::context::{options::CollectionKind, result::IndexResultGroup};
+
+    let mut result = grouped_result();
+    result.group_results.truncate(1);
+    let render = |result: &ContextResult, terminal| {
+        let mut bytes = Vec::new();
+        let options = OutputOptions {
+            color: ColorMode::Never,
+            preview: PreviewMode::None,
+            ..OutputOptions::default()
+        };
+        write_context_with_options(&mut bytes, result, options, terminal).expect("render");
+        String::from_utf8(bytes).expect("UTF-8")
+    };
+    let text_hit = render(&result, true);
+    let mut image = result.clone();
+    image.group_results[0].items[0].relative_path = "photos/example.jpg".into();
+    let image_hit = render(&image, true);
+    let group = &mut result.group_results[0];
+    group.items.extend(image.group_results.remove(0).items);
+    group.result_groups = [CollectionKind::Text, CollectionKind::Image]
+        .into_iter()
+        .enumerate()
+        .map(|(item_start, kind)| IndexResultGroup {
+            kinds: vec![kind],
+            models: vec![],
+            item_start,
+            item_count: 1,
+        })
+        .collect();
+
+    assert_eq!(
+        render(&result, false),
+        format!("text results\n{text_hit}\nimage results\n{image_hit}")
+    );
+    let terminal = render(&result, true);
+    let (text_heading, remaining) = terminal.split_once(&text_hit).expect("original text hit");
+    let image_heading = remaining
+        .strip_suffix(&image_hit)
+        .expect("original image hit");
+    for (heading, kind) in [(text_heading, "Text"), (image_heading, "Image")] {
+        let rule = heading
+            .trim()
+            .strip_prefix(kind)
+            .expect("kind heading")
+            .trim();
+        assert!(
+            !rule.is_empty() && rule.chars().all(|c| matches!(c, '─' | '-')),
+            "{heading}"
+        );
+    }
+}
+
+#[test]
 fn compact_previews_highlight_the_query_of_each_group() {
     let result = grouped_result();
     for preview in [PreviewMode::Short, PreviewMode::Full] {
@@ -291,6 +346,153 @@ fn short_and_full_keep_the_original_compact_layout_on_every_output() {
             assert_eq!(String::from_utf8(bytes).expect("UTF-8"), expected);
         }
     }
+}
+
+fn image_result(relative_path: &str) -> ContextResult {
+    let mut result = grouped_result();
+    result.group_results.clear();
+    result.root = if cfg!(windows) { r"C:\repo" } else { "/repo" }.into();
+    let item = &mut result.items[0];
+    item.absolute_path = result.root.join(relative_path);
+    item.relative_path = relative_path.into();
+    item.range = ContentRange::File;
+    item.content_range = ContentRange::File;
+    item.excerpt_range = None;
+    item.container = None;
+    item.metadata = None;
+    item.content = "[image:jpeg bytes=19023]".into();
+    result
+}
+
+fn render_hit(
+    result: &ContextResult,
+    preview: PreviewMode,
+    color: ColorMode,
+    terminal: bool,
+) -> String {
+    let mut bytes = Vec::new();
+    write_context_with_options(
+        &mut bytes,
+        result,
+        OutputOptions {
+            preview,
+            color,
+            ..OutputOptions::default()
+        },
+        terminal,
+    )
+    .expect("render hit");
+    String::from_utf8(bytes).expect("UTF-8")
+}
+
+#[test]
+fn image_paths_are_plain_in_pipes_and_clickable_in_terminals() {
+    let filename = "photos/狗 #50%.JPG";
+    let result = image_result(filename);
+    let root = if cfg!(windows) {
+        "file:///C:/repo"
+    } else {
+        "file:///repo"
+    };
+    let link =
+        format!("\x1b]8;;{root}/photos/%E7%8B%97%20%2350%25.JPG\x1b\\{filename}\x1b]8;;\x1b\\");
+    for preview in [
+        PreviewMode::Short,
+        PreviewMode::Full,
+        PreviewMode::None,
+        PreviewMode::Detail,
+    ] {
+        let tty = render_hit(&result, preview, ColorMode::Always, true);
+        assert!(tty.contains(&link), "{tty:?}");
+        assert!(!tty.contains(".JPG:file"), "{tty:?}");
+        let plain = render_hit(&result, preview, ColorMode::Never, true);
+        assert!(
+            plain.contains(filename) && !plain.contains(".JPG:file") && !plain.contains('\x1b'),
+            "{plain:?}"
+        );
+        for color in [ColorMode::Never, ColorMode::Always] {
+            let pipe = render_hit(&result, preview, color, false);
+            assert!(!pipe.contains("\x1b]8;"), "{pipe:?}");
+            assert!(
+                pipe.contains(filename) && !pipe.contains(".JPG:file"),
+                "{pipe:?}"
+            );
+            assert_eq!(
+                pipe.contains("[image:jpeg bytes=19023]"),
+                matches!(preview, PreviewMode::Full | PreviewMode::Detail),
+                "{preview:?} {pipe:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn consecutive_images_use_one_line_each_and_leave_text_previews_intact() {
+    let mut result = image_result("photos/bicycle.jpg");
+    let mut second = image_result("photos/second photo.jpg").items.remove(0);
+    second.rank = 2;
+    result.items.push(second);
+    let expected = "#1 photos/bicycle.jpg\n#2 photos/second photo.jpg\n";
+    for terminal in [true, false] {
+        for preview in [PreviewMode::None, PreviewMode::Short] {
+            assert_eq!(
+                render_hit(&result, preview, ColorMode::Never, terminal),
+                expected
+            );
+        }
+    }
+    let mut text = grouped_result().items.remove(0);
+    text.rank = 3;
+    result.items.push(text);
+    let mixed = render_hit(&result, PreviewMode::Short, ColorMode::Never, false);
+    assert!(
+        mixed.starts_with(&format!("{expected}\n#3 src/sample.ts:")),
+        "{mixed}"
+    );
+    assert!(
+        mixed.contains("checkpoint workspace primary-source"),
+        "{mixed}"
+    );
+}
+
+#[test]
+fn image_path_only_preview_preserves_status_and_trace() {
+    use zg_engine::api::context::result::ContextItemStatus;
+
+    let mut result = image_result("photos/bicycle.jpg");
+    result.items[0].status = ContextItemStatus::PossiblyStale;
+    result.items[0].score = Some(0.75);
+    let mut bytes = Vec::new();
+    write_context_with_options(
+        &mut bytes,
+        &result,
+        OutputOptions {
+            trace: true,
+            color: ColorMode::Never,
+            ..OutputOptions::default()
+        },
+        false,
+    )
+    .expect("trace");
+    assert_eq!(
+        String::from_utf8(bytes).expect("UTF-8"),
+        "#1 photos/bicycle.jpg\nstatus: possibly_stale\nscore: 0.7500\n"
+    );
+}
+
+#[test]
+fn image_paths_cannot_end_the_terminal_hyperlink_early() {
+    let mut result = image_result("photos/bad\x1b\x07\n.jpg");
+    let tty = render_hit(&result, PreviewMode::Short, ColorMode::Always, true);
+    assert!(tty.contains("/photos/bad%1B%07%0A.jpg"), "{tty:?}");
+    assert!(tty.contains("photos/bad   .jpg"), "{tty:?}");
+    assert_eq!(tty.matches("\x1b]8;;").count(), 2);
+    let pipe = render_hit(&result, PreviewMode::Short, ColorMode::Never, false);
+    assert_eq!(pipe, "#1 photos/bad   .jpg\n");
+    result.items[0].absolute_path = "not-absolute.jpg".into();
+    let fallback = render_hit(&result, PreviewMode::Short, ColorMode::Always, true);
+    assert!(!fallback.contains("\x1b]8;"), "{fallback:?}");
+    assert!(fallback.contains("photos/bad   .jpg"), "{fallback:?}");
 }
 
 #[test]

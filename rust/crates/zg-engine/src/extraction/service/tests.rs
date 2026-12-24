@@ -199,8 +199,12 @@ async fn image_preparation_and_extraction_preserve_bytes_without_copying() {
     let mut operation = extractor.start_operation();
     let path = SourcePath::new("diagram.png").expect("valid fixture");
     let formats = &[FileFormat::Png];
-    let expected_bytes = b"\x89PNG\r\n\x1a\n";
-    let bytes = expected_bytes.to_vec();
+    let mut output = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut output, image::ImageFormat::Png)
+        .expect("encode PNG");
+    let expected_bytes = output.into_inner();
+    let bytes = expected_bytes.clone();
     let ptr = bytes.as_ptr();
 
     let source = operation

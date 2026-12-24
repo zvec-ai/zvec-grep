@@ -3,6 +3,9 @@ use super::*;
 #[path = "embedding_policy.rs"]
 mod embedding_policy;
 
+#[path = "image_retrieval.rs"]
+mod image_retrieval;
+
 #[path = "fts_languages.rs"]
 mod fts_languages;
 
@@ -168,7 +171,7 @@ fn modern_http_discovery_tools_errors_and_remote_continuation() -> Result<(), Bo
             "# Sample\nconsent fixture\n",
         )?;
         let (mut guard, _) = start_server(&binary, &home, toolset, None, |command| {
-            command.env("ZVEC_GREP_API_KEY", "test-key");
+            command.envs(qwen_env(&home, &embedding));
         })?;
         let port = guard.listen.parse::<SocketAddr>()?.port();
         for method in ["server/discover", "tools/list"] {

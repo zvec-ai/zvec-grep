@@ -563,6 +563,9 @@ impl ModelSelection {
             }
             .to_owned()
         };
+        if model.reference == "local/embeddinggemma-2" {
+            status.push_str(" + 555 MB on first image");
+        }
         if let Some(selection) = &self.setup.selection {
             if selection
                 .analysis
@@ -641,11 +644,12 @@ pub fn prompt_setup_authorization(
             format!("  Model      {}", target.model),
             format!("  Endpoint   {}", target.endpoint),
             format!(
-                "  Sends      {}",
-                if query_after {
-                    "selected workspace files and query text"
-                } else {
-                    "selected workspace files"
+                "  May send   {}",
+                match (target.images, query_after) {
+                    (true, true) => "workspace text, images and query text",
+                    (true, false) => "workspace text and images",
+                    (false, true) => "selected workspace text and query text",
+                    (false, false) => "selected workspace text",
                 }
             ),
             "  ! API charges may apply.".into(),
@@ -658,8 +662,11 @@ pub fn prompt_setup_authorization(
                     "this background build only"
                 }
             ),
-            String::new(),
         ];
+        for line in crate::authorization::WORKSPACE_SCOPE {
+            lines.push(format!("  {line}"));
+        }
+        lines.push(String::new());
         for (index, choice) in [
             "Allow once",
             "Allow for this workspace",
@@ -814,6 +821,19 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn model_picker_distinguishes_the_on_demand_vision_download() {
+        let mut setup = setup();
+        setup.models[0].reference = "local/embeddinggemma-2".into();
+        let picker = ModelSelection::new(&setup);
+        assert!(
+            picker
+                .model_status(&setup.models[0])
+                .contains("555 MB on first image")
+        );
+        assert!(!picker.model_status(&setup.models[1]).contains("image"));
     }
 
     #[test]

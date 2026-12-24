@@ -91,7 +91,8 @@ fn fixture_hit(
             metadata.map(EntityMetadata::Code),
             vec![fragment],
         )
-        .expect("entity"),
+        .expect("entity")
+        .search_projection(),
         file: FileRecord::new(
             FileId::new(file_id),
             SourcePath::new(path).expect("path"),
@@ -429,7 +430,8 @@ fn assert_extracted_selection(
             entity.metadata,
             candidate.entity.fragments().to_vec(),
         )
-        .expect("extracted symbol");
+        .expect("extracted symbol")
+        .search_projection();
         hits.push(candidate);
     }
     assert_eq!(
@@ -535,7 +537,8 @@ fn extracted_php_namespace_hits() -> Vec<SearchHit> {
             entity.metadata,
             candidate.entity.fragments().to_vec(),
         )
-        .expect("extracted PHP symbol");
+        .expect("extracted PHP symbol")
+        .search_projection();
         extracted_hits.push(candidate);
     }
     assert_eq!(

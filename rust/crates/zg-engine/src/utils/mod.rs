@@ -4,6 +4,7 @@ pub(crate) mod base64_bytes;
 mod encoding;
 mod filesystem;
 mod hash;
+pub(crate) mod image;
 mod text;
 
 // Encoding.

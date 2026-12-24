@@ -157,6 +157,39 @@ fn capped_weights_and_rebuild_choices_match_in_direct_and_server_modes() {
 }
 
 #[test]
+fn explicit_text_override_keeps_the_default_without_showing_an_unused_recommendation() {
+    for mode in ["direct", "server"] {
+        let mut fixture = Fixture::new();
+        if mode == "server" {
+            fixture.start_server();
+        }
+        weighted_workspace(&fixture);
+        let output = fixture.success(&[
+            "--index",
+            "--mode",
+            mode,
+            "--color",
+            "never",
+            "--embedding",
+            &format!("text={CODE}"),
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("Using recommended"), "{stderr}");
+        fixture.assert_model(mode, CODE);
+        fixture.success(&[
+            "--index",
+            "--mode",
+            mode,
+            "--rebuild",
+            "--embedding",
+            "text=default",
+        ]);
+        fixture.assert_model(mode, TEXT);
+        assert_no_download(&fixture);
+    }
+}
+
+#[test]
 fn automatic_selection_uses_index_filters_and_explains_configured_overrides() {
     for mode in ["direct", "server"] {
         let mut fixture = Fixture::new();
