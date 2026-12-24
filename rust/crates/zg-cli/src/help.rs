@@ -679,6 +679,7 @@ Structured code (symbols and scopes):
   kotlin      .kt, .kts
   php         .php, .phtml
   python      .py
+  ruby        .rb, .rbw, .rake, .gemspec, Gemfile, Rakefile, config.ru, .irbrc
   rust        .rs
   tsx         .tsx
   typescript  .ts
@@ -698,7 +699,6 @@ Other code (plain-text chunks):
   dockerfile  Dockerfile
   less        .less
   makefile    Makefile
-  ruby        .rb
   scala       .scala
   scss        .scss
   sql         .sql

@@ -77,6 +77,7 @@ tree-sitter-javascript = "0.25.0"
 # tree-sitter-grammars/tree-sitter-kotlin#11 ships in a release.
 tree-sitter-kotlin-ng = { git = "https://github.com/tree-sitter-grammars/tree-sitter-kotlin.git", rev = "dbefdc7727b0fa8981749d519e725f7033f2d4c9" }
 tree-sitter-python = "0.25.0"
+tree-sitter-ruby = "0.23.1"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
 uuid = { version = "1.18.1", features = ["serde", "v4"] }
