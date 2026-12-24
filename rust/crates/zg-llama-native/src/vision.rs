@@ -14,6 +14,22 @@ const _: () = {
     assert!(align_of::<LlamaModel>() == align_of::<NonNull<llama_model>>());
 };
 
+/// Only failures executing the model may trigger a device fallback.
+#[derive(Debug)]
+pub enum VisionError {
+    Input(String),
+    Internal(String),
+    Backend(String),
+}
+
+// Mirrors zg_vision_result in vision.cpp.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeResult {
+    error: *const c_char,
+    kind: u32,
+}
+
 unsafe extern "C" {
     fn zg_vision_create(
         model: *mut llama_model,
@@ -21,7 +37,7 @@ unsafe extern "C" {
         threads: i32,
         gpu: bool,
         out: *mut *mut c_void,
-    ) -> *const c_char;
+    ) -> NativeResult;
     fn zg_vision_embed(
         state: *mut c_void,
         rgb: *const u8,
@@ -30,7 +46,7 @@ unsafe extern "C" {
         height: u32,
         output: *mut f32,
         output_len: usize,
-    ) -> *const c_char;
+    ) -> NativeResult;
     fn zg_vision_free(state: *mut c_void);
 }
 
@@ -54,9 +70,13 @@ impl VisionContext {
         projector: &Path,
         threads: i32,
         gpu: bool,
-    ) -> Result<Self, String> {
-        let path = CString::new(projector.to_str().ok_or("Projector path must be UTF-8")?)
-            .map_err(|error| error.to_string())?;
+    ) -> Result<Self, VisionError> {
+        let path = CString::new(
+            projector
+                .to_str()
+                .ok_or_else(|| VisionError::Internal("Projector path must be UTF-8".into()))?,
+        )
+        .map_err(|error| VisionError::Internal(error.to_string()))?;
         let mut state = ptr::null_mut();
         // SAFETY: in pinned llama-cpp-2, LlamaModel and its inner Ptr are both
         // repr(transparent) wrappers over NonNull<llama_model>. Copy only that
@@ -75,7 +95,8 @@ impl VisionContext {
             ))?;
         }
         Ok(Self {
-            state: NonNull::new(state).ok_or("Missing image context")?,
+            state: NonNull::new(state)
+                .ok_or_else(|| VisionError::Internal("Missing image context".into()))?,
             model,
         })
     }
@@ -84,8 +105,9 @@ impl VisionContext {
     ///
     /// # Errors
     /// Dimensions, input data or inference results are invalid.
-    pub fn embed(&mut self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, String> {
-        let size = usize::try_from(self.model.n_embd_out()).map_err(|e| e.to_string())?;
+    pub fn embed(&mut self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, VisionError> {
+        let size = usize::try_from(self.model.n_embd_out())
+            .map_err(|e| VisionError::Internal(e.to_string()))?;
         let mut output = vec![0.0; size];
         // SAFETY: self is uniquely borrowed. Both buffers live through the
         // synchronous call, which checks their lengths before accessing them.
@@ -111,12 +133,34 @@ impl Drop for VisionContext {
     }
 }
 
-unsafe fn check(error: *const c_char) -> Result<(), String> {
-    if error.is_null() {
+unsafe fn check(result: NativeResult) -> Result<(), VisionError> {
+    if result.error.is_null() {
         return Ok(());
     }
     // SAFETY: the native bridge only returns static, NUL-terminated errors.
-    Err(unsafe { CStr::from_ptr(error) }
+    let message = unsafe { CStr::from_ptr(result.error) }
         .to_string_lossy()
-        .into_owned())
+        .into_owned();
+    Err(match result.kind {
+        1 => VisionError::Input(message),
+        2 => VisionError::Backend(message),
+        _ => VisionError::Internal(message),
+    })
+}
+
+#[test]
+fn invalid_native_image_is_an_input_failure() {
+    // SAFETY: the bridge checks for a missing context before any dereference.
+    let result = unsafe {
+        check(zg_vision_embed(
+            ptr::null_mut(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            0,
+        ))
+    };
+    assert!(matches!(result, Err(VisionError::Input(_))));
 }

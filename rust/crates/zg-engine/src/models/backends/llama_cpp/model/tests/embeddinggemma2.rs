@@ -206,6 +206,40 @@ fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> crate::domain::ImageConte
 }
 
 #[test]
+fn vision_applies_exif_orientation_to_local_pixels() {
+    use crate::domain::{FileFormat, ImageContent};
+    use image::{
+        ImageEncoder,
+        codecs::{jpeg::JpegEncoder, webp::WebPEncoder},
+    };
+
+    fn encode(mut encoder: impl ImageEncoder, exif: &[u8]) {
+        encoder.set_exif_metadata(exif.to_vec()).expect("EXIF");
+        encoder
+            .write_image(&[100; 32 * 20 * 3], 32, 20, image::ExtendedColorType::Rgb8)
+            .expect("photo");
+    }
+
+    // Little-endian TIFF with a single Orientation tag (6 = rotate 90° clockwise).
+    let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    for format in [FileFormat::Jpeg, FileFormat::Webp] {
+        let mut bytes = Vec::new();
+        if format == FileFormat::Jpeg {
+            encode(JpegEncoder::new(&mut bytes), exif);
+        } else {
+            encode(WebPEncoder::new_lossless(&mut bytes), exif);
+        }
+        let input = ImageContent::new(bytes, format).expect("image");
+        assert_eq!(
+            vision::prepare_rgb(&input)
+                .expect("oriented RGB")
+                .dimensions(),
+            (20, 32)
+        );
+    }
+}
+
+#[test]
 fn vision_decodes_rgb_without_modifying_originals_and_bounds_extreme_shapes() {
     for (source, expected) in [
         ((16, 12), (16, 12)),

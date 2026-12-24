@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use image::{RgbImage, imageops};
-use zg_llama_native::VisionContext;
+use zg_llama_native::{VisionContext, VisionError};
 
 use super::{
     EmbeddingOptions, LlamaCppEmbeddingModel, LoadedLlamaModel, ModelError, check_cancelled,
@@ -53,9 +53,8 @@ impl LlamaCppEmbeddingModel {
                 if let Some((path, reporter)) = pending {
                     let context = {
                         let _registry = lock_backend_registry();
-                        VisionContext::new(model, &path, resources.cpu_threads, gpu).map_err(
-                            |error| ModelError::internal(error).native_backend().shared(),
-                        )?
+                        VisionContext::new(model, &path, resources.cpu_threads, gpu)
+                            .map_err(|error| vision_error(error).shared())?
                     };
                     *vision = Some(context);
                     reporter.finish();
@@ -68,7 +67,7 @@ impl LlamaCppEmbeddingModel {
                 check_cancelled(signal.as_ref())?;
                 let vector = context
                     .embed(&rgb, rgb.width(), rgb.height())
-                    .map_err(|error| ModelError::internal(error).native_backend())?;
+                    .map_err(vision_error)?;
                 check_cancelled(signal.as_ref())?;
                 Ok(vector)
             })
@@ -76,10 +75,21 @@ impl LlamaCppEmbeddingModel {
     }
 }
 
+fn vision_error(error: VisionError) -> ModelError {
+    match error {
+        VisionError::Input(message) => ModelError::invalid_argument(message),
+        VisionError::Internal(message) => ModelError::internal(message),
+        VisionError::Backend(message) => ModelError::internal(message).native_backend(),
+    }
+}
+
 pub(super) fn prepare_rgb(image: &ImageContent) -> Result<RgbImage, ModelError> {
-    let rgb = decode_image(image.data(), image.format())
-        .map_err(|error| ModelError::invalid_argument(error.to_string()))?
-        .into_rgb8();
+    let (decoded, orientation) = decode_image(image.data(), image.format())
+        .map_err(|error| ModelError::invalid_argument(error.to_string()))?;
+    // Convert before rotating so the temporary buffer uses only three bytes per pixel.
+    let mut oriented = image::DynamicImage::ImageRgb8(decoded.into_rgb8());
+    oriented.apply_orientation(orientation);
+    let rgb = oriented.into_rgb8();
     // mtmd rounds both sides up to at least one patch. For extremely thin
     // images that can exceed the token budget even after automatic scaling.
     let (width, height) = rgb.dimensions();
@@ -93,4 +103,18 @@ pub(super) fn prepare_rgb(image: &ImageContent) -> Result<RgbImage, ModelError> 
         height.max(short),
         imageops::FilterType::Nearest,
     ))
+}
+
+#[test]
+fn only_vision_backend_failures_can_replace_the_gpu_model() {
+    use super::should_fallback_to_cpu;
+
+    let input = vision_error(VisionError::Input("preprocessing failed".into()));
+    assert_eq!(input.code(), crate::EngineError::INVALID_ARGUMENT);
+    assert!(!should_fallback_to_cpu(true, &input));
+    let projector = vision_error(VisionError::Internal("invalid projector".into())).shared();
+    assert!(!should_fallback_to_cpu(true, &projector));
+    let inference = vision_error(VisionError::Backend("inference failed".into()));
+    assert!(should_fallback_to_cpu(true, &inference));
+    assert!(!should_fallback_to_cpu(false, &inference));
 }

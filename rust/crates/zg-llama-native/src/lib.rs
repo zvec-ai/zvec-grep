@@ -12,7 +12,7 @@ use std::{
 mod cuda;
 mod vision;
 pub use cuda::{check_cuda12_driver, check_cuda13_driver};
-pub use vision::VisionContext;
+pub use vision::{VisionContext, VisionError};
 
 /// Directory containing the backend plugins selected by the llama.cpp build.
 pub use llama_cpp_sys_2::BACKENDS_DIR;

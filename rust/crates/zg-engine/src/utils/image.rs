@@ -20,10 +20,16 @@ pub(crate) enum ImageError {
 
 impl From<image::ImageError> for ImageError {
     fn from(error: image::ImageError) -> Self {
-        if let image::ImageError::Limits(limit) = &error
-            && matches!(limit.kind(), LimitErrorKind::DimensionError)
-        {
-            return Self::TooLarge("image exceeds the 16,384 pixel side limit");
+        if let image::ImageError::Limits(limit) = &error {
+            match limit.kind() {
+                LimitErrorKind::DimensionError => {
+                    return Self::TooLarge("image exceeds the 16,384 pixel side limit");
+                }
+                LimitErrorKind::InsufficientMemory => {
+                    return Self::TooLarge("image exceeds the 256 MiB decoding limit");
+                }
+                _ => {}
+            }
         }
         Self::Other(EngineError::invalid_argument(format!(
             "invalid image: {error}"
@@ -43,7 +49,7 @@ impl From<ImageError> for EngineError {
 pub(crate) fn decode_image(
     data: &[u8],
     format: FileFormat,
-) -> Result<image::DynamicImage, ImageError> {
+) -> Result<(image::DynamicImage, image::metadata::Orientation), ImageError> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
@@ -74,11 +80,13 @@ pub(crate) fn decode_image(
             return Err(EngineError::unsupported("images must be PNG, JPEG or static WebP").into());
         }
     };
-    decoder.set_limits(limits)?;
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return Err(ImageError::TooLarge("image exceeds the 40 megapixel limit"));
     }
-    // A recognizable header alone does not establish a usable image.
-    Ok(image::DynamicImage::from_decoder(decoder)?)
+    // from_decoder allocates its output independently of the decoder's own buffers.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation()?;
+    Ok((image::DynamicImage::from_decoder(decoder)?, orientation))
 }

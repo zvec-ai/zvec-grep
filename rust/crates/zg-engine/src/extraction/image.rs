@@ -257,6 +257,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_oversized_decoded_buffers_before_reading_pixels() {
+        let png = encoded(image::ImageFormat::Png);
+        // 40 MP is allowed, but a 16-bit RGBA buffer would take 320,000,000 bytes.
+        let mut header = 8000u32.to_be_bytes().to_vec();
+        header.extend(5000u32.to_be_bytes());
+        header.extend([16, 6, 0, 0, 0]);
+        let mut image = png[..8].to_vec();
+        image.extend(png_chunk(*b"IHDR", &header));
+        image.extend_from_slice(&png[33..]);
+        let error =
+            super::prepare_image(image.clone(), FileFormat::Png).expect_err("oversized query");
+        assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
+        assert!(error.message().contains("256 MiB"));
+        assert!(
+            super::index_image(image)
+                .expect("oversized index input")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn rejects_animation_and_excessive_dimensions_before_decoding_pixels() {
         let png = encoded(image::ImageFormat::Png);
         let mut animated = png[..33].to_vec();
