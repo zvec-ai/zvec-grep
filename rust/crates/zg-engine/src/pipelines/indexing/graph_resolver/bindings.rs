@@ -281,6 +281,26 @@ fn type_definition(
     })
 }
 
+pub(super) fn resolve_java_type(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
+    ty: &str,
+    file_id: u32,
+) -> crate::EngineResult<Option<NameIndexEntry>> {
+    java_type_definition(
+        store,
+        snapshot,
+        stored,
+        caches,
+        &Binding {
+            ty: ty.to_owned(),
+            file_id,
+        },
+    )
+}
+
 /// Java types are scoped by their declaration/import and package. An explicit
 /// external import must not fall back to an unrelated same-named local class.
 fn java_type_definition(
@@ -311,20 +331,15 @@ fn java_type_definition(
     let imports = caches.imports(store, binding.file_id)?;
     let explicit: Vec<_> = imports
         .iter()
-        .filter(|import| import.specifier.rsplit('.').next() == Some(short))
-        .collect();
-    let package = snapshot
-        .entity_record(&stored.reference.owner_id)
-        .and_then(|owner| snapshot.lookup_candidates(&owner.name))
-        .and_then(|hits| {
-            hits.iter()
-                .find(|hit| hit.entity_id == stored.reference.owner_id)
+        .filter(|import| {
+            java_wildcard_prefix(import).is_none()
+                && import.specifier.rsplit('.').next() == Some(short)
         })
-        .and_then(|hit| hit.package.as_deref());
+        .collect();
+    let package = snapshot.file_package(binding.file_id);
     // A current-package type wins over on-demand imports. Single-type
     // imports remain authoritative, including imports we cannot resolve.
     let same_package = binding.file_id == stored.file_id
-        && package.is_some()
         && candidates
             .iter()
             .any(|hit| hit.package.as_deref() == package && hit.qualified_name == name);
@@ -795,6 +810,7 @@ pub(super) fn resolve(
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
+    signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> crate::EngineResult<Option<Resolution>> {
     if stored.reference.ref_kind != super::GraphEdgeKind::Calls {
         return Ok(None);
@@ -833,31 +849,17 @@ pub(super) fn resolve(
             _ => None,
         });
     }
-    let binding = if receiver.starts_with("ReturnType<typeof ") {
-        Binding {
-            ty: receiver.to_owned(),
-            file_id: stored.file_id,
-        }
-    } else if root == "this" {
-        let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
-            return Ok(None);
-        };
-        let Some((scope, _)) = owner.qualified_name.rsplit_once("::") else {
-            return Ok(None);
-        };
-        Binding {
-            ty: scope.to_owned(),
-            file_id: stored.file_id,
-        }
-    } else {
-        match lexical_binding(store, snapshot, stored, caches, root)? {
-            Some(binding) => binding,
-            None if stored.language == "java" => Binding {
-                ty: root.to_owned(),
-                file_id: stored.file_id,
-            },
-            None => return Ok(None),
-        }
+    let Some((binding, static_receiver)) = receiver_root_binding(
+        store,
+        snapshot,
+        stored,
+        caches,
+        receiver,
+        root,
+        parts.peek().is_none(),
+    )?
+    else {
+        return Ok(None);
     };
     let Some(mut owner) = type_definition(store, snapshot, stored, caches, &binding)? else {
         return Ok(None);
@@ -888,7 +890,70 @@ pub(super) fn resolve(
         };
         owner = next;
     }
-    resolve_member(store, snapshot, stored, hits, &owner, caches)
+    resolve_member(
+        store,
+        snapshot,
+        stored,
+        hits,
+        MemberTarget {
+            owner: &owner,
+            static_only: static_receiver,
+        },
+        caches,
+        signal,
+    )
+}
+
+fn receiver_root_binding(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    stored: &StoredPendingRef,
+    caches: &mut RuleCaches,
+    receiver: &str,
+    root: &str,
+    single_segment: bool,
+) -> crate::EngineResult<Option<(Binding, bool)>> {
+    if receiver.starts_with("ReturnType<typeof ") {
+        return Ok(Some((
+            Binding {
+                ty: receiver.to_owned(),
+                file_id: stored.file_id,
+            },
+            false,
+        )));
+    }
+    if root == "this" {
+        let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) else {
+            return Ok(None);
+        };
+        let Some((scope, _)) = owner.qualified_name.rsplit_once("::") else {
+            return Ok(None);
+        };
+        return Ok(Some((
+            Binding {
+                ty: scope.to_owned(),
+                file_id: stored.file_id,
+            },
+            false,
+        )));
+    }
+    match lexical_binding(store, snapshot, stored, caches, root)? {
+        Some(binding) => Ok(Some((binding, false))),
+        None if stored.language == "java" => Ok(Some((
+            Binding {
+                ty: root.to_owned(),
+                file_id: stored.file_id,
+            },
+            single_segment,
+        ))),
+        None => Ok(None),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MemberTarget<'a> {
+    owner: &'a NameIndexEntry,
+    static_only: bool,
 }
 
 fn resolve_member(
@@ -896,9 +961,11 @@ fn resolve_member(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
-    owner: &NameIndexEntry,
+    target: MemberTarget<'_>,
     caches: &mut RuleCaches,
+    signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> crate::EngineResult<Option<Resolution>> {
+    let owner = target.owner;
     let own: Vec<_> = hits
         .iter()
         .filter(|hit| {
@@ -913,11 +980,33 @@ fn resolve_member(
                     .rsplit_once("::")
                     .is_some_and(|(scope, _)| scope == owner.qualified_name)
         })
+        .copied()
         .collect();
     if let [hit] = own.as_slice() {
         return Ok(Some(member_resolution(stored, hit)));
     }
     if !own.is_empty() {
+        if stored.language == "java"
+            && let Some(arity) = stored.reference.arity
+        {
+            let mut accessible = Vec::with_capacity(own.len());
+            for hit in own {
+                let require_static = target.static_only && hit.java_visibility.is_some();
+                if super::java_method_accessible(
+                    store,
+                    snapshot,
+                    stored,
+                    hit,
+                    require_static,
+                    signal,
+                )? {
+                    accessible.push(hit);
+                }
+            }
+            if let Some(hit) = super::unique_scoped_arity_match(accessible.into_iter(), arity) {
+                return Ok(Some(member_resolution(stored, hit)));
+            }
+        }
         return Ok(None);
     }
     if stored.language == "go" {

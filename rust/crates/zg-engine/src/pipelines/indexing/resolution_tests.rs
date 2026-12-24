@@ -3648,3 +3648,319 @@ fn java_extends_respects_qualified_explicit_and_wildcard_imports() {
     resolve_pending(&store, None, None).expect("nested extends sweep");
     assert_eq!(extends_targets(&store, child), vec![outer]);
 }
+
+#[test]
+fn java_qualified_base_expansion_preserves_declaring_file() {
+    // F1t: `r.Child extends q.Base` resolves to `q.Base`, which extends
+    // `q.Grand` defining `work()`. Unrelated `p.Base` also declares `work()`.
+    // Expanding `q.Base` must keep its declaring file so `this.work()` binds
+    // `q.Grand.work`, never `p.Base.work`.
+    let home = tempfile::tempdir().expect("java qualified base member workspace");
+    let store = open(home.path());
+    index_source(
+        &store,
+        "p/Base.java",
+        "package p;\npublic class Base { public void work() {} }\n",
+    );
+    let grand = index_source(
+        &store,
+        "q/Grand.java",
+        "package q;\npublic class Grand { public void work() {} }\n",
+    );
+    index_source(
+        &store,
+        "q/Base.java",
+        "package q;\npublic class Base extends Grand {}\n",
+    );
+    let child = index_source(
+        &store,
+        "r/Child.java",
+        "package r;\npublic class Child extends q.Base {\n  void run() { this.work(); }\n}\n",
+    );
+    let owner = pending_call_owner(&store, child, "work");
+    resolve_pending(&store, None, None).expect("qualified base member sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![grand]);
+
+    let snapshot = store.resolution_snapshot(None).expect("snapshot");
+    let expected_id = snapshot
+        .lookup_candidates("work")
+        .expect("work lookup")
+        .iter()
+        .find(|hit| hit.file_id == grand.get() && hit.qualified_name == "Grand::work")
+        .expect("Grand::work entity")
+        .entity_id
+        .clone();
+    let resolved_ids: Vec<String> = store
+        .read_snapshot(|view| {
+            view.neighborhood(
+                &owner,
+                Direction::Out,
+                Some(&[GraphEdgeKind::Calls]),
+                |rows| rows.map(|edge| edge.map(|edge| edge.target)).collect(),
+            )
+        })
+        .expect("resolved call ids");
+    assert_eq!(resolved_ids, vec![expected_id]);
+}
+
+#[test]
+fn java_unproven_receiver_does_not_bind_unimported_varargs() {
+    // F1u: an unresolved JDK import (`import java.util.Objects;`) or unproven
+    // short class receiver must not fall back to `resolve_receiver_arity` and
+    // bind an unimported workspace varargs overload `p.Objects.hash(String...)`.
+    for (label, app_src, extra_q_objects) in [
+        (
+            "external_import_objects",
+            "package r;\nimport java.util.Objects;\nclass App {\n  int run() { return Objects.hash(\"a\", \"b\"); }\n}\n",
+            false,
+        ),
+        (
+            "unimported_ambiguous_objects",
+            "package r;\nclass App {\n  int run() { return Objects.hash(\"a\", \"b\"); }\n}\n",
+            true,
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("java unproven receiver workspace");
+        let store = open(home.path());
+        index_source(
+            &store,
+            "p/Objects.java",
+            concat!(
+                "package p;\n",
+                "public class Objects {\n",
+                "  public static int hash() { return 0; }\n",
+                "  public static int hash(String... xs) { return xs.length; }\n",
+                "}\n",
+            ),
+        );
+        if extra_q_objects {
+            index_source(
+                &store,
+                "q/Objects.java",
+                "package q;\npublic class Objects {\n  public static int hash(int x) { return x; }\n}\n",
+            );
+        }
+        let app = index_source(&store, "r/App.java", app_src);
+        let owner = pending_call_owner(&store, app, "hash");
+        resolve_pending(&store, None, None).expect("unproven receiver sweep");
+        assert!(
+            call_target_files(&store, &owner).is_empty(),
+            "unproven receiver ({label}) must stay deferred instead of binding p.Objects.hash"
+        );
+    }
+}
+
+#[test]
+fn java_explicit_external_import_blocks_workspace_unique_extends_and_protected_spoof() {
+    // F1v: `import external.A;` with unindexed `external.A` must prevent
+    // `extends A` from binding workspace-unique `p.A`, so `protected static
+    // p.A.work()` stays inaccessible and `work()` resolves to `p.B.work(String...)`.
+    let home = tempfile::tempdir().expect("java external explicit extends workspace");
+    let store = open(home.path());
+    index_source(
+        &store,
+        "p/A.java",
+        "package p;\npublic class A {\n  protected static void work() {}\n  public static void work(int i) {}\n}\n",
+    );
+    let file_b = index_source(
+        &store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work(String... xs) {}\n}\n",
+    );
+    index_source(
+        &store,
+        "p/C.java",
+        "package p;\npublic class C {\n  public static void work() {}\n}\n",
+    );
+    let other = index_source(
+        &store,
+        "q/Other.java",
+        concat!(
+            "package q;\n",
+            "import external.A;\n",
+            "import static p.A.work;\n",
+            "import static p.B.work;\n",
+            "class Other extends A {\n",
+            "  void run() { work(); }\n",
+            "}\n",
+        ),
+    );
+    let call_owner = pending_call_owner(&store, other, "work");
+    resolve_pending(&store, None, None).expect("explicit external extends sweep");
+
+    let snapshot = store.resolution_snapshot(None).expect("snapshot");
+    let other_class_id = snapshot
+        .lookup_candidates("Other")
+        .expect("Other lookup")
+        .iter()
+        .find(|hit| hit.file_id == other.get())
+        .expect("Other entity")
+        .entity_id
+        .clone();
+    let extends_edges: Vec<String> = store
+        .read_snapshot(|view| {
+            view.neighborhood(
+                &other_class_id,
+                Direction::Out,
+                Some(&[GraphEdgeKind::Extends]),
+                |rows| rows.map(|edge| edge.map(|edge| edge.target)).collect(),
+            )
+        })
+        .expect("Other extends targets");
+    assert!(
+        extends_edges.is_empty(),
+        "explicit external import must prevent extends A from binding p.A"
+    );
+    assert_eq!(call_target_files(&store, &call_owner), vec![file_b]);
+}
+
+#[test]
+fn java_nested_extends_follows_wildcard_and_explicit_outer_precedence() {
+    // F1w: `extends Outer.Inner` resolves `Outer` using Java's full precedence
+    // (explicit import > same-package > wildcard `import q.*;`).
+    let extends_files = |store: &IndexStore, child_file: FileId| -> Vec<FileId> {
+        let snapshot = store.resolution_snapshot(None).expect("snapshot");
+        let child_id = snapshot
+            .lookup_candidates("Child")
+            .expect("Child lookup")
+            .iter()
+            .find(|hit| hit.file_id == child_file.get())
+            .expect("Child entity")
+            .entity_id
+            .clone();
+        store
+            .read_snapshot(|view| {
+                let targets: Vec<EntityId> = view.neighborhood(
+                    &child_id,
+                    Direction::Out,
+                    Some(&[GraphEdgeKind::Extends]),
+                    |rows| {
+                        rows.map(|edge| edge.map(|edge| EntityId::from_string(edge.target)))
+                            .collect()
+                    },
+                )?;
+                let metadata = view.fetch_code_metadata(&targets)?;
+                Ok(targets
+                    .into_iter()
+                    .map(|target| metadata.get(&target).expect("base metadata").0)
+                    .collect())
+            })
+            .expect("extends files")
+    };
+
+    // 1. Wildcard `import q.*;` resolves `Outer.Inner` to `q.Outer.Inner`.
+    {
+        let home = tempfile::tempdir().expect("wildcard nested extends workspace");
+        let store = open(home.path());
+        let outer_q = index_source(
+            &store,
+            "q/Outer.java",
+            "package q;\npublic class Outer { public static class Inner {} }\n",
+        );
+        let child = index_source(
+            &store,
+            "r/Child.java",
+            "package r;\nimport q.*;\npublic class Child extends Outer.Inner {}\n",
+        );
+        resolve_pending(&store, None, None).expect("wildcard nested extends sweep");
+        assert_eq!(extends_files(&store, child), vec![outer_q]);
+    }
+
+    // 2. Explicit `import p.Outer;` beats wildcard `import q.*;`.
+    {
+        let home = tempfile::tempdir().expect("explicit nested extends workspace");
+        let store = open(home.path());
+        let outer_p = index_source(
+            &store,
+            "p/Outer.java",
+            "package p;\npublic class Outer { public static class Inner {} }\n",
+        );
+        index_source(
+            &store,
+            "q/Outer.java",
+            "package q;\npublic class Outer { public static class Inner {} }\n",
+        );
+        let child = index_source(
+            &store,
+            "r/Child.java",
+            "package r;\nimport p.Outer;\nimport q.*;\npublic class Child extends Outer.Inner {}\n",
+        );
+        resolve_pending(&store, None, None).expect("explicit nested extends sweep");
+        assert_eq!(extends_files(&store, child), vec![outer_p]);
+    }
+
+    // 3. Same-package `r.Outer` beats wildcard `import q.*;`.
+    {
+        let home = tempfile::tempdir().expect("same-pkg nested extends workspace");
+        let store = open(home.path());
+        let outer_r = index_source(
+            &store,
+            "r/Outer.java",
+            "package r;\npublic class Outer { public static class Inner {} }\n",
+        );
+        index_source(
+            &store,
+            "q/Outer.java",
+            "package q;\npublic class Outer { public static class Inner {} }\n",
+        );
+        let child = index_source(
+            &store,
+            "r/Child.java",
+            "package r;\nimport q.*;\npublic class Child extends Outer.Inner {}\n",
+        );
+        resolve_pending(&store, None, None).expect("same-pkg nested extends sweep");
+        assert_eq!(extends_files(&store, child), vec![outer_r]);
+    }
+}
+
+#[test]
+fn java_protected_static_import_walks_deep_resolved_hierarchy() {
+    // F1x: 9-hop resolved subclass chain (`Deep -> L8 -> ... -> L1 -> p.A`)
+    // must still prove cross-package protected static access and select
+    // `p.A.work()` instead of falling through to `p.B.work(String...)`.
+    let home = tempfile::tempdir().expect("java deep protected static workspace");
+    let store = open(home.path());
+    let file_a = index_source(
+        &store,
+        "p/A.java",
+        "package p;\npublic class A {\n  protected static void work() {}\n  public static void work(int i) {}\n}\n",
+    );
+    index_source(
+        &store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work(String... xs) {}\n}\n",
+    );
+    index_source(
+        &store,
+        "p/C.java",
+        "package p;\npublic class C {\n  public static void work() {}\n}\n",
+    );
+    index_source(
+        &store,
+        "q/L1.java",
+        "package q;\npublic class L1 extends p.A {}\n",
+    );
+    for level in 2..=8 {
+        let prev = level - 1;
+        index_source(
+            &store,
+            &format!("q/L{level}.java"),
+            &format!("package q;\npublic class L{level} extends L{prev} {{}}\n"),
+        );
+    }
+    let deep = index_source(
+        &store,
+        "q/Deep.java",
+        concat!(
+            "package q;\n",
+            "import static p.A.work;\n",
+            "import static p.B.work;\n",
+            "public class Deep extends L8 {\n",
+            "  void run() { work(); }\n",
+            "}\n",
+        ),
+    );
+    let owner = pending_call_owner(&store, deep, "work");
+    resolve_pending(&store, None, None).expect("deep protected static sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![file_a]);
+}

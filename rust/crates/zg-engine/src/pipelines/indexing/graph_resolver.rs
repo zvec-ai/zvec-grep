@@ -777,7 +777,9 @@ fn classify_names(
             rule: Rule::Receiver,
         });
     }
-    if let Some(resolution) = resolve_receiver_typed(store, snapshot, stored, &hits, caches)? {
+    if let Some(resolution) =
+        resolve_receiver_typed(store, snapshot, stored, &hits, caches, signal)?
+    {
         // The receiver names a local whose declared type pins the member's
         // declaring scope before workspace-wide ambiguity is considered.
         return Ok(Outcome::Resolved {
@@ -828,7 +830,7 @@ fn classify_names(
         // as a second class declares it. Defer to a later sweep instead.
         return Ok(Outcome::Deferred);
     }
-    bare_name_outcome(store, snapshot, stored, hits, caches)
+    bare_name_outcome(store, snapshot, stored, hits, caches, signal)
 }
 
 /// The rules a bare name still allows once its candidates are known: the
@@ -840,6 +842,7 @@ fn bare_name_outcome(
     stored: &StoredPendingRef,
     hits: Vec<&NameIndexEntry>,
     caches: &mut RuleCaches,
+    signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<Outcome> {
     if import_is_stale(store, snapshot, stored, &hits, caches)? {
         return Ok(Outcome::Deferred);
@@ -851,7 +854,7 @@ fn bare_name_outcome(
             GraphEdgeKind::Extends | GraphEdgeKind::Implements
         )
     {
-        match resolve_java_qualified_inheritance(snapshot, stored, &hits) {
+        match resolve_java_qualified_inheritance(store, snapshot, stored, &hits, caches)? {
             JavaInheritanceMatch::Resolved(resolution) => {
                 return Ok(Outcome::Resolved {
                     resolution,
@@ -860,6 +863,14 @@ fn bare_name_outcome(
             }
             JavaInheritanceMatch::Blocked => return Ok(Outcome::Deferred),
             JavaInheritanceMatch::Unqualified => {}
+        }
+        // An explicit single-type import (`import external.A;`) binds the
+        // simple name even when the imported type is outside the workspace,
+        // preventing `WorkspaceUnique` from hijacking `extends A` to `p.A`.
+        if let Some(outcome) =
+            resolve_java_explicit_inheritance_import(store, stored, &hits, caches)?
+        {
+            return Ok(outcome);
         }
     }
     if let [hit] = hits.as_slice() {
@@ -911,7 +922,9 @@ fn bare_name_outcome(
         if let Some(outcome) = resolve_lexical_binding(snapshot, stored, &hits, &visible) {
             return Ok(outcome);
         }
-        if let Some(resolution) = resolve_import_bound(store, snapshot, stored, &hits, caches)? {
+        if let Some(resolution) =
+            resolve_import_bound(store, snapshot, stored, &hits, caches, signal)?
+        {
             return Ok(Outcome::Resolved {
                 resolution,
                 rule: Rule::ImportBound,
@@ -1676,6 +1689,7 @@ fn resolve_import_bound(
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
+    signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<Option<Resolution>> {
     let reference = &stored.reference;
     if reference.receiver_name.is_some()
@@ -1696,6 +1710,7 @@ fn resolve_import_bound(
             hits,
             imported_entities,
             &imports,
+            signal,
         );
     }
     let modules = match caches.importing_files.entry(stored.file_id) {
@@ -1746,20 +1761,22 @@ enum JavaInheritanceMatch {
 /// simple-name `imported_entities` would otherwise hijack `extends q.Base` to
 /// an imported `p.Base`.
 fn resolve_java_qualified_inheritance(
+    store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
-) -> JavaInheritanceMatch {
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<JavaInheritanceMatch> {
     let Some(raw) = stored
         .reference
         .metadata
         .get("rawText")
         .and_then(serde_json::Value::as_str)
     else {
-        return JavaInheritanceMatch::Unqualified;
+        return Ok(JavaInheritanceMatch::Unqualified);
     };
     if !raw.contains('.') {
-        return JavaInheritanceMatch::Unqualified;
+        return Ok(JavaInheritanceMatch::Unqualified);
     }
     let types = java_inheritance_type_spellings(raw);
     let matched_spellings: Vec<&str> = types
@@ -1768,49 +1785,123 @@ fn resolve_java_qualified_inheritance(
         .filter(|ty| java_specifier_ends_with_name(ty, &stored.name_tail))
         .collect();
     let [spelling] = matched_spellings.as_slice() else {
-        return JavaInheritanceMatch::Blocked;
+        return Ok(JavaInheritanceMatch::Blocked);
     };
     if !spelling.contains('.') {
-        return JavaInheritanceMatch::Unqualified;
+        return Ok(JavaInheritanceMatch::Unqualified);
     }
-    let scoped_spelling = spelling.replace('.', "::");
-    let caller_package = snapshot.file_package(stored.file_id);
-    let imported_entities = snapshot.imported_entity_ids(stored.file_id);
     let matched: Vec<&NameIndexEntry> = hits
         .iter()
         .copied()
         .filter(|hit| {
-            if !hit.symbol_type.is_some_and(is_type_scope) {
-                return false;
-            }
-            if java_import_match(hit.package.as_deref(), spelling, &hit.qualified_name) {
-                return true;
-            }
-            // Also accept unqualified outer-class nesting (`extends Outer.Inner`)
-            // when the outer type is in the same file, same package, or imported.
-            if hit.qualified_name == scoped_spelling {
-                if hit.file_id == stored.file_id || hit.package.as_deref() == caller_package {
-                    return true;
-                }
-                if let Some((outer, _)) = scoped_spelling.split_once("::") {
-                    return imported_entities.iter().any(|entity_id| {
-                        entry_by_id(snapshot, entity_id).is_some_and(|entry| {
-                            entry.file_id == hit.file_id && entry.qualified_name == outer
-                        })
-                    });
-                }
-            }
-            false
+            hit.symbol_type.is_some_and(is_type_scope)
+                && java_import_match(hit.package.as_deref(), spelling, &hit.qualified_name)
         })
         .collect();
-    match matched.as_slice() {
-        [hit] => JavaInheritanceMatch::Resolved(Resolution {
+    if let [hit] = matched.as_slice() {
+        return Ok(JavaInheritanceMatch::Resolved(Resolution {
             ref_id: stored.id,
             target_id: hit.entity_id.clone(),
             provenance: EdgeProvenance::QualifiedNameMatch,
-        }),
-        _ => JavaInheritanceMatch::Blocked,
+        }));
     }
+    if !matched.is_empty() {
+        return Ok(JavaInheritanceMatch::Blocked);
+    }
+    // Resolve unqualified outer-class nesting (`extends Outer.Inner`) using
+    // Java's full type-import precedence (same-file, explicit import,
+    // same-package, then on-demand wildcard import).
+    if let Some((head, rest)) = spelling.split_once('.')
+        && let Some(outer) =
+            bindings::resolve_java_type(store, snapshot, stored, caches, head, stored.file_id)?
+    {
+        let expected_nested = format!("{}::{}", outer.qualified_name, rest.replace('.', "::"));
+        let nested_matches: Vec<&NameIndexEntry> = hits
+            .iter()
+            .copied()
+            .filter(|hit| {
+                hit.file_id == outer.file_id
+                    && hit.symbol_type.is_some_and(is_type_scope)
+                    && hit.qualified_name == expected_nested
+            })
+            .collect();
+        if let [hit] = nested_matches.as_slice() {
+            return Ok(JavaInheritanceMatch::Resolved(Resolution {
+                ref_id: stored.id,
+                target_id: hit.entity_id.clone(),
+                provenance: EdgeProvenance::QualifiedNameMatch,
+            }));
+        }
+    }
+    Ok(JavaInheritanceMatch::Blocked)
+}
+
+/// Enforces explicit single-type imports on simple Java `extends`/`implements`
+/// type names before `WorkspaceUnique` runs: `import external.A;` with an
+/// unindexed `external.A` must keep `extends A` deferred rather than binding
+/// an unrelated `p.A` in the workspace.
+fn resolve_java_explicit_inheritance_import(
+    store: &IndexStore,
+    stored: &StoredPendingRef,
+    hits: &[&NameIndexEntry],
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<Option<Outcome>> {
+    // A same-file type declaration shadows imports; leave it to local rules.
+    if hits
+        .iter()
+        .any(|hit| hit.file_id == stored.file_id && hit.symbol_type.is_some_and(is_type_scope))
+    {
+        return Ok(None);
+    }
+    let imports = caches.imports(store, stored.file_id)?;
+    let explicit: Vec<&ImportReference> = imports
+        .iter()
+        .filter(|import| {
+            bindings::java_wildcard_prefix(import).is_none()
+                && !java_import_is_static(import, false)
+                && java_specifier_ends_with_name(&import.specifier, &stored.name_tail)
+        })
+        .collect();
+    if explicit.is_empty() {
+        return Ok(None);
+    }
+    let matched: Vec<&NameIndexEntry> = hits
+        .iter()
+        .copied()
+        .filter(|hit| {
+            hit.symbol_type.is_some_and(is_type_scope)
+                && explicit.iter().any(|import| {
+                    java_import_match(
+                        hit.package.as_deref(),
+                        &import.specifier,
+                        &hit.qualified_name,
+                    )
+                })
+        })
+        .collect();
+    let has_unresolved_explicit = explicit.iter().any(|import| {
+        !matched.iter().any(|hit| {
+            java_import_match(
+                hit.package.as_deref(),
+                &import.specifier,
+                &hit.qualified_name,
+            )
+        })
+    });
+    if has_unresolved_explicit {
+        return Ok(Some(Outcome::Deferred));
+    }
+    Ok(Some(match matched.as_slice() {
+        [hit] => Outcome::Resolved {
+            resolution: Resolution {
+                ref_id: stored.id,
+                target_id: hit.entity_id.clone(),
+                provenance: EdgeProvenance::ImportBound,
+            },
+            rule: Rule::ImportBound,
+        },
+        _ => Outcome::Deferred,
+    }))
 }
 
 /// Extracts top-level inherited type spellings from a Java `extends`/
@@ -1908,36 +1999,55 @@ fn java_static_member_accessible(
     }
 }
 
-/// Full Phase-3 accessibility check for a Java `import static` call candidate,
-/// verifying subclass ancestry when a `protected static` method lives in a
-/// different package.
-fn java_static_import_allows_hit(
+/// Unified Phase-3 accessibility check for a Java method candidate (static
+/// import or scoped member overload), verifying subclass ancestry when a
+/// `protected` method lives in a different package.
+pub(super) fn java_method_accessible(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hit: &NameIndexEntry,
+    require_static: bool,
+    signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<bool> {
-    if java_static_member_accessible(snapshot, stored.file_id, hit, false) {
+    if hit.symbol_type != Some(SymbolType::Function) {
         return Ok(true);
     }
-    if hit.symbol_type == Some(SymbolType::Function)
-        && hit.is_static
-        && hit.java_visibility == Some(Visibility::Protected)
-    {
-        return java_caller_extends_declaring_class(store, snapshot, stored, hit);
+    if require_static && !hit.is_static {
+        return Ok(false);
     }
-    Ok(false)
+    if hit.file_id == stored.file_id {
+        return Ok(true);
+    }
+    let same_package = snapshot.file_package(stored.file_id) == hit.package.as_deref();
+    match hit.java_visibility {
+        Some(Visibility::Private) => Ok(false),
+        Some(Visibility::Internal) => {
+            Ok(same_package || java_declaring_type_is_interface(snapshot, hit))
+        }
+        Some(Visibility::Protected) => {
+            if same_package {
+                Ok(true)
+            } else {
+                java_caller_extends_declaring_class(store, snapshot, stored, hit, signal)
+            }
+        }
+        _ => Ok(true),
+    }
 }
 
 /// Whether the Java class enclosing `stored` is a proven subclass of the class
 /// declaring `hit`, permitting cross-package access to a `protected static`
-/// member (JLS §6.6.2).
+/// member (JLS §6.6.2). Traverses the full finite resolved ancestor graph
+/// without an arbitrary hop cap and honors cancellation.
 fn java_caller_extends_declaring_class(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hit: &NameIndexEntry,
+    signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<bool> {
+    throw_if_cancelled(signal)?;
     let Some((declaring, _)) = hit.qualified_name.rsplit_once("::") else {
         return Ok(false);
     };
@@ -1945,7 +2055,7 @@ fn java_caller_extends_declaring_class(
         return Ok(false);
     };
     let mut visited = HashSet::new();
-    let mut frontier = Vec::new();
+    let mut worklist = Vec::new();
     let mut scope = owner
         .qualified_name
         .rsplit_once("::")
@@ -1958,7 +2068,7 @@ fn java_caller_extends_declaring_class(
                 && candidate.symbol_type.is_some_and(is_type_scope)
                 && visited.insert(candidate.entity_id.clone())
             {
-                frontier.push(candidate.entity_id.clone());
+                worklist.push(candidate.entity_id.clone());
             }
         }
         let Some((parent, _)) = scope.rsplit_once("::") else {
@@ -1966,28 +2076,22 @@ fn java_caller_extends_declaring_class(
         };
         scope = parent;
     }
-    for _ in 0..8 {
-        if frontier.is_empty() {
-            break;
-        }
-        let mut next = Vec::new();
-        for class_id in frontier {
-            // Follow only resolved inheritance edges so an unresolved external
-            // base (`extends external.A`) never spoofs `p.A`.
-            let (resolved, _pending) = store.inheritance_bases(&class_id)?;
-            for base_id in resolved {
-                if !visited.insert(base_id.clone()) {
-                    continue;
-                }
-                if entry_by_id(snapshot, &base_id).is_some_and(|entry| {
-                    entry.file_id == hit.file_id && entry.qualified_name == declaring
-                }) {
-                    return Ok(true);
-                }
-                next.push(base_id);
+    while let Some(class_id) = worklist.pop() {
+        throw_if_cancelled(signal)?;
+        // Follow only resolved inheritance edges so an unresolved external
+        // base (`extends external.A`) never spoofs `p.A`.
+        let (resolved, _pending) = store.inheritance_bases(&class_id)?;
+        for base_id in resolved {
+            if !visited.insert(base_id.clone()) {
+                continue;
             }
+            if entry_by_id(snapshot, &base_id).is_some_and(|entry| {
+                entry.file_id == hit.file_id && entry.qualified_name == declaring
+            }) {
+                return Ok(true);
+            }
+            worklist.push(base_id);
         }
-        frontier = next;
     }
     Ok(false)
 }
@@ -2017,6 +2121,7 @@ fn resolve_java_static_call_import_bound(
     hits: &[&NameIndexEntry],
     imported_entities: &[String],
     imports: &[ImportReference],
+    signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<Option<Resolution>> {
     let call_arity = stored
         .reference
@@ -2032,7 +2137,7 @@ fn resolve_java_static_call_import_bound(
         .collect();
     let mut accessible = Vec::with_capacity(hits.len());
     for hit in hits {
-        if java_static_import_allows_hit(store, snapshot, stored, hit)? {
+        if java_method_accessible(store, snapshot, stored, hit, true, signal)? {
             accessible.push(*hit);
         }
     }
@@ -3499,6 +3604,7 @@ fn resolve_receiver_typed(
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
+    signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<Option<Resolution>> {
     let reference = &stored.reference;
     if reference.ref_kind != GraphEdgeKind::Calls {
@@ -3508,7 +3614,7 @@ fn resolve_receiver_typed(
         stored.language.as_str(),
         "typescript" | "javascript" | "go" | "java"
     ) {
-        return bindings::resolve(store, snapshot, stored, hits, caches);
+        return bindings::resolve(store, snapshot, stored, hits, caches, signal);
     }
     let Some(receiver) = reference.receiver_name.as_deref() else {
         return Ok(None);
@@ -5168,18 +5274,23 @@ fn expand_base_level(
         // occupies a position in the order the language searches.
         branched |= resolved.len() + pending.len() > 1;
         let mut declared = resolved;
-        for name in pending {
-            // A base spelled as an application (`Impl<T...>`) is looked up
-            // by the class name: the arguments say which specialization,
-            // not which class.
-            let lookup = type_head(&name);
-            // Hidden candidates must not turn an ambiguous base name into
-            // a seemingly unique ancestor.
-            let candidates = prefer_definitions(
-                compatible_candidates(snapshot, &lookup, language).unwrap_or_default(),
-            );
-            if let [hit] = candidates.as_slice() {
-                declared.push(hit.entity_id.clone());
+        // Java inheritance runs in Phase 2 before Phase 3 calls; pending Java
+        // bases remain unresolved deliberately (e.g. external imports or
+        // qualified unknown bases) and must not be guessed workspace-wide.
+        if language != "java" {
+            for name in pending {
+                // A base spelled as an application (`Impl<T...>`) is looked up
+                // by the class name: the arguments say which specialization,
+                // not which class.
+                let lookup = type_head(&name);
+                // Hidden candidates must not turn an ambiguous base name into
+                // a seemingly unique ancestor.
+                let candidates = prefer_definitions(
+                    compatible_candidates(snapshot, &lookup, language).unwrap_or_default(),
+                );
+                if let [hit] = candidates.as_slice() {
+                    declared.push(hit.entity_id.clone());
+                }
             }
         }
         bases.extend(declared);
@@ -5189,12 +5300,15 @@ fn expand_base_level(
         let Some(base) = snapshot.entity_record(&base_id) else {
             continue;
         };
+        let file_hint = (language == "java")
+            .then(|| snapshot.visible_file_id(&base_id))
+            .flatten();
         // The inheritance edge already names the base; the placement supplies
         // only its declaring file, and the entity `class_scope` computes is
         // replaced on purpose so a namesake cannot redirect the walk.
         let scope = ClassScope {
             entity: Some(base_id),
-            ..caches.class_scope(snapshot, base.qualified_name.clone(), None, language)
+            ..caches.class_scope(snapshot, base.qualified_name.clone(), file_hint, language)
         };
         let key = scope.entity.clone().unwrap_or_else(|| scope.name.clone());
         if visited.insert(key) {
@@ -5577,7 +5691,7 @@ fn resolve_receiver_arity(
 ) -> Option<Resolution> {
     let receiver = stored.reference.receiver_name.as_deref()?;
     let expected = stored.reference.arity?;
-    let hit = unique_scoped_arity_match(
+    let hit = unique_global_arity_match(
         hits.iter()
             .filter(|hit| {
                 hit.qualified_name
