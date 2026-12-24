@@ -259,6 +259,7 @@ mod tests {
             }],
         }];
         let result = zg_engine::api::relationships::RelationshipResult {
+            source_scan: None,
             matches,
             suggestions: Vec::new(),
         };
@@ -310,6 +311,7 @@ mod tests {
             end_line: 3,
         };
         let result = RelationshipResult {
+            source_scan: None,
             matches: vec![SymbolRelationships {
                 symbol: symbol.clone(),
                 truncated: false,

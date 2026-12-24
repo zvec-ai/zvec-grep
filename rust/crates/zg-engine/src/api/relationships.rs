@@ -1,4 +1,4 @@
-//! Symbol-based queries over persisted directed relationships.
+//! Symbol-based queries over persisted relationships or on-demand call sites.
 
 use std::path::PathBuf;
 
@@ -14,8 +14,8 @@ pub const MAX_SYMBOL_MATCHES: usize = 10;
 /// Maximum returned edges per matched definition.
 pub const MAX_RELATIONSHIP_EDGES: usize = 50;
 
-/// Reads an existing workspace index without loading models or refreshing it.
-/// Requires a workspace indexed with [`crate::api::index::IndexOptions::graph_indexing`].
+/// Single-direction calls can also be resolved from source without a graph.
+/// Other relationship queries require a graph-enabled index.
 /// Each matched definition and its edges are read from one consistent store snapshot.
 /// Different matches may reflect different indexing moments; roots changed since selection are skipped.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -23,6 +23,9 @@ pub const MAX_RELATIONSHIP_EDGES: usize = 50;
 pub struct RelationshipOptions {
     /// Workspace location. `None` uses the working directory.
     pub root: Option<PathBuf>,
+    /// Pin a single Git revision for callers or callees, bypassing the index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     /// Symbol name, optionally qualified as `scope::name` or `scope.name`.
     /// `::name` selects only top-level definitions; plain `name` matches any scope.
     /// Literal symbol names take precedence over dotted qualification.
@@ -53,6 +56,9 @@ impl RelationshipOptions {
     /// Returns an invalid-argument error for an empty/overlong symbol, invalid glob, or out-of-range limit.
     pub fn validate(&self) -> crate::EngineResult<()> {
         validate_symbol(&self.symbol, &self.globs)?;
+        if let Some(rev) = &self.revision {
+            zg_pattern::revision::validate_revision(rev)?;
+        }
         if self.limit == Some(0) {
             return Err(crate::EngineError::invalid_argument(
                 "relationship limit must be positive",
@@ -102,8 +108,21 @@ pub struct SymbolRelationships {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelationshipResult {
+    /// Present only for on-demand source queries. Indexed responses keep their wire shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scan: Option<SourceScanInfo>,
     pub matches: Vec<SymbolRelationships>,
     /// No usable exact definition matched; these similarly named definitions carry no edges.
     /// At most five best-effort suggestions, not an exhaustive list of similar symbols.
     pub suggestions: Vec<SymbolDefinition>,
+}
+
+/// Scope of an on-demand call query. A complete scan still excludes unresolved calls.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceScanInfo {
+    /// Full commit id for a pinned tree, absent for the working directory.
+    pub commit: Option<String>,
+    /// Candidate files were skipped independently of the result limit.
+    pub incomplete: bool,
 }

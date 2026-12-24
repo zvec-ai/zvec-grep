@@ -1268,6 +1268,9 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
         if request.signal.is_none() {
             request.signal = Some(self.inner.shutdown.child_token());
         }
+        if request.revision.is_some() {
+            return engine.relationships(direction, request).await;
+        }
         let _activity = self.existing_activity(request.root.as_deref())?;
         engine.relationships(direction, request).await
     }

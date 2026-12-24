@@ -1,4 +1,5 @@
 use super::*;
+use crate::pipelines::pattern_search::PatternSearchService;
 
 #[tokio::test]
 async fn nested_missing_graph_errors_identify_the_workspace_without_creating_a_database() {
@@ -218,8 +219,8 @@ async fn invalid_query_fails_before_opening_a_workspace() {
             ..RelationshipOptions::default()
         })
         .await
-        .expect_err("index required");
-    assert!(missing.message().contains("zg --index"));
+        .expect("source scan");
+    assert!(missing.source_scan.is_some() && missing.matches.is_empty());
     assert!(!directory.path().join(".zvec-grep").exists());
     engine.close();
 }
@@ -233,8 +234,9 @@ async fn relationship_queries_borrow_incremental_writers_even_when_registered_la
         lock_timeout_ms: Some(2_000),
         ..fixture.options("red::run")
     };
+    let pattern = PatternSearchService::new();
     let (groups, writer) = tokio::join!(
-        service::query(&indexing, &options, None, Direction::In),
+        service::query(&indexing, &pattern, &options, None, Direction::In),
         async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             indexing.writers.register(session, true)
@@ -249,7 +251,7 @@ async fn relationship_queries_borrow_incremental_writers_even_when_registered_la
         lock_timeout_ms: Some(0),
         ..fixture.options("invoke")
     };
-    let groups = service::query(&indexing, &outgoing, None, Direction::Out)
+    let groups = service::query(&indexing, &pattern, &outgoing, None, Direction::Out)
         .await
         .expect("borrow active writer without waiting for workspace lock")
         .matches;
@@ -260,12 +262,12 @@ async fn relationship_queries_borrow_incremental_writers_even_when_registered_la
         signal: Some(signal),
         ..outgoing.clone()
     };
-    let error = service::query(&indexing, &cancelled, None, Direction::Out)
+    let error = service::query(&indexing, &pattern, &cancelled, None, Direction::Out)
         .await
         .expect_err("cancel before borrowing");
     assert_eq!(error.code(), EngineError::CANCELLED);
     writer.retire().await;
-    let error = service::query(&indexing, &outgoing, None, Direction::Out)
+    let error = service::query(&indexing, &pattern, &outgoing, None, Direction::Out)
         .await
         .expect_err("retired writer cannot be borrowed");
     assert_eq!(error.code(), EngineError::RESOURCE_BUSY);
@@ -311,9 +313,15 @@ async fn relationship_queries_never_borrow_unpublished_generations() {
             lock_timeout_ms: Some(0),
             ..fixture.options("run")
         };
-        let error = service::query(&indexing, &options, None, Direction::In)
-            .await
-            .expect_err("do not query an unpublished index even if registered");
+        let error = service::query(
+            &indexing,
+            &PatternSearchService::new(),
+            &options,
+            None,
+            Direction::In,
+        )
+        .await
+        .expect_err("do not query an unpublished index even if registered");
         assert_eq!(error.code(), EngineError::RESOURCE_BUSY);
         writer.retire().await;
         writer.session.storage.close().expect("close rebuild");
@@ -341,8 +349,16 @@ async fn waiting_relationship_reads_leave_the_async_worker_free_and_retain_the_w
     });
     ready_rx.recv().expect("writer acquired store");
     let options = fixture.options("red::run");
-    let query =
-        tokio::spawn(async move { service::query(&indexing, &options, None, Direction::In).await });
+    let query = tokio::spawn(async move {
+        service::query(
+            &indexing,
+            &PatternSearchService::new(),
+            &options,
+            None,
+            Direction::In,
+        )
+        .await
+    });
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
         !query.is_finished(),
@@ -367,10 +383,11 @@ async fn waiting_relationship_reads_leave_the_async_worker_free_and_retain_the_w
 }
 
 #[tokio::test]
-async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
+async fn disabled_graphs_scan_source_without_borrowing_old_graphs() {
     let fixture = Fixture::new();
     let nested = fixture.root.join("nested");
     fs::create_dir(&nested).expect("nested query directory");
+    fs::write(nested.join("real.rs"), "fn run(){run();}").expect("source fixture");
     let manifest = fixture.manifest();
     let disabled = Workspace::new(
         &fixture.root,
@@ -425,22 +442,11 @@ async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
             engine.callers(options.clone()).await,
             engine.callees(options).await,
         ] {
-            let error = result.expect_err("disabled even with an old readable graph");
-            assert_eq!(error.code(), EngineError::UNSUPPORTED, "{state}");
-            assert!(error.message().contains("disabled"), "{state}: {error}");
-            assert_eq!(
-                error.help().expect("rebuild guidance"),
-                format!(
-                    "Rebuild the index with `zg --index --rebuild --graph`. \
-                     Run this command in workspace '{}'.",
-                    fixture.root.display()
-                ),
-                "{state}: {error}"
-            );
-            assert_eq!(
-                error.report().workspace_root.as_deref(),
-                Some(fixture.root.as_path())
-            );
+            let result = result.expect("disabled graphs use source even with stale data");
+            assert!(result.source_scan.is_some());
+            assert_eq!(result.matches.len(), 1);
+            assert_eq!(result.matches[0].symbol.file_path, PathBuf::from("real.rs"));
+            assert_eq!(result.matches[0].edges.len(), 1);
             assert!(!nested.join(".zvec-grep").exists());
         }
         drop(writer);

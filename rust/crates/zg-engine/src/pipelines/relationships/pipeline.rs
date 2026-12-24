@@ -114,6 +114,7 @@ fn collect_relationships(
         }
     }
     Ok(RelationshipResult {
+        source_scan: None,
         matches,
         suggestions,
     })

@@ -20,6 +20,7 @@ pub fn write_relationships(
     terminal: bool,
 ) -> io::Result<()> {
     let theme = StatusTheme::new(color, terminal);
+    write_scan(&mut writer, result, theme)?;
     let calls_only = result
         .matches
         .iter()
@@ -106,6 +107,30 @@ pub fn write_relationships(
     Ok(())
 }
 
+fn write_scan(
+    writer: &mut impl Write,
+    result: &RelationshipResult,
+    theme: StatusTheme,
+) -> io::Result<()> {
+    if let Some(scan) = &result.source_scan {
+        if let Some(commit) = &scan.commit {
+            writeln!(writer, "[commit {commit}]")?;
+        }
+        writeln!(
+            writer,
+            "[source scan] Only resolved call sites are shown. Empty results do not prove absence."
+        )?;
+        if scan.incomplete {
+            writeln!(
+                writer,
+                "{}",
+                theme.warning("Scan incomplete. Additional definitions or call sites may exist.")
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +155,7 @@ mod tests {
     #[test]
     fn definitions_and_call_sites_stay_distinct_and_repeated_calls_remain_visible() {
         let mut result = RelationshipResult {
+            source_scan: None,
             matches: vec![SymbolRelationships {
                 symbol: symbol("run", "main.rs"),
                 truncated: true,

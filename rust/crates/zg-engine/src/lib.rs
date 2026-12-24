@@ -144,7 +144,7 @@ impl ZvecGrep {
             .map_err(|error| error.report_here())
     }
 
-    /// Finds incoming calls for matching symbol definitions in an existing index.
+    /// Finds incoming calls for matching symbol definitions in a graph index or directly from source.
     pub async fn callers(
         &self,
         mut options: RelationshipOptions,
@@ -153,7 +153,7 @@ impl ZvecGrep {
         self.relationships(Direction::In, options).await
     }
 
-    /// Finds outgoing calls for matching symbol definitions in an existing index.
+    /// Finds outgoing calls for matching symbol definitions in a graph index or directly from source.
     pub async fn callees(
         &self,
         mut options: RelationshipOptions,

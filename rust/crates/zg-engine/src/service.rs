@@ -113,6 +113,7 @@ impl EngineService {
         self.ensure_open()?;
         relationships::service::query(
             &self.indexing,
+            self.direct_search.pattern(),
             &options,
             self.read_session_cache().as_ref(),
             direction,

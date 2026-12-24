@@ -36,5 +36,6 @@ mod fixture;
 mod kinds;
 mod lookup;
 mod snapshots;
+mod source;
 mod suggestions;
 mod truncation;

@@ -2,6 +2,7 @@
 
 mod pipeline;
 pub(crate) mod service;
+mod unindexed;
 
 #[cfg(test)]
 mod tests;

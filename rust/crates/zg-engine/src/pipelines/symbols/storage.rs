@@ -52,13 +52,13 @@ pub(crate) async fn read_index<T: Send + 'static>(
     indexing: &WorkspaceIndexService,
     read: SymbolRead<'_>,
     read_sessions: Option<&ReadSessionCache>,
-    validate: impl FnOnce(Option<&IndexDescriptor>) -> EngineResult<()>,
+    use_index: impl FnOnce(Option<&IndexDescriptor>) -> EngineResult<bool>,
     query: impl FnOnce(&IndexStore) -> EngineResult<T> + Send + 'static,
 ) -> EngineResult<Option<T>> {
     let wait = LockWait::new(read.signal, read.lock_timeout_ms)?;
     wait.check_cancelled()?;
     let requested = resolve_directory(read.root)?;
-    // Only an unconfigured index allows a source scan. Propagate incompatible
+    // A missing or explicitly disabled feature allows a source scan. Propagate incompatible
     // manifests, failed reads and indexes that disappear during admission.
     let Some((source_root, layout)) = find_nearest_workspace(&requested)? else {
         return Ok(None);
@@ -69,8 +69,11 @@ pub(crate) async fn read_index<T: Send + 'static>(
         return Ok(None);
     };
     // Check query requirements before waiting on the workspace lock.
-    validate(workspace.index().descriptor())
-        .map_err(|error| workspace_error(error, &source_root))?;
+    if !use_index(workspace.index().descriptor())
+        .map_err(|error| workspace_error(error, &source_root))?
+    {
+        return Ok(None);
+    }
     let source = acquire_read_source(
         &source_root,
         &layout,

@@ -33,7 +33,7 @@ pub(crate) async fn find_definition(
             indexing,
             read,
             read_sessions,
-            |_| Ok(()),
+            |_| Ok(true),
             move |storage| indexed::search(storage, &request),
         )
         .await?
