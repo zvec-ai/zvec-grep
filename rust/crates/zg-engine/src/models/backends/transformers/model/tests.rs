@@ -75,7 +75,6 @@ fn entry(pooling: &'static str, normalize: bool) -> TransformersConfig {
         query_prefix: Some("query: "),
         document_prefix: Some("passage: "),
         max_input_tokens: 2,
-        max_index_tokens: None,
         max_batch_size: 4,
     }
 }
@@ -107,20 +106,6 @@ fn tokenization_entry() -> TransformersConfig {
         max_input_tokens: 4,
         ..entry("mean", true)
     }
-}
-
-#[test]
-fn index_limit_comes_from_configuration_and_preserves_the_context_and_batch_size() {
-    let create = |config| {
-        TransformersEmbeddingModel::new(config, None, None, ModelComputeRuntime::shared(), 1)
-    };
-    let mut config = tokenization_entry();
-    assert!(create(config).index_chunker().is_none());
-    config.max_index_tokens = Some(3);
-    let model = create(config);
-    assert_eq!(model.index_chunker().expect("configured").max_tokens(), 3);
-    assert_eq!(model.info().max_input_tokens(), Some(4));
-    assert_eq!(model.info().model().max_batch_size(), 4);
 }
 
 #[test]

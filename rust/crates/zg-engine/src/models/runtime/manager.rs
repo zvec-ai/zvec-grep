@@ -26,8 +26,8 @@ use crate::models::{
     backends::{create_embedding_model, create_layout_model},
     spi::{
         EmbeddingConcurrencyDefaults, EmbeddingModel, EmbeddingOptions, EmbeddingPrepareOptions,
-        IndexChunker, LayoutImage, LayoutModel, LayoutModelConfig, LayoutOptions, LayoutRegion,
-        ModelError, ModelExecutionStats, ModelProgressReporter,
+        LayoutImage, LayoutModel, LayoutModelConfig, LayoutOptions, LayoutRegion, ModelError,
+        ModelExecutionStats, ModelProgressReporter,
     },
 };
 
@@ -656,10 +656,6 @@ impl ModelRuntimeLease {
 
     pub(crate) fn info(&self) -> &EmbeddingModelInfo {
         self.inner.entry.runtime.model.embedding().info()
-    }
-
-    pub(crate) fn index_chunker(&self) -> Option<&dyn IndexChunker> {
-        self.inner.entry.runtime.model.embedding().index_chunker()
     }
 
     pub(crate) async fn prepare(

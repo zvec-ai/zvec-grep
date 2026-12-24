@@ -25,9 +25,7 @@ pub(crate) use types::TextSource;
 // Embedding inputs.
 #[cfg(test)]
 pub(crate) use embedding_input::vector_content_for_fragment;
-pub(crate) use embedding_input::{
-    normalized_code_path, vector_content_for_fragment_with_path, vector_metadata_text,
-};
+pub(crate) use embedding_input::{normalized_code_path, vector_content_for_fragment_with_path};
 
 // Code outlines.
 pub(crate) use extractors::code::code_outline;

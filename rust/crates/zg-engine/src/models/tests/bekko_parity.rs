@@ -50,7 +50,6 @@ fn reference_model() -> TransformersEmbeddingModel {
             query_prefix: None,
             document_prefix: None,
             max_input_tokens: entry.max_input_tokens,
-            max_index_tokens: None,
             max_batch_size: entry.max_batch_size,
         },
         env::var_os("ZVEC_GREP_MODEL_CACHE").map(Into::into),

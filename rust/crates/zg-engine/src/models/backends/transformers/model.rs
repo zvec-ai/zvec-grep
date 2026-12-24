@@ -30,8 +30,7 @@ use crate::models::{
     runtime::ModelComputeRuntime,
     spi::{
         EmbeddingConcurrencyDefaults, EmbeddingModel, EmbeddingOptions, EmbeddingPrepareOptions,
-        IndexChunker, ModelError, ModelExecutionStats, input_text, validate_inputs,
-        validate_result,
+        ModelError, ModelExecutionStats, input_text, validate_inputs, validate_result,
     },
 };
 
@@ -236,46 +235,10 @@ impl TransformersEmbeddingModel {
     }
 }
 
-impl IndexChunker for TransformersEmbeddingModel {
-    fn max_tokens(&self) -> usize {
-        self.entry
-            .max_index_tokens
-            .unwrap_or(self.entry.max_input_tokens)
-            .min(self.entry.max_input_tokens)
-    }
-
-    fn split(
-        &self,
-        prefix: &str,
-        text: &str,
-        signal: Option<&CancellationToken>,
-    ) -> Result<Vec<std::ops::Range<usize>>, ModelError> {
-        let loaded = lock_std_mutex(&self.state)
-            .clone()
-            .ok_or_else(|| ModelError::internal("Index chunking requires a prepared model"))?;
-        let prefixed = self
-            .entry
-            .document_prefix
-            .map(|doc| format!("{doc}{prefix}"));
-        super::split::split_text(
-            &loaded.tokenizers.probe,
-            prefixed.as_deref().unwrap_or(prefix),
-            text,
-            self.max_tokens(),
-            self.entry.add_special_tokens,
-            signal,
-        )
-    }
-}
-
 #[async_trait]
 impl EmbeddingModel for TransformersEmbeddingModel {
     fn info(&self) -> &EmbeddingModelInfo {
         &self.info
-    }
-
-    fn index_chunker(&self) -> Option<&dyn IndexChunker> {
-        self.entry.max_index_tokens.is_some().then_some(self)
     }
 
     fn concurrency_defaults(&self) -> EmbeddingConcurrencyDefaults {

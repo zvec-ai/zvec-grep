@@ -56,16 +56,6 @@ and zvec storage. Scan rules belong to the persisted workspace; query filters
 narrow retrieval without rewriting those rules. Text and code share one
 embedding model per workspace; images are currently skipped.
 
-Before assigning fragment IDs, indexing can refine extraction ranges with
-the prepared model's tokenizer when the catalog sets `max_index_tokens`.
-For `local/jina-embeddings-v2-base-code`, each input fits 2,048 tokens,
-including the file path, metadata and special tokens. Longer inputs produce
-overlapping fragments of the same source entity. A batch can contain two
-full-length fragments.
-This leaves the 8,192-token query limit and the storage format unchanged.
-Run `zg --index --rebuild` to apply the policy to unchanged files in an
-existing Jina index.
-
 The workspace layer owns manifests, portable paths, credentials, locks,
 and recoverable index publication under `.zvec-grep/`. See the
 [engine guide](crates/zg-engine/README.md) and

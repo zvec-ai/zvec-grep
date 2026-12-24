@@ -23,7 +23,7 @@ pub(crate) fn vector_content_for_fragment_with_path(
     max_chars: Option<usize>,
 ) -> Vec<Content> {
     let mut contents = vec![content.clone()];
-    let metadata = vector_metadata_text(metadata, code_path, max_chars);
+    let metadata = vector_metadata_text(metadata, code_path, metadata_budget(max_chars));
     if !metadata.is_empty() {
         if let Some(Content::Text(text) | Content::Code(text)) = contents.first_mut() {
             *text = format!("{metadata}\n{text}");
@@ -48,7 +48,8 @@ pub(super) fn chunk_options_for_metadata_with_path(
     metadata: Option<&EntityMetadata>,
     code_path: Option<&Path>,
 ) -> (usize, usize) {
-    let metadata_text = vector_metadata_text(metadata, code_path, Some(max_chunk_chars));
+    let metadata_text =
+        vector_metadata_text(metadata, code_path, metadata_budget(Some(max_chunk_chars)));
     let separator_chars = usize::from(!metadata_text.is_empty());
     let content_max = max_chunk_chars
         .saturating_sub(utf16_len(&metadata_text) + separator_chars)
@@ -74,10 +75,10 @@ pub(crate) fn normalized_code_path(path: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-pub(crate) fn vector_metadata_text(
+fn vector_metadata_text(
     metadata: Option<&EntityMetadata>,
     code_path: Option<&Path>,
-    max_chunk_chars: Option<usize>,
+    max_chars: Option<usize>,
 ) -> String {
     let file_line = code_path
         .and_then(normalized_code_path)
@@ -119,10 +120,14 @@ pub(crate) fn vector_metadata_text(
     };
 
     let text = lines.into_iter().flatten().collect::<Vec<_>>().join("\n");
-    match max_chunk_chars {
-        Some(limit) => fit_text_to_chars(&text, limit / 4),
-        None => text,
+    if text.is_empty() {
+        return text;
     }
+    max_chars.map_or(text.clone(), |limit| fit_text_to_chars(&text, limit))
+}
+
+fn metadata_budget(max_chars: Option<usize>) -> Option<usize> {
+    max_chars.map(|value| value / 4)
 }
 
 #[cfg(test)]
