@@ -222,7 +222,10 @@ fn resolve(store: &IndexStore, target: &Entity) -> i64 {
     id
 }
 
-fn stored_entities(store: &IndexStore, entities: &[Entity]) -> HashMap<EntityId, Entity> {
+fn stored_entities(
+    store: &IndexStore,
+    entities: &[Entity],
+) -> HashMap<EntityId, crate::domain::IndexedEntity> {
     let ids = entities
         .iter()
         .map(|entity| entity.id().clone())

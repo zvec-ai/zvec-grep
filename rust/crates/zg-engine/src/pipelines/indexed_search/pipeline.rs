@@ -19,8 +19,8 @@ use crate::{
         stage_trace::StageTrace,
     },
     domain::{
-        CollectionKind, Content, Entity, EntityFragment, EntityId, FileId, FileRecord,
-        ImageContent,
+        CollectionKind, Content, EntityFragment, EntityId, FileId, FileRecord, ImageContent,
+        IndexedEntity,
         model::{EmbeddingMetric, EmbeddingModelInfo, EmbeddingPurpose},
     },
     models::{EmbeddingOptions, ModelError, ModelRuntimeLease},
@@ -76,7 +76,7 @@ pub(crate) struct SearchEvidence {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SearchHit {
-    pub entity: Entity<crate::domain::ImageSummary>,
+    pub entity: IndexedEntity,
     pub file: FileRecord,
     pub evidence: Vec<SearchEvidence>,
     /// Source coordinates of a nested result represented by this hit.
@@ -1027,11 +1027,17 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct FixtureEntity {
+        entity: Entity,
+        file: FileRecord,
+    }
+
     struct FixtureStorage {
         paths_only: bool,
         forbid_enumeration: bool,
         files: Vec<FileRecord>,
-        entities: HashMap<String, StoredEntity>,
+        entities: HashMap<String, FixtureEntity>,
         fts: HashMap<String, Vec<FixtureHit>>,
         vector: Vec<FixtureHit>,
         reorder_deeper_vector_results: bool,
@@ -1288,12 +1294,12 @@ mod tests {
         assert!(!workspace.layout().index_dir().exists());
     }
 
-    fn stored_image(source: FileRecord, data: &[u8]) -> StoredEntity {
+    fn stored_image(source: FileRecord, data: &[u8]) -> FixtureEntity {
         let content = Content::Image(
             crate::domain::ImageContent::new(data.to_vec(), FileFormat::Png).expect("image"),
         );
         let id = EntityId::new(source.id(), &content, &Range::Full).expect("image id");
-        StoredEntity {
+        FixtureEntity {
             entity: Entity::new(
                 id.clone(),
                 source.id(),
@@ -3133,11 +3139,11 @@ mod tests {
         .expect("file")
     }
 
-    fn entity(file: &FileRecord, text: &str, content_kind: fn(String) -> Content) -> StoredEntity {
+    fn entity(file: &FileRecord, text: &str, content_kind: fn(String) -> Content) -> FixtureEntity {
         stored_entity(file, text, content_kind, None)
     }
 
-    fn symbol_entity(file: &FileRecord, text: &str, kind: SymbolType, name: &str) -> StoredEntity {
+    fn symbol_entity(file: &FileRecord, text: &str, kind: SymbolType, name: &str) -> FixtureEntity {
         let metadata = EntityMetadata::Code(CodeMetadata {
             symbol_type: Some(kind),
             symbol_name: Some(name.to_owned()),
@@ -3151,7 +3157,7 @@ mod tests {
         text: &str,
         content_kind: fn(String) -> Content,
         metadata: Option<EntityMetadata>,
-    ) -> StoredEntity {
+    ) -> FixtureEntity {
         let source_range = Range::Text(
             TextRange::from_coordinates(0, text.len(), 1, 1, 0, text.len()).expect("source range"),
         );
@@ -3161,7 +3167,7 @@ mod tests {
             id: FragmentId::new(&id, 0),
             range: Range::Full,
         };
-        StoredEntity {
+        FixtureEntity {
             entity: Entity::new(
                 id,
                 file.id(),
@@ -3175,7 +3181,12 @@ mod tests {
         }
     }
 
-    fn hit(stored: &StoredEntity, ordinal: u32, path: StorageSearchPath, score: f64) -> FixtureHit {
+    fn hit(
+        stored: &FixtureEntity,
+        ordinal: u32,
+        path: StorageSearchPath,
+        score: f64,
+    ) -> FixtureHit {
         let fragment_id = FragmentId::new(stored.entity.id(), ordinal);
         FixtureHit {
             hit: StorageSearchHit {

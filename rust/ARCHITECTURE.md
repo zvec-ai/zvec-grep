@@ -55,9 +55,11 @@ Indexing coordinates the native scanner, source extraction, model runtimes,
 and zvec storage. Scan rules belong to the persisted workspace; query filters
 narrow retrieval without rewriting those rules. Text and code share the `text`
 collection, BM25 statistics and embedding model.
-An explicit image model enables a vector-only `image` collection. The original
-encoded image belongs to its entity. When both collections use one model, the
-engine embeds the query once and merges the two vector rankings before fusion.
+An image-capable model enables a vector-only `image` collection. Standalone
+images use the path in the file record. Their entities store the detected
+format and byte count. The engine uses the encoded bytes for identity and
+embedding, then discards them. When both collections use one model, the engine
+embeds the query once and merges the two vector rankings before fusion.
 Different models produce independent result groups.
 
 The workspace layer owns manifests, portable paths, credentials, locks,

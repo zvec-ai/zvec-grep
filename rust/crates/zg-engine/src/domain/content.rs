@@ -62,7 +62,7 @@ impl Content {
 
 // --- Image ---
 
-/// Search results need the image's format and encoded length but never its pixels.
+/// Image metadata retained alongside the source file ID and vector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ImageSummary {
     pub format: FileFormat,

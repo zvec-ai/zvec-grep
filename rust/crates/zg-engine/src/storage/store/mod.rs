@@ -432,7 +432,7 @@ impl IndexStore {
                     .into_iter()
                     .map(EntityId::from_string)
                     .collect::<Vec<_>>();
-                let entities = state.entities.fetch_for_search(&ids)?;
+                let entities = state.entities.fetch(&ids)?;
                 if entities.len() != ids.len() {
                     return Err(corrupt("diagnostic entity lookup was incomplete"));
                 }
@@ -895,7 +895,7 @@ fn load_search_hits(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let stored_entities = state.entities.fetch_for_search(&entity_ids)?;
+    let stored_entities = state.entities.fetch(&entity_ids)?;
     let files = state.files.fetch(&file_ids)?;
     let mut entities = HashMap::new();
     let mut fragments = HashMap::new();

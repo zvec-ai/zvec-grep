@@ -145,7 +145,11 @@ impl Fixture {
             .expect("callees")
     }
 
-    pub(super) fn find_symbol(&self, name: &str, scope: Option<&str>) -> Entity {
+    pub(super) fn find_symbol(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+    ) -> crate::domain::IndexedEntity {
         let store = self.open_store();
         let symbol = store
             .read_snapshot(|view| {

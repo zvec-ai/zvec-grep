@@ -8,23 +8,22 @@ use crate::{
     EngineError, EngineResult,
     domain::{
         ByteRange, Content, Entity, EntityFragment, EntityId, EntityMetadata, FileFormat, FileId,
-        FragmentId, ImageSummary, PdfRange, PdfSourceMap, Range, TextRange,
+        FragmentId, ImageSummary, IndexedEntity, PdfRange, PdfSourceMap, Range, TextRange,
     },
 };
 
-/// Image bytes live in a separate column so retrieval reads just this record.
+/// File records own paths. An image entity adds only format and encoded length.
 pub(super) fn encode_entity(entity: &Entity) -> EngineResult<String> {
     encode(EntityRecord::from(entity), "entity")
 }
 
-pub(super) fn decode_entity<I>(
+pub(super) fn decode_entity(
     json: &str,
     metadata: Option<&EntityMetadata>,
-    image: impl FnOnce(ImageSummary) -> EngineResult<I>,
-) -> EngineResult<Entity<I>> {
+) -> EngineResult<IndexedEntity> {
     let record: EntityRecord<'static> = decode(json, "entity")?;
     record
-        .into_entity(metadata, image)
+        .into_entity(metadata)
         .map_err(|error| invalid_record("entity", &error))
 }
 
@@ -68,11 +67,7 @@ impl<'a> From<&'a Entity> for EntityRecord<'a> {
 }
 
 impl EntityRecord<'_> {
-    fn into_entity<I>(
-        self,
-        metadata: Option<&EntityMetadata>,
-        image: impl FnOnce(ImageSummary) -> EngineResult<I>,
-    ) -> EngineResult<Entity<I>> {
+    fn into_entity(self, metadata: Option<&EntityMetadata>) -> EngineResult<IndexedEntity> {
         Entity::new(
             EntityId::from_string(self.id.into_owned()),
             FileId::new(self.file_id),
@@ -88,7 +83,7 @@ impl EntityRecord<'_> {
                     {
                         return Err(EngineError::invalid_argument("invalid image metadata"));
                     }
-                    Content::Image(image(ImageSummary { format, byte_len })?)
+                    Content::Image(ImageSummary { format, byte_len })
                 }
             },
             metadata.cloned(),

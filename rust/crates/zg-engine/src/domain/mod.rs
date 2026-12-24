@@ -18,6 +18,8 @@ pub(crate) use content::ImageSummary;
 
 // Entities.
 pub(crate) use entity::Entity;
+/// Standalone images resolve through the file record. Only embedding inputs carry bytes.
+pub(crate) type IndexedEntity = Entity<ImageSummary>;
 pub(crate) use entity::EntityFragment;
 pub(crate) use entity::EntityId;
 pub(crate) use entity::FragmentId;

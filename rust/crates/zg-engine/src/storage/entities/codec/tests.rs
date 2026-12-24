@@ -34,7 +34,7 @@ fn make_entity(
 fn round_trip(entity: &Entity) {
     let encoded = encode_entity(entity).expect("encode entity");
     assert_eq!(
-        decode_entity(&encoded, entity.metadata(), Ok).expect("decode entity"),
+        decode_entity(&encoded, entity.metadata()).expect("decode entity"),
         entity.search_projection()
     );
 }
@@ -182,7 +182,7 @@ fn code_records_preserve_content_and_validate_utf8_fragment_ranges() {
 }
 
 fn assert_corrupt_entity(record: &Value) {
-    let error = decode_entity(&record.to_string(), None, Ok).expect_err("invalid stored entity");
+    let error = decode_entity(&record.to_string(), None).expect_err("invalid stored entity");
     assert_eq!(error.code(), EngineError::STORAGE_FAILURE, "{error}");
 }
 
@@ -211,7 +211,7 @@ fn stored_file_identities_reject_values_outside_u32() {
 }
 
 #[test]
-fn entity_records_preserve_image_content_ranges_and_external_metadata() {
+fn entity_records_preserve_image_summary_ranges_and_external_metadata() {
     round_trip(&entity());
     let record: Value =
         serde_json::from_str(&encode_entity(&entity()).expect("encode entity")).expect("JSON");
@@ -401,5 +401,5 @@ fn rejects_corrupt_identities_images_and_ranges() {
         record["source_range"][field] = json!(value);
         assert_corrupt_entity(&record);
     }
-    assert!(decode_entity("not JSON", None, Ok).is_err());
+    assert!(decode_entity("not JSON", None).is_err());
 }

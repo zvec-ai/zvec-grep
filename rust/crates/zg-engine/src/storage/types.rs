@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::domain::{
-    CollectionKind, ContentIndex, Entity, EntityFragment, EntityId, FileId, FileRecord, FragmentId,
-    SourcePath, SymbolType,
+    CollectionKind, ContentIndex, EntityFragment, EntityId, FileId, FileRecord, FragmentId,
+    IndexedEntity, SourcePath, SymbolType,
 };
 
 /// Opening options. With `graph_enabled: false`, neither mode opens SQLite;
@@ -49,8 +49,8 @@ impl WorkspaceIndexStorageOptions {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StoredEntity<I = crate::domain::ImageContent> {
-    pub entity: Entity<I>,
+pub(crate) struct StoredEntity {
+    pub entity: IndexedEntity,
     pub file: FileRecord,
 }
 
@@ -131,7 +131,7 @@ pub(crate) struct StorageSearchHit {
 
 #[derive(Default)]
 pub(crate) struct StoredSearchData {
-    pub entities: HashMap<EntityId, StoredEntity<crate::domain::ImageSummary>>,
+    pub entities: HashMap<EntityId, StoredEntity>,
     pub fragments: HashMap<String, EntityFragment>,
 }
 

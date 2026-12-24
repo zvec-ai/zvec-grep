@@ -1,5 +1,7 @@
 use super::*;
-use crate::domain::{CodeMetadata, Content, EntityFragment, FragmentId, Range, SymbolType};
+use crate::domain::{
+    CodeMetadata, Content, EntityFragment, FragmentId, ImageContent, Range, SymbolType,
+};
 
 fn entity(file_id: u32, metadata: bool) -> Entity {
     let file_id = FileId::new(file_id);
@@ -80,7 +82,7 @@ fn table_preserves_entities_metadata_and_ownership_across_reopen() {
     let loaded = table.fetch(&ids).expect("load canonical entities");
     assert_eq!(loaded.len(), 2);
     for entity in &entities {
-        assert_eq!(&loaded[entity.id()], entity);
+        assert_eq!(loaded[entity.id()], entity.search_projection());
     }
     table
         .delete_file(entities[0].file_id())
@@ -90,12 +92,12 @@ fn table_preserves_entities_metadata_and_ownership_across_reopen() {
         .expect("idempotent deletion");
     assert_eq!(
         table.fetch(&ids).expect("remaining entity"),
-        HashMap::from([(entities[1].id().clone(), entities[1].clone()),])
+        HashMap::from([(entities[1].id().clone(), entities[1].search_projection()),])
     );
 }
 
 #[test]
-fn image_search_projects_metadata_without_reading_the_original() {
+fn standalone_image_persists_only_metadata_and_source_identity() {
     super::super::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
     let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
@@ -117,23 +119,22 @@ fn image_search_projects_metadata_without_reading_the_original() {
     )
     .expect("image entity");
     let ids = std::slice::from_ref(&id);
-    table
-        .write(&[encode_doc(&image).expect("record")])
-        .expect("store image");
+    let doc = encode_doc(&image).expect("record");
+    assert!(!doc.has_field("image_data"));
+    table.write(&[doc]).expect("store image");
     table.flush().expect("persist image");
     drop(table);
     let table = Entities::open(IndexLayout::new(root.path()), false).expect("reopen");
-    assert_eq!(table.fetch(ids).expect("original image")[&id], image);
-
-    // An unreadable original must not affect retrieval of the same hit.
-    let mut doc = encode_doc(&image).expect("record");
-    doc.add_binary("image_data", &[42])
-        .expect("truncate original");
-    table.write(&[doc]).expect("replace");
-    assert!(table.fetch(ids).is_err());
     assert_eq!(
-        table.fetch_for_search(ids).expect("metadata")[&id],
+        table.fetch(ids).expect("metadata")[&id],
         image.search_projection()
+    );
+    let replacement = Content::Image(
+        ImageContent::new(vec![0, 255, 43, 0], crate::domain::FileFormat::Png).expect("image"),
+    );
+    assert_ne!(
+        id,
+        EntityId::new(file, &replacement, &Range::Full).expect("id")
     );
 }
 

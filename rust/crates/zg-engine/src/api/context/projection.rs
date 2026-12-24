@@ -48,8 +48,8 @@ impl ContentRange {
 
     /// Bounding offsets describe the selected span; page membership is the union
     /// of actual selections, excluding unmatched pages between separate hits.
-    pub(crate) fn project_selections(
-        entity: &Entity,
+    pub(crate) fn project_selections<I>(
+        entity: &Entity<I>,
         spans: impl IntoIterator<Item = std::ops::Range<usize>>,
     ) -> EngineResult<Self> {
         let (Content::Text(text) | Content::Code(text)) = entity.content() else {

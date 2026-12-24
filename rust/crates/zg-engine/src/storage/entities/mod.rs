@@ -6,10 +6,7 @@ use zvec_rust::{Collection, CollectionSchema, DataType, Doc};
 
 use crate::{
     EngineError, EngineResult,
-    domain::{
-        CodeMetadata, Content, Entity, EntityId, EntityMetadata, FileId, ImageContent,
-        ImageSummary, IndexLayout,
-    },
+    domain::{CodeMetadata, Entity, EntityId, EntityMetadata, FileId, IndexLayout, IndexedEntity},
 };
 
 use super::zvec::{
@@ -49,7 +46,7 @@ impl Entities {
         )
     }
 
-    pub(super) fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, Entity>> {
+    pub(super) fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
         let keys = ids
             .iter()
             .map(|id| id.as_str().to_owned())
@@ -58,31 +55,6 @@ impl Entities {
             .into_values()
             .map(|doc| decode_doc(&doc).map(|entity| (entity.id().clone(), entity)))
             .collect()
-    }
-
-    /// Exclude the encoded original at the storage boundary, even for mixed results.
-    pub(super) fn fetch_for_search(
-        &self,
-        ids: &[EntityId],
-    ) -> EngineResult<HashMap<EntityId, Entity<ImageSummary>>> {
-        let mut entities = HashMap::with_capacity(ids.len());
-        for batch in ids.chunks(WRITE_BATCH) {
-            let keys = batch.iter().map(EntityId::as_str).collect::<Vec<_>>();
-            for doc in native(
-                self.collection.fetch_with_options(
-                    &keys,
-                    Some(&["file_id", "entity_id", "payload", "metadata"]),
-                    false,
-                ),
-                "fetch searchable entity fields",
-            )? {
-                // Zvec can return an omitted nullable field as an explicit null.
-                debug_assert!(!doc.has_field("image_data") || doc.is_field_null("image_data"));
-                let entity = decode_fields(&doc, Ok)?;
-                entities.insert(entity.id().clone(), entity);
-            }
-        }
-        Ok(entities)
     }
 
     /// Fetch endpoint identity and ownership without loading content or metadata.
@@ -239,7 +211,6 @@ fn schema() -> EngineResult<CollectionSchema> {
     scalar(&mut schema, "entity_id", DataType::String, false, true)?;
     scalar(&mut schema, "payload", DataType::String, false, false)?;
     scalar(&mut schema, "metadata", DataType::String, true, false)?;
-    scalar(&mut schema, "image_data", DataType::Binary, true, false)?;
     Ok(schema)
 }
 
@@ -258,12 +229,6 @@ fn encode_doc(entity: &Entity) -> EngineResult<Doc> {
         doc.add_string("payload", &codec::encode_entity(entity)?),
         "encode canonical entity",
     )?;
-    if let Content::Image(image) = entity.content() {
-        native(
-            doc.add_binary("image_data", image.data()),
-            "store image bytes",
-        )?;
-    }
     if let Some(metadata) = entity.metadata() {
         let value = serde_json::to_value(metadata)
             .map_err(|error| corrupt(format!("encode entity metadata: {error}")))?;
@@ -274,23 +239,9 @@ fn encode_doc(entity: &Entity) -> EngineResult<Doc> {
     Ok(doc)
 }
 
-fn decode_doc(doc: &Doc) -> EngineResult<Entity> {
-    decode_fields(doc, |summary| {
-        let data = native(doc.get_binary("image_data"), "read image bytes")?
-            .ok_or_else(|| corrupt("missing original image"))?;
-        if data.len() != summary.byte_len {
-            return Err(corrupt("image size disagrees with stored bytes"));
-        }
-        ImageContent::new(data, summary.format)
-    })
-}
-
-fn decode_fields<I>(
-    doc: &Doc,
-    image: impl FnOnce(ImageSummary) -> EngineResult<I>,
-) -> EngineResult<Entity<I>> {
+fn decode_doc(doc: &Doc) -> EngineResult<IndexedEntity> {
     let metadata = decode_metadata(doc)?;
-    let entity = codec::decode_entity(&string_field(doc, "payload")?, metadata.as_ref(), image)?;
+    let entity = codec::decode_entity(&string_field(doc, "payload")?, metadata.as_ref())?;
     if doc_key(doc)? != entity.id().as_str()
         || u32_field(doc, "file_id")? != entity.file_id().get()
         || string_field(doc, "entity_id")? != entity.id().as_str()

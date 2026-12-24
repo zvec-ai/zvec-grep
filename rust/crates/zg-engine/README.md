@@ -161,10 +161,13 @@ by image without indexing image files. Changing a collection's effective
 model, adding or removing a collection, or changing the index format
 requires `zg --index --rebuild`.
 
-The index retains the original bytes of static PNG, JPEG and WebP files,
-including embedded metadata. For supported image filenames, zg detects the
-format from the file contents. Indexing skips animations and images over
-10 MiB, 40 megapixels or 16,384 pixels per side. Explicit image queries
+For standalone PNG, JPEG and WebP files, the index stores the path, format,
+byte count and embedding. The index keeps no copy of the image or its
+embedded metadata. Local image embeddings respect EXIF orientation.
+
+For supported image filenames, zg detects the format from the file contents.
+Indexing skips animations and images that exceed 10 MiB encoded, 40 megapixels,
+16,384 pixels per side or 256 MiB of decoded pixels. Explicit image queries
 reject these inputs. Corrupt images still count as indexing failures.
 
 The CLI lists each image hit on one line with its rank and path. Use
