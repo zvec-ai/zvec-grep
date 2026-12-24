@@ -488,7 +488,6 @@ impl RuleCaches {
             source_root: self.source_root.take(),
             config_deps: std::mem::take(&mut self.config_deps),
             module_configs: std::mem::take(&mut self.module_configs),
-            tsconfigs: std::mem::take(&mut self.tsconfigs),
             go_modules: std::mem::take(&mut self.go_modules),
             rust_types,
             csharp,

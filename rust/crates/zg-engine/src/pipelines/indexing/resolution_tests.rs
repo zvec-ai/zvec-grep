@@ -2792,3 +2792,89 @@ fn rust_deep_reexport_chain_converges_in_one_sweep_and_on_calls_only_requeue() {
         }
     }
 }
+
+#[test]
+fn ts_deep_shared_tsconfig_extends_converges_in_both_orders() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    // F1aj: a 33-hop `a/tsconfig.json -> mid0..mid29 -> b/tsconfig.json ->
+    // b/base.json` chain hits the depth-32 cutoff when `a` runs first and
+    // caches `Err(())` for `b/tsconfig.json` during Pass 0. Clearing derived
+    // `tsconfigs` in `reset_for_next_pass()` (while keeping raw `module_configs`)
+    // ensures Pass 1 recomputes `b/tsconfig.json` cleanly in both orders.
+    for a_first in [true, false] {
+        let root = tempfile::tempdir().expect("ts shared tsconfig workspace");
+        std::fs::create_dir_all(root.path().join("a/src")).expect("a/src");
+        std::fs::create_dir_all(root.path().join("b/src")).expect("b/src");
+        std::fs::create_dir_all(root.path().join("chain")).expect("chain");
+
+        std::fs::write(
+            root.path().join("b/base.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        )
+        .expect("b base.json");
+        std::fs::write(
+            root.path().join("b/tsconfig.json"),
+            r#"{"extends":"./base.json"}"#,
+        )
+        .expect("b tsconfig.json");
+        for i in (0..30).rev() {
+            let next = if i == 29 {
+                "../b/tsconfig.json".to_owned()
+            } else {
+                format!("./mid{}.json", i + 1)
+            };
+            std::fs::write(
+                root.path().join(format!("chain/mid{i}.json")),
+                format!(r#"{{"extends":"{next}"}}"#),
+            )
+            .expect("mid tsconfig");
+        }
+        std::fs::write(
+            root.path().join("a/tsconfig.json"),
+            r#"{"extends":"../chain/mid0.json"}"#,
+        )
+        .expect("a tsconfig.json");
+
+        let store = open(&root.path().join("index"));
+        let foo = index_source(
+            &store,
+            "b/src/foo.ts",
+            "export class Foo { static ping() {} run() {} }\n",
+        );
+        index_source(
+            &store,
+            "b/src/decoy.ts",
+            "export class Decoy { run() {} }\n",
+        );
+        let a_src = "import { Foo } from '@/foo';\nexport function useA() { Foo.ping(); }\n";
+        let b_src = "import { Foo } from '@/foo';\nexport function useB(x: Foo) { x.run(); }\n";
+        let (a_file, b_file) = if a_first {
+            let a = index_source(&store, "a/src/a.ts", a_src);
+            let b = index_source(&store, "b/src/b.ts", b_src);
+            (a, b)
+        } else {
+            let b = index_source(&store, "b/src/b.ts", b_src);
+            let a = index_source(&store, "a/src/a.ts", a_src);
+            (a, b)
+        };
+        let a_owner = pending_call_owner(&store, a_file, "ping");
+        let b_owner = pending_call_owner(&store, b_file, "run");
+
+        resolve_pending(&store, Some(root.path()), None).expect("single sweep");
+        assert_eq!(
+            call_target_files(&store, &a_owner),
+            vec![foo],
+            "a::useA -> Foo.ping must resolve (a_first={a_first})"
+        );
+        assert_eq!(
+            call_target_files(&store, &b_owner),
+            vec![foo],
+            "b::useB -> x.run must converge in one sweep without retaining depth-32 Err (a_first={a_first})"
+        );
+        assert!(
+            !needs_resolution_sweep(&store, Some(root.path()), None).expect("settled"),
+            "sweep must settle after converging (a_first={a_first})"
+        );
+    }
+}
