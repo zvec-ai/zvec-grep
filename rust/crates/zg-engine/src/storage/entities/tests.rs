@@ -1,5 +1,7 @@
 use super::*;
-use crate::domain::{CodeMetadata, Content, EntityFragment, FragmentId, Range, SymbolType};
+use crate::domain::{
+    CodeMetadata, Content, EntityFragment, FragmentId, ImageContent, Range, SymbolType,
+};
 
 fn entity(file_id: u32, metadata: bool) -> Entity {
     let file_id = FileId::new(file_id);
@@ -23,6 +25,7 @@ fn entity(file_id: u32, metadata: bool) -> Entity {
                 is_exported: false,
                 is_declaration: false,
                 is_conditional: false,
+                has_rust_path_override: false,
                 package: None,
                 has_internal_linkage: false,
                 declares_type: false,
@@ -79,7 +82,7 @@ fn table_preserves_entities_metadata_and_ownership_across_reopen() {
     let loaded = table.fetch(&ids).expect("load canonical entities");
     assert_eq!(loaded.len(), 2);
     for entity in &entities {
-        assert_eq!(&loaded[entity.id()], entity);
+        assert_eq!(loaded[entity.id()], entity.search_projection());
     }
     table
         .delete_file(entities[0].file_id())
@@ -89,7 +92,49 @@ fn table_preserves_entities_metadata_and_ownership_across_reopen() {
         .expect("idempotent deletion");
     assert_eq!(
         table.fetch(&ids).expect("remaining entity"),
-        HashMap::from([(entities[1].id().clone(), entities[1].clone()),])
+        HashMap::from([(entities[1].id().clone(), entities[1].search_projection()),])
+    );
+}
+
+#[test]
+fn standalone_image_persists_only_metadata_and_source_identity() {
+    super::super::zvec::initialize().expect("native runtime");
+    let root = tempfile::tempdir().expect("storage");
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
+    let content = Content::Image(
+        ImageContent::new(vec![0, 255, 42, 0], crate::domain::FileFormat::Png).expect("image"),
+    );
+    let file = FileId::new(7);
+    let id = EntityId::new(file, &content, &Range::Full).expect("id");
+    let image = Entity::new(
+        id.clone(),
+        file,
+        Range::Full,
+        content,
+        None,
+        vec![EntityFragment {
+            id: FragmentId::new(&id, 0),
+            range: Range::Full,
+        }],
+    )
+    .expect("image entity");
+    let ids = std::slice::from_ref(&id);
+    let doc = encode_doc(&image).expect("record");
+    assert!(!doc.has_field("image_data"));
+    table.write(&[doc]).expect("store image");
+    table.flush().expect("persist image");
+    drop(table);
+    let table = Entities::open(IndexLayout::new(root.path()), false).expect("reopen");
+    assert_eq!(
+        table.fetch(ids).expect("metadata")[&id],
+        image.search_projection()
+    );
+    let replacement = Content::Image(
+        ImageContent::new(vec![0, 255, 43, 0], crate::domain::FileFormat::Png).expect("image"),
+    );
+    assert_ne!(
+        id,
+        EntityId::new(file, &replacement, &Range::Full).expect("id")
     );
 }
 

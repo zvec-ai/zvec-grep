@@ -3,7 +3,7 @@ use std::{borrow::Cow, ops::Range};
 
 use crate::domain::{Content, Entity, EntityMetadata};
 
-pub(super) fn is_document(entity: &Entity) -> bool {
+pub(super) fn is_document<I>(entity: &Entity<I>) -> bool {
     entity.source_map().is_some() || matches!(entity.metadata(), Some(EntityMetadata::Markdown(_)))
 }
 
@@ -11,10 +11,10 @@ pub(super) fn is_document(entity: &Entity) -> bool {
 /// stay separate because Markdown excludes the LF before each new heading,
 /// leaving a gap even for identical titles. Never synthesize missing bytes.
 /// Returned spans are relative to the start of the first window.
-pub(super) fn continuous_text<'a>(
-    first: &Entity,
+pub(super) fn continuous_text<'a, I>(
+    first: &Entity<I>,
     text: &'a str,
-    following: &[Entity],
+    following: &[Entity<I>],
 ) -> (Cow<'a, str>, Vec<Range<usize>>) {
     let mut text = Cow::Borrowed(text);
     let mut spans = Vec::new();

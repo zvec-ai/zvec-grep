@@ -1,0 +1,124 @@
+{
+  "schema_version": 4,
+  "qa_scoring": {
+    "version": 2,
+    "entity_match": "contains"
+  },
+  "pilot_qa_scoring": {
+    "version": 2,
+    "entity_match": "contains",
+    "range": "source_bytes",
+    "evidence_sets": "any_complete_set"
+  },
+  "pilot_qa_gold": {
+    "beir": {
+      "id": "beir20-entity-v2",
+      "sha256": "2eccec0f952ffcab4b9bf1aec56d879c93a175685e92a907e4f0f871843412fb"
+    },
+    "duretrieval": {
+      "id": "duretrieval10-entity-v1",
+      "sha256": "57c887463da363ffbd4e3ac19e39bb76dc52ce2cc7268a4c80d679232136676d"
+    },
+    "quarry": {
+      "id": "quarry20-entity-v1",
+      "sha256": "59ed75600d5a3067e8632c94c1622a0bc39533ad0ff03dd64bcb8830ae7ea8b8"
+    }
+  },
+  "quarry": {
+    "suite": "quarry",
+    "mode": "hybrid",
+    "model": "local/potion-code-16m-v2",
+    "metrics": {
+      "file_hit_at_1": {
+        "baseline": 0.75,
+        "candidate": 0.75,
+        "delta": 0
+      },
+      "file_hit_at_5": {
+        "baseline": 0.9,
+        "candidate": 0.9,
+        "delta": 0
+      },
+      "file_hit_at_10": {
+        "baseline": 0.95,
+        "candidate": 0.95,
+        "delta": 0
+      },
+      "file_mrr_at_10": {
+        "baseline": 0.8097222222222221,
+        "candidate": 0.8097222222222221,
+        "delta": 0
+      },
+      "ndcg_at_10": {
+        "baseline": 0.7963290813614803,
+        "candidate": 0.7956623127869351,
+        "delta": -0.0006667685745451735
+      },
+      "file_recall_at_1": {
+        "baseline": 0.6238095238095238,
+        "candidate": 0.6238095238095238,
+        "delta": 0
+      },
+      "file_recall_at_5": {
+        "baseline": 0.8476190476190476,
+        "candidate": 0.8404761904761905,
+        "delta": -0.0071428571428571175
+      },
+      "file_recall_at_10": {
+        "baseline": 0.9047619047619048,
+        "candidate": 0.9047619047619048,
+        "delta": 0
+      }
+    },
+    "entity_diagnostic": {
+      "baseline": {
+        "eligible_tasks": 20,
+        "entity": {
+          "scored_tasks": 20,
+          "hit_at_1": 0.4,
+          "hit_at_5": 0.65,
+          "hit_at_10": 0.85,
+          "recall_at_1": 0.17950367647058824,
+          "recall_at_5": 0.38369485294117645,
+          "recall_at_10": 0.533734243697479,
+          "mrr_at_10": 0.5291666666666666,
+          "ndcg_at_10": 0.33624819496301983,
+          "metric_task_counts": {
+            "hit_at_1": 20,
+            "hit_at_5": 20,
+            "hit_at_10": 20,
+            "recall_at_1": 20,
+            "recall_at_5": 20,
+            "recall_at_10": 20,
+            "mrr_at_10": 20,
+            "ndcg_at_10": 20
+          }
+        }
+      },
+      "candidate": {
+        "eligible_tasks": 20,
+        "entity": {
+          "scored_tasks": 20,
+          "hit_at_1": 0.45,
+          "hit_at_5": 0.8,
+          "hit_at_10": 0.95,
+          "recall_at_1": 0.22950367647058822,
+          "recall_at_5": 0.6180698529411764,
+          "recall_at_10": 0.7064670868347338,
+          "mrr_at_10": 0.601031746031746,
+          "ndcg_at_10": 0.4502264524485886,
+          "metric_task_counts": {
+            "hit_at_1": 20,
+            "hit_at_5": 20,
+            "hit_at_10": 20,
+            "recall_at_1": 20,
+            "recall_at_5": 20,
+            "recall_at_10": 20,
+            "mrr_at_10": 20,
+            "ndcg_at_10": 20
+          }
+        }
+      }
+    }
+  }
+}

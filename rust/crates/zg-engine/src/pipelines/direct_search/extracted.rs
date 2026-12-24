@@ -7,7 +7,7 @@ use crate::{
         ContentRange, ContextContentRole, ContextItem, ContextItemKind, ContextItemStatus,
         MatchedBy,
     },
-    domain::{Content, Entity, FileRecord, PdfSourceMap, WorkspaceLayout},
+    domain::{Content, ContentKind, FileRecord, IndexedEntity, PdfSourceMap, WorkspaceLayout},
     pipelines::{
         freshness::file_freshness_status,
         indexed_search::writer::WriterContexts,
@@ -51,7 +51,7 @@ pub(super) struct EntityMatches {
 }
 
 struct Window {
-    entity: Entity,
+    entity: IndexedEntity,
     /// Byte coordinates in the text searched by grep.
     span: Range<usize>,
 }
@@ -196,7 +196,7 @@ pub(super) fn indexed_entities(
     storage: &IndexStore,
     root: &Path,
     path: &Path,
-) -> EngineResult<Option<(FileRecord, Vec<Entity>)>> {
+) -> EngineResult<Option<(FileRecord, Vec<IndexedEntity>)>> {
     let Ok(relative) = path.strip_prefix(root) else {
         return Ok(None);
     };
@@ -235,7 +235,7 @@ fn search_store(
             result.unavailable.push(path.clone());
             continue;
         };
-        let status = file_freshness_status(root, &file);
+        let status = file_freshness_status(root, &file, ContentKind::Text);
         let mut state = ExtractedFileState::default();
         let mut entities = entities.into_iter();
         while !state.stopped
@@ -338,7 +338,7 @@ fn keep_selected(windows: Vec<Window>, selections: &mut [Selection]) -> Vec<Wind
 }
 
 fn matched_windows(
-    group: impl Iterator<Item = (Range<usize>, Entity)>,
+    group: impl Iterator<Item = (Range<usize>, IndexedEntity)>,
     hits: &[PatternMatch],
     lines: &[usize],
     request: &PatternSearchRequest,

@@ -103,7 +103,7 @@ impl Fixture {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_ready_coverage(&stdout);
         assert!(
-            stdout.contains(&format!("  Embedding   {reference}")),
+            stdout.contains(&format!("  Text\n    Embedding   {reference}")),
             "{stdout}"
         );
     }
@@ -161,7 +161,7 @@ fn success(output: Output) -> Output {
 }
 
 #[test]
-fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
+fn status_groups_text_settings_and_respects_explicit_color_policy() {
     let fixture = Fixture::new();
     let root = fs::canonicalize(fixture.root.path()).expect("canonical workspace");
     let run = |color: &str, no_color: bool| {
@@ -181,16 +181,9 @@ fn status_shows_only_four_fields_and_respects_explicit_color_policy() {
         plain.starts_with("  Coverage    Unavailable (index not configured)\n"),
         "{plain}"
     );
-    let fields = plain
-        .lines()
-        .filter_map(|line| line.strip_prefix("  "))
-        .filter(|line| !line.starts_with(' '))
-        .filter_map(|line| line.get(..12).map(str::trim_end))
-        .collect::<Vec<_>>();
-    assert_eq!(fields, ["Coverage", "Embedding", "FTS", "Index dir"]);
-    assert!(plain.contains("  Embedding   Not configured\n"), "{plain}");
-    assert!(plain.contains("  FTS         Not configured\n"), "{plain}");
-    assert!(plain.contains("\n  Index dir   .zvec-grep\n"), "{plain}");
+    assert!(plain.ends_with(
+        "\n\n  Text\n    Embedding   Not configured\n    FTS         Not configured\n\n  Index dir   .zvec-grep\n"
+    ), "{plain}");
     assert!(!plain.contains("\u{1b}["), "{plain}");
     assert!(!plain.contains("Root:"), "{plain}");
     assert!(!plain.contains("Index path:"), "{plain}");
@@ -778,6 +771,53 @@ fn metal_startup_reexec_depends_on_the_query_and_environment() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_scan_change_preserves_previously_indexed_files() {
+    let fixture = Fixture::new();
+    let embedding = GatedEmbedding::start().await;
+    fs::write(fixture.root.path().join("old.txt"), "orchard").expect("original file");
+    fixture.success(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--embedding",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+        "--api-key",
+        "local-test-key",
+        "--allow-remote",
+    ]);
+    let search = || {
+        fixture
+            .success(&["--fts", "orchard", "--mode", "direct", "--refresh", "off"])
+            .stdout
+    };
+    let original = search();
+    assert!(String::from_utf8_lossy(&original).contains("old.txt"));
+
+    fs::write(fixture.root.path().join("new.md"), "orchard").expect("new file");
+    let update = ["--index", "--mode", "direct", "--glob", "*.md"];
+    let denied = fixture.command(&update).output().expect("denied update");
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("authorization required"));
+    assert_eq!(embedding.authorized_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(search(), original);
+
+    success(
+        fixture
+            .command(&update)
+            .arg("--allow-remote")
+            .output()
+            .expect("authorized retry"),
+    );
+    let updated = String::from_utf8(search()).expect("search results");
+    assert!(
+        updated.contains("new.md") && !updated.contains("old.txt"),
+        "{updated}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_queries_skip_workspace_discovery_unless_checked() {
     let embedding = GatedEmbedding::start().await;
     let fixture = Fixture::new();
@@ -973,6 +1013,15 @@ async fn check_scan_rule_repair(refresh: &str) {
     let embedding = GatedEmbedding::start().await;
     let hidden = fixture.root.path().join(".hidden");
     fs::create_dir(&hidden).expect("existing hidden directory");
+    // The watcher only sends later changes to a locally configured endpoint.
+    fixture.success(&[
+        "--config",
+        "model",
+        "set",
+        "qwen/text-embedding-v4",
+        "--endpoint",
+        &embedding.endpoint,
+    ]);
     fixture.success(&[
         "--auth",
         "grant",
@@ -980,10 +1029,6 @@ async fn check_scan_rule_repair(refresh: &str) {
         "embedding",
         "--scope",
         "workspace",
-        "--embedding",
-        "qwen/text-embedding-v4",
-        "--endpoint",
-        &embedding.endpoint,
     ]);
     fixture.success(&[
         "--index",
@@ -991,8 +1036,6 @@ async fn check_scan_rule_repair(refresh: &str) {
         "direct",
         "--embedding",
         "qwen/text-embedding-v4",
-        "--endpoint",
-        &embedding.endpoint,
         "--api-key",
         "local-test-key",
     ]);
@@ -1026,7 +1069,7 @@ async fn check_scan_rule_repair(refresh: &str) {
             {
                 break;
             }
-            assert!(Instant::now() < deadline, "{result:?}");
+            assert!(Instant::now() < deadline, "waiting for {name}: {result:?}");
             std::thread::sleep(Duration::from_millis(50));
         }
     };
@@ -1336,7 +1379,7 @@ fn auto_and_server_build_at_the_query_root_not_the_daemon_working_directory() {
         let stdout = String::from_utf8_lossy(&status.stdout);
         assert_ready_coverage(&stdout);
         assert!(
-            stdout.contains(&format!("  Embedding   {expected}")),
+            stdout.contains(&format!("  Text\n    Embedding   {expected}")),
             "{stdout}"
         );
         assert!(!fixture.root.path().join(".zvec-grep").exists());
@@ -1703,11 +1746,18 @@ fn cancelling_model_selection_exits_without_error_or_index() {
 #[test]
 fn remote_authorization_can_return_to_model_selection_without_sending_data() {
     let fixture = Fixture::new();
+    // Changing to a text-only model skips this image without a model download.
+    let png: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4,
+        0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5,
+        1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    fs::write(fixture.root.path().join("photo.png"), png).expect("image");
     fixture.success(&[
         "--config",
         "model",
         "set",
-        "qwen/text-embedding-v4",
+        "qwen/qwen3-vl-embedding",
         "--default",
         "--endpoint",
         "http://127.0.0.1:1/no-requests",
@@ -1732,6 +1782,7 @@ fn remote_authorization_can_return_to_model_selection_without_sending_data() {
             ("Enter Build", b"\r"),
         ],
     ));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace text, images"));
     fixture.assert_model("direct", "local/potion-code-16m-v2");
     let manifest: serde_json::Value = serde_json::from_slice(
         &fs::read(fixture.root.path().join(".zvec-grep/manifest.json")).expect("manifest"),
@@ -1948,6 +1999,7 @@ fn cancelling_missing_credential_input_does_not_save_or_build() {
 #[test]
 fn escaping_remote_authorization_leaves_no_index_or_grant() {
     let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
     fixture.success(&[
         "--config",
         "model",
@@ -1977,9 +2029,71 @@ fn escaping_remote_authorization_leaves_no_index_or_grant() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn matching_workspace_consent_skips_the_remote_authorization_screen() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_workspace_consent_is_saved_only_after_a_successful_first_build() {
+    let embedding = GatedEmbedding::start().await;
+    for mode in ["direct", "server"] {
+        let mut fixture = Fixture::new();
+        let storage = fixture.user.path().join("external");
+        let grant = storage.join("authorization.json");
+        fs::write(fixture.root.path().join("note.txt"), "pending text").expect("document");
+        if mode == "server" {
+            fixture.start_server();
+        }
+        let args = [
+            "--index",
+            "--mode",
+            mode,
+            "--index-dir",
+            storage.to_str().expect("storage path"),
+            "--embedding",
+            "qwen/text-embedding-v4",
+            "--endpoint",
+            &embedding.endpoint,
+        ];
+        let approve = |with_key: bool| {
+            // Explicit --index checks stdout too. Route it to the fixture's stderr PTY.
+            let mut command = fixture.command_with_executable(
+                "/bin/sh",
+                &["-c", r#"exec "$@" >&2"#, "zg", env!("CARGO_BIN_EXE_zg")],
+            );
+            command.args(args);
+            if with_key {
+                command.args(["--api-key", "test-key"]);
+            }
+            terminal::run(command, &[("Choose [1-3]", b"2\n")])
+        };
+        let failed = approve(false);
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && stderr.contains("requires an API key"),
+            "{stderr}"
+        );
+        assert!(!grant.exists());
+
+        let denied = fixture
+            .command(&args)
+            .args(["--api-key", "test-key"])
+            .output()
+            .expect("noninteractive retry");
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            !denied.status.success() && stderr.contains("authorization"),
+            "{stderr}"
+        );
+        success(approve(true));
+        assert!(grant.is_file());
+        fixture.success(&["--auth", "revoke"]);
+        assert!(!grant.exists());
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_workspace_consent_skips_the_remote_authorization_screen() {
     let fixture = Fixture::new();
+    let embedding = GatedEmbedding::start_with_credential(Some("setup-test-secret".into())).await;
+    fs::write(fixture.root.path().join("guide.txt"), "pending document").expect("document");
     fixture.success(&[
         "--config",
         "model",
@@ -1987,7 +2101,7 @@ fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         "qwen/text-embedding-v4",
         "--default",
         "--endpoint",
-        "http://127.0.0.1:1/no-requests",
+        &embedding.endpoint,
     ]);
     fixture.success(&[
         "--auth",
@@ -1997,8 +2111,6 @@ fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         "embedding",
         "--scope",
         "workspace",
-        "--embedding",
-        "qwen/text-embedding-v4",
     ]);
     let output = success(terminal::run(
         fixture.command(&[
@@ -2014,6 +2126,7 @@ fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         &[("Enter Continue", b"\r")],
     ));
     fixture.assert_model("direct", "qwen/text-embedding-v4");
+    assert_eq!(embedding.authorized_requests.load(Ordering::SeqCst), 1);
     assert!(!String::from_utf8_lossy(&output.stderr).contains("Remote embedding authorization"));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "No matches.\n");
 }

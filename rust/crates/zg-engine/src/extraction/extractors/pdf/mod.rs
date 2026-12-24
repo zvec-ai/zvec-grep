@@ -16,9 +16,8 @@ mod filter;
 mod render;
 mod service;
 mod windows;
-#[cfg(test)]
-pub(crate) use service::PdfExtractionError;
-pub(crate) use service::{PdfExtractionPort, PdfExtractionService};
+pub(in crate::extraction) use render::native_text;
+pub(crate) use service::{PdfExtractionError, PdfExtractionPort, PdfExtractionService};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PdfMarkdownSource {

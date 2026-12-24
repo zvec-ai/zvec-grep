@@ -110,7 +110,7 @@ async fn index_files(root: &Path, survey_pages: Vec<(u32, String)>) {
     let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         storage_path: layout.index_dir().into(),
         graph_enabled: false,
-        embeddings: vec![model.0.clone()],
+        indexes: descriptor.content_indexes(),
         fts: descriptor.fts(),
     })
     .expect("open writable index");

@@ -11,6 +11,63 @@ use super::{
     model::{EmbeddingModelInfo, EncryptedApiKey, ModelConfig},
 };
 
+/// Retrieval collections are independent of the source entity's content type.
+/// Code and prose share a single corpus for both lexical and vector retrieval.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionKind {
+    Text,
+    Image,
+}
+
+/// Controls whether workspace image files are indexed. Query images are independent.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageIndexing {
+    /// Create an image collection when the default or an explicit image model supports it.
+    #[default]
+    Auto,
+    /// Require a suitable model without choosing a second model implicitly.
+    Enabled,
+    /// Skip image files even when the default model accepts them.
+    Disabled,
+}
+
+impl CollectionKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+        }
+    }
+}
+
+impl From<ContentKind> for CollectionKind {
+    fn from(kind: ContentKind) -> Self {
+        match kind {
+            ContentKind::Text | ContentKind::Code => Self::Text,
+            ContentKind::Image => Self::Image,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContentIndex {
+    pub kind: CollectionKind,
+    pub embedding: EmbeddingModelInfo,
+}
+
+impl ContentIndex {
+    pub(crate) fn text(embedding: EmbeddingModelInfo) -> Self {
+        Self {
+            kind: CollectionKind::Text,
+            embedding,
+        }
+    }
+}
+
 mod embedding;
 mod fts;
 mod layout;
@@ -56,6 +113,7 @@ pub(crate) struct IndexDescriptor {
     embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
     default_embedding_model: EmbeddingModelInfo,
     graph: bool,
+    image_indexing: ImageIndexing,
 }
 
 impl IndexDescriptor {
@@ -65,6 +123,7 @@ impl IndexDescriptor {
         embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
         default_embedding_model: EmbeddingModelInfo,
         graph: bool,
+        image_indexing: ImageIndexing,
     ) -> EngineResult<Self> {
         fts.validate()?;
         let descriptor = Self {
@@ -73,6 +132,7 @@ impl IndexDescriptor {
             embedding_routes,
             default_embedding_model,
             graph,
+            image_indexing,
         };
         descriptor.validate_embedding_config()?;
         Ok(descriptor)
@@ -84,6 +144,10 @@ impl IndexDescriptor {
 
     pub(crate) fn fts_tokenizer(&self) -> &str {
         &self.fts.tokenizer
+    }
+
+    pub(crate) fn embedding_configs(&self) -> &BTreeMap<String, ModelConfig<EncryptedApiKey>> {
+        &self.embedding_configs
     }
 
     pub(crate) fn embedding_config(
@@ -101,19 +165,44 @@ impl IndexDescriptor {
         &self.embedding_routes
     }
 
+    pub(crate) fn text_embedding_model(&self) -> &EmbeddingModelInfo {
+        self.embedding_routes
+            .get(&ContentKind::Text)
+            .unwrap_or(&self.default_embedding_model)
+    }
+
+    pub(crate) fn image_indexing(&self) -> ImageIndexing {
+        self.image_indexing
+    }
+
     pub(crate) fn embedding_model_for(&self, kind: ContentKind) -> Option<&EmbeddingModelInfo> {
-        if let Some(embedding) = self.embedding_routes.get(&kind) {
-            return Some(embedding);
+        let model = match kind {
+            ContentKind::Text | ContentKind::Code => self.text_embedding_model(),
+            ContentKind::Image if self.image_indexing == ImageIndexing::Disabled => return None,
+            ContentKind::Image => self
+                .embedding_routes
+                .get(&kind)
+                .unwrap_or(&self.default_embedding_model),
+        };
+        model.model().supports_content(kind).then_some(model)
+    }
+
+    pub(crate) fn content_indexes(&self) -> Vec<ContentIndex> {
+        let mut indexes = vec![ContentIndex::text(self.text_embedding_model().clone())];
+        if let Some(embedding) = self.embedding_model_for(ContentKind::Image) {
+            indexes.push(ContentIndex {
+                kind: CollectionKind::Image,
+                embedding: embedding.clone(),
+            });
         }
-        self.default_embedding_model
-            .model()
-            .supports_content(kind)
-            .then_some(&self.default_embedding_model)
+        indexes
     }
 
     pub(crate) fn embeddings(&self) -> Vec<&EmbeddingModelInfo> {
         let mut models = BTreeMap::new();
-        for embedding in self.configured_models() {
+        for embedding in std::iter::once(self.text_embedding_model())
+            .chain(self.embedding_model_for(ContentKind::Image))
+        {
             models
                 .entry(embedding.model().reference())
                 .or_insert(embedding);
@@ -157,6 +246,8 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
             default_embedding_model: EmbeddingModelInfo,
             graph: bool,
+            #[serde(default)]
+            image_indexing: ImageIndexing,
         }
 
         let fields = Fields::deserialize(deserializer)?;
@@ -166,6 +257,7 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             fields.embedding_routes,
             fields.default_embedding_model,
             fields.graph,
+            fields.image_indexing,
         )
         .map_err(serde::de::Error::custom)
     }
@@ -204,31 +296,63 @@ mod tests {
             routes.into_iter().collect(),
             embedding("test", [Text, Code]),
             false,
+            crate::domain::ImageIndexing::Auto,
         )
         .expect("descriptor")
     }
 
     #[test]
-    fn resolves_each_kind_through_its_route_or_default() {
-        let code = embedding("code", [Code]);
-        let index = descriptor([(Code, code.clone())]);
-        assert_eq!(index.embedding_model_for(Code), Some(&code));
+    fn collections_inherit_capabilities_and_compare_effective_models() {
+        let mut index = descriptor([]);
+        index.default_embedding_model = embedding("vision", [Text, Code, Image]);
+        assert_eq!(index.content_indexes().len(), 2);
+        assert_eq!(index.embeddings().len(), 1);
+        let mut pinned = index.clone();
+        for kind in [Text, Image] {
+            pinned
+                .embedding_routes
+                .insert(kind, index.default_embedding_model.clone());
+        }
+        pinned.validate_embedding_config().expect("valid overrides");
+        pinned.default_embedding_model = embedding("unused", [Text, Code]);
+        index
+            .ensure_index_compatible(&pinned)
+            .expect("unchanged models");
+        assert_eq!(pinned.embeddings().len(), 1);
         assert_eq!(
-            index.embedding_model_for(Text),
-            Some(index.default_embedding_model())
+            pinned.embedding_model_for(Code),
+            index.embedding_model_for(Text)
         );
-        assert_eq!(index.embedding_model_for(Image), None);
+
+        pinned.embedding_routes.remove(&Image);
+        assert_eq!(pinned.content_indexes().len(), 1);
+        assert_eq!(
+            pinned.embedding_model_for(Code),
+            index.embedding_model_for(Text)
+        );
+        assert!(index.ensure_index_compatible(&pinned).is_err());
+        index
+            .embedding_routes
+            .insert(Code, index.default_embedding_model.clone());
+        assert!(index.validate_embedding_config().is_err());
     }
 
     #[test]
-    fn routing_to_the_default_reuses_the_model_and_index() {
-        let saved = descriptor([]);
-        let default = saved.default_embedding_model();
-        let routed = descriptor([(Text, default.clone())]);
-        assert_eq!(routed.embeddings(), [default]);
-        saved
-            .ensure_index_compatible(&routed)
-            .expect("same effective model");
+    fn image_indexing_policy_survives_reopen_and_validates_effective_routes() {
+        let mut saved = to_value(descriptor([])).expect("descriptor");
+        saved["imageIndexing"] = json!("enabled");
+        assert!(from_value::<IndexDescriptor>(saved.clone()).is_err());
+        saved["defaultEmbeddingModel"] = json!(embedding("vision", [Text, Code, Image]));
+        let enabled = from_value::<IndexDescriptor>(saved.clone()).expect("enabled");
+        assert_eq!(enabled.image_indexing(), ImageIndexing::Enabled);
+        saved["imageIndexing"] = json!("disabled");
+        let disabled = from_value::<IndexDescriptor>(saved.clone()).expect("disabled");
+        assert_eq!(disabled.image_indexing(), ImageIndexing::Disabled);
+        assert_eq!(disabled.content_indexes().len(), 1);
+        assert!(enabled.ensure_index_compatible(&disabled).is_err());
+        assert_eq!(to_value(&disabled).expect("saved"), saved);
+        saved["embeddingRoutes"]["image"] = saved["defaultEmbeddingModel"].clone();
+        assert!(from_value::<IndexDescriptor>(saved).is_err());
     }
 
     #[test]
@@ -252,7 +376,8 @@ mod tests {
     #[test]
     fn changed_embedding_route_names_the_kind_and_models() {
         let saved = descriptor([]);
-        let requested = descriptor([(Text, embedding("other", [Text]))]);
+        let mut requested = descriptor([]);
+        requested.default_embedding_model = embedding("other", [Text, Code]);
         let error = saved
             .ensure_index_compatible(&requested)
             .expect_err("changed route");
@@ -296,7 +421,7 @@ mod tests {
         let fts = to_string(&index.fts).expect("FTS JSON");
         let model = to_string(index.default_embedding_model()).expect("model JSON");
         let expected = format!(
-            r#"{{"fts":{fts},"embeddingConfigs":{{}},"embeddingRoutes":{{}},"defaultEmbeddingModel":{model},"graph":false}}"#
+            r#"{{"fts":{fts},"embeddingConfigs":{{}},"embeddingRoutes":{{}},"defaultEmbeddingModel":{model},"graph":false,"imageIndexing":"auto"}}"#
         );
         assert_eq!(to_string(&index).expect("descriptor JSON"), expected);
     }

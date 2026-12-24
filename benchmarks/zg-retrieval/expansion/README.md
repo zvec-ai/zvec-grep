@@ -28,7 +28,7 @@ runner and combined report free of repeated suite-specific constants.
   tasks span Go, Python, Rust, JavaScript, TypeScript, Java, C# and C. Each
   exact preimage revision is indexed separately. Original `positive_units`
   remain in `data/quarry20.json`; file metrics project their unique paths.
-  The pilot uses ZG's containment rule for the function targets.
+  A result must cover all lines of the target function in the same file.
 - **DuRetrieval / Chinese web search dev:** ten original Chinese queries sampled
   at equal positions in the sorted dev-query IDs. All 100,001 passages in the
   pinned [C-MTEB DuRetrieval](https://huggingface.co/datasets/C-MTEB/DuRetrieval)
@@ -152,10 +152,11 @@ first-hit rank is the position completing its earliest group, and multiple
 complete alternatives still earn one target's credit.
 
 Each Gold span must be fully contained in one result from the same file.
-The runner aligns full MCP results to the verified source because the
-text header gives line numbers without columns. This distinguishes different
-chunks on the same line. Scores use the resulting byte coordinates. An
-ambiguous range remains unknown when it could affect a metric. Repeating a
+Quarry and SWE-QA20 compare inclusive start and end lines. A result that
+starts after a declaration prefix on the same line still covers that line.
+BEIR and DuRetrieval align full MCP results to the verified source and use
+UTF-8 byte coordinates to distinguish different chunks on the same line.
+A missing or ambiguous range remains unknown when it could affect a metric. Repeating a
 target does not add credit. Partial pieces of one span cannot be combined
 across results; separate spans in an evidence group can. See the
 [matching rules](../../docs/benchmark-gold-authoring-and-matching.md) for
@@ -164,8 +165,9 @@ ranking, aggregation and missing evidence.
 Pilot report schema 3 binds the Gold and scoring rules and saves per-call
 source coordinates. Comparisons recheck both sides with the same Gold and rules.
 BEIR Gold schema 2 stores alternative groups and individual sentence spans.
-Pilot scoring version 2 recognizes complete groups; recalculate both versions
-under these rules rather than comparing them with earlier scores.
+BEIR and DuRetrieval retain scoring v2. Quarry scoring v3 replaces byte
+containment with line containment. Rescore both candidates from saved line
+ranges before comparing them. Keep prior scores under their original rules.
 Historical schema 2 reports retain their File metrics. To add Entity metrics to
 an older run, use its saved full responses and pinned source to verify the
 ranges, or rerun both versions. Record which method produced the scores.

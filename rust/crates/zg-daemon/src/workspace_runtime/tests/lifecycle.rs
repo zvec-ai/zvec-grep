@@ -358,7 +358,8 @@ async fn retiring_one_workspace_preserves_shared_engine_models_and_persisted_ind
                     embedding: Some(EmbeddingModelSpec {
                         reference: "qwen/text-embedding-v4".into(),
                         revision: None,
-                        cache_dir: None,
+                        // Per-workspace artifact paths must not split the shared Qwen client.
+                        cache_dir: Some(root.join("model-cache")),
                         endpoint: None,
                         device: zg_engine::api::index::options::Device::Cpu,
                     }),

@@ -59,7 +59,7 @@ fn write_fixture(
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
-        embeddings: vec![schema.clone()],
+        indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
         fts: fts.clone(),
     })
     .expect("store");
@@ -158,8 +158,15 @@ fn write_fixture(
         1,
         None,
         IndexState::Enabled(Box::new(
-            IndexDescriptor::new(fts, BTreeMap::new(), BTreeMap::new(), schema, false)
-                .expect("descriptor"),
+            IndexDescriptor::new(
+                fts,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                schema,
+                false,
+                crate::domain::ImageIndexing::Auto,
+            )
+            .expect("descriptor"),
         )),
     )
     .expect("workspace");
@@ -764,7 +771,7 @@ async fn pdf_rg_borrows_published_writer_and_excludes_failed_files() {
     let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
-        embeddings: vec![descriptor.default_embedding_model().clone()],
+        indexes: descriptor.content_indexes(),
         fts: descriptor.fts(),
     })
     .expect("store");
