@@ -13,30 +13,14 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub(crate) enum PdfExtractionError {
+    PasswordRequired,
+    UnsupportedSecurityHandler,
     Document(EngineError),
     Runtime(EngineError),
 }
 impl From<EngineError> for PdfExtractionError {
     fn from(e: EngineError) -> Self {
         Self::Document(e)
-    }
-}
-impl PdfExtractionError {
-    pub(crate) fn should_abort(&self) -> bool {
-        match self {
-            Self::Document(e) | Self::Runtime(e) => e.code() == EngineError::CANCELLED,
-        }
-    }
-    pub(crate) fn disables_pdf(&self) -> bool {
-        match self {
-            Self::Runtime(_) => !self.should_abort(),
-            Self::Document(_) => false,
-        }
-    }
-    pub(crate) fn into_engine_error(self) -> EngineError {
-        match self {
-            Self::Document(e) | Self::Runtime(e) => e,
-        }
     }
 }
 

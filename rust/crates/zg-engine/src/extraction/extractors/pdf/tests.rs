@@ -16,13 +16,10 @@ async fn pdf_conversion_honors_cancellation_before_native_work() {
             None,
         )
         .await;
-    assert_eq!(
-        result
-            .expect_err("expected failure")
-            .into_engine_error()
-            .code(),
-        EngineError::CANCELLED
-    );
+    assert!(matches!(
+        result,
+        Err(PdfExtractionError::Document(error)) if error.code() == EngineError::CANCELLED
+    ));
     assert_eq!(models.snapshot().cached_runtimes, 0);
 }
 
@@ -39,12 +36,10 @@ async fn pdf_corruption_does_not_download_or_load_models() {
             None,
         )
         .await;
-    let error = result.expect_err("expected failure");
-    assert!(!error.should_abort());
-    assert_eq!(
-        error.into_engine_error().code(),
-        EngineError::INVALID_ARGUMENT
-    );
+    assert!(matches!(
+        result,
+        Err(PdfExtractionError::Document(error)) if error.code() == EngineError::INVALID_ARGUMENT
+    ));
     assert_eq!(models.snapshot().cached_runtimes, 0);
 }
 
