@@ -10,7 +10,6 @@ const gold = (path) =>
   JSON.parse(readFileSync(new URL("../" + path, import.meta.url)));
 const qa = gold("gold/qa-pairs-v1.json").tasks;
 const du = (await loadPilot("duretrieval", { embedding: "local" })).gold;
-const aacr = (await loadPilot("aacr")).gold;
 const response = (...targets) => ({
   items: targets.map((t, i) => ({
     rank: i + 1,
@@ -93,20 +92,6 @@ test("the Pandas factory does not demonstrate coordinate-transform materializati
   assert.equal(result.support_recall_at_10, 0.5);
 });
 
-test("Q07 separates the column order from the three creation steps at native ranks", () => {
-  const pair = pilotQaTargets(aacr.tasks.Q07);
-  const [direct, bridge] = pair.entity_targets;
-  const calls = repeats(...Array(10).fill(bridge), direct);
-  const result = reviewedEvidence(calls, "Q07", pair);
-  assert.equal(result.direct_recall_at_10, 0);
-  assert.equal(result.support_recall_at_10, 1 / 3);
-  assert.equal(result.direct_groups[0][0].id, "Q07/column-groups");
-  assert.equal(
-    reviewedEvidence(calls, "Q05", pilotQaTargets(aacr.tasks.Q05)),
-    undefined,
-  );
-});
-
 test("DuRetrieval counts near-duplicate answers once and keeps the added answer traceable", () => {
   const id = "e8221a1951cf82d67fa29bbd4ac9b367";
   const pair = pilotQaTargets(du.tasks[id]);
@@ -132,11 +117,13 @@ test("a Casio-only passage cannot satisfy the comparison or get credit from line
   const id = "b6c7f92a161053116e216da1e53f9be8";
   const pair = pilotQaTargets(du.tasks[id]);
   const support = pair.entity_targets.find((t) => t.id.startsWith("ee6740"));
-  const calls = repeats(support);
+  const direct = pair.entity_targets.find((t) => t !== support);
+  // A direct answer at rank 11 cannot earn credit at 10.
+  const calls = repeats(...Array(10).fill(support), direct);
   const score = () => reviewedEvidence(calls, id, pair);
   assert.equal(score().direct_recall_at_10, 0);
   assert.equal(score().support_recall_at_10, 1);
-  calls[0].items[0].source_bytes.start_byte++;
+  for (const item of calls[0].items) item.source_bytes.start_byte++;
   assert.equal(score().support_recall_at_10, 4 / 5);
   calls[1].status = "failed";
   assert.equal(score().support_recall_at_10, null);

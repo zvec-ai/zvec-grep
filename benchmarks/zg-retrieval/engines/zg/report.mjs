@@ -701,11 +701,7 @@ export async function aggregate(directory, { expectedTasks } = {}) {
     }
     // Only the fifth raw response hash survives in each report row.
     report.responses_sha256 = stageResponseHash(observations);
-    report.gold_stages = await writeGoldStages(
-      directory,
-      calls,
-      report.qa_gold,
-    );
+    report.gold_stages = await writeGoldStages(directory, calls, report);
   }
   await writeFile(
     join(directory, "scores.jsonl"),

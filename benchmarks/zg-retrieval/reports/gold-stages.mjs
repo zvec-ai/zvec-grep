@@ -51,19 +51,24 @@ export function validateGoldStageSummary(summary, report) {
     2,
     "Unsupported Gold stage summary; rebuild from per-call evidence",
   );
-  // Earlier reports had no Gold identity in their stage data. Schema 4
-  // pilots can change evidence ranges without changing the target ID.
-  const checkResponses =
-    report &&
-    (report.schema_version === 4 ||
-      report.responses_sha256 !== undefined ||
-      summary.responses_sha256 !== undefined ||
-      report.gold_stages?.responses_sha256 !== undefined);
+  assert.ok(report.qa_scoring, "Missing report scoring rules");
+  assert.deepEqual(
+    summary.qa_scoring,
+    report.qa_scoring,
+    "Missing or mismatched stage scoring rules",
+  );
+  assert.match(
+    summary.calls_sha256,
+    /^[a-f0-9]{64}$/,
+    "Missing stage call hash",
+  );
+  // Earlier summaries bound the scoring rules and calls but not the Gold
+  // or raw responses. Schema 4 pilots always require both identities.
   if (
-    checkResponses ||
-    (report &&
-      (summary.qa_gold !== undefined ||
-        report.gold_stages?.qa_gold !== undefined))
+    report.schema_version === 4 ||
+    report.responses_sha256 !== undefined ||
+    summary.qa_gold !== undefined ||
+    summary.responses_sha256 !== undefined
   ) {
     assert.ok(report.qa_gold, "Missing report Gold identity");
     assert.deepEqual(
@@ -71,8 +76,6 @@ export function validateGoldStageSummary(summary, report) {
       report.qa_gold,
       "Stage Gold identity missing or different from the report",
     );
-  }
-  if (checkResponses) {
     const expected = reportResponseHash(report);
     assert.match(expected, /^[a-f0-9]{64}$/, "Missing report response hashes");
     assert.ok(
@@ -134,16 +137,19 @@ export function validateGoldStageSummary(summary, report) {
   };
 }
 
-export function goldStageSummary(calls, qaGold) {
+export function goldStageSummary(calls, report) {
   return {
     ...summarizeGoldStages(calls),
-    qa_gold: qaGold,
+    qa_scoring: report.qa_scoring,
+    qa_gold: report.qa_gold,
     responses_sha256: stageResponseHash(calls),
+    // Different per-task traces can produce the same aggregate counts.
+    calls_sha256: objectHash(calls),
   };
 }
 
-export async function writeGoldStages(directory, calls, qaGold) {
-  const summary = goldStageSummary(calls, qaGold);
+export async function writeGoldStages(directory, calls, report) {
+  const summary = goldStageSummary(calls, report);
   await writeJson(join(directory, "gold-stages.json"), { summary, calls });
   return summary;
 }
@@ -174,7 +180,7 @@ export function goldStagesMarkdown(report) {
       "",
       "### Gold coverage by retrieval stage",
       "",
-      "N/A — The stage summary is invalid or belongs to different Gold or responses.",
+      "N/A — The stage summary is invalid or belongs to different scoring rules, Gold or responses.",
       "",
     ];
   }

@@ -2,12 +2,14 @@ mod adapter;
 mod csharp_preprocessor;
 pub(in crate::extraction) mod graph;
 mod outline;
+mod rust_modules;
 
 pub(crate) use outline::code_outline;
+pub(crate) use rust_modules::rust_file_modules;
 
 use tree_sitter::{Language, Node, Parser};
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
     EngineError,
@@ -19,7 +21,7 @@ use crate::{
 };
 
 use self::adapter::{
-    LanguageAdapter, ObjectLiteral, declares_type, named_children, php_declaration,
+    LanguageAdapter, ObjectLiteral, declares_type, kotlin, named_children, php_declaration,
     resolve_adapter, text,
 };
 use self::graph::{
@@ -29,8 +31,8 @@ use self::graph::{
 };
 use super::plain_text::extract_plain_text_entities;
 use crate::extraction::{
-    ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource, chunk_options_for_metadata,
-    chunking::text_fragments,
+    ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource,
+    chunk_options_for_metadata_with_path, chunking::text_fragments,
 };
 
 const DEFAULT_CODE_CHUNK_CHARS: usize = 3_600;
@@ -46,6 +48,13 @@ const COMPONENT_CODE_FORMATS: [FileFormat; 2] = [FileFormat::Vue, FileFormat::Sv
 /// in generated code, where the alternative is an abort that takes the whole
 /// index down instead of one file's graph.
 const MAX_TREE_DEPTH: usize = 256;
+
+pub(crate) fn supports_symbol_extraction(formats: &[FileFormat]) -> bool {
+    super::is_code_source(formats)
+        && formats.iter().any(|format| {
+            COMPONENT_CODE_FORMATS.contains(format) || resolve_adapter(*format).is_some()
+        })
+}
 
 pub(super) fn extract(
     source: &TextSource,
@@ -88,7 +97,7 @@ fn extract_code(
         let fragments = extract_script_blocks(source, max_chars, overlap_chars)?;
         return if fragments.is_empty() {
             Ok(ExtractionOutput {
-                fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
+                fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
                 graph: None,
             })
         } else {
@@ -114,23 +123,6 @@ fn extract_code(
         return Ok(fallback_output(source, max_chars, overlap_chars));
     };
 
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
-        return Ok(fallback_output(source, max_chars, overlap_chars));
-    }
-    let Some(tree) = parser.parse(source.text, None) else {
-        return Ok(fallback_output(source, max_chars, overlap_chars));
-    };
-    // The scan and the walk that follow recurse once per level of this tree,
-    // and a generated file can nest deeper than the stack the pass runs on. The
-    // depth is read without recursion, before either pass starts, so a tree
-    // neither of them can bound answers as plain text in both graph settings:
-    // the file stays searchable and no abort ends the whole index.
-    if tree_depth(&tree) > MAX_TREE_DEPTH {
-        return Ok(fallback_output(source, max_chars, overlap_chars));
-    }
-    let bytes = source.text.as_bytes();
-    let mut entities = Vec::new();
     // The walk buffers containment edges and name references; the post-walk
     // partition splits them into in-file resolved edges and pending refs.
     // A workspace without graph storage gets a context that records nothing.
@@ -139,6 +131,20 @@ fn extract_code(
     } else {
         WalkContext::disabled()
     };
+    let Some((tree, input)) = parse_code(source.text, &language, code_format, &mut graph_context)
+    else {
+        return Ok(fallback_output(source, max_chars, overlap_chars));
+    };
+    let bytes = input.as_ref();
+    // The scan and the walk that follow recurse once per level of this tree,
+    // and a generated file can nest deeper than the stack the pass runs on. The
+    // depth is read without recursion, before either pass starts, so a tree
+    // neither of them can bound answers as plain text in both graph settings:
+    // the file stays searchable and no abort ends the whole index.
+    if tree_depth(&tree) > MAX_TREE_DEPTH {
+        return Ok(fallback_output(source, max_chars, overlap_chars));
+    }
+    let mut entities = Vec::new();
     // Factory return types register before the entity walk so a bare-call
     // initializer binds its factory even when the factory is spelled after
     // the caller in this file. The scans below only feed the graph, so a walk
@@ -155,10 +161,17 @@ fn extract_code(
             code_format,
         ));
     }
-    if code_format == FileFormat::CSharp {
-        add_csharp_entry(
+    if code_format == FileFormat::CSharp
+        || (code_format == FileFormat::Kotlin
+            && source
+                .relative_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("kts")))
+    {
+        add_script_entry(
             tree.root_node(),
             adapter,
+            code_format,
             bytes,
             &mut entities,
             &mut graph_context,
@@ -188,6 +201,64 @@ fn extract_code(
         code_format,
         (max_chars, overlap_chars),
     ))
+}
+
+fn parse_code<'a>(
+    source: &'a str,
+    language: &Language,
+    format: FileFormat,
+    context: &mut WalkContext,
+) -> Option<(tree_sitter::Tree, Cow<'a, [u8]>)> {
+    let mut parser = Parser::new();
+    parser.set_language(language).ok()?;
+    let tree = parser.parse(source, None)?;
+    if format == FileFormat::Cpp
+        && tree.root_node().has_error()
+        && let Some((input, offsets)) = cpp_shared_body_input(source)
+        && let Some(recovered) = parser.parse(&input, None)
+        && !recovered.root_node().has_error()
+    {
+        context.cpp_shared_bodies = offsets;
+        return Some((recovered, Cow::Owned(input)));
+    }
+    Some((tree, Cow::Borrowed(source.as_bytes())))
+}
+
+// Two alternative signatures sharing one body can flatten the entire class
+// into an ERROR node. Give the first a temporary empty body in the #else
+// line. The walk maps it back to the real body without moving any offsets.
+fn cpp_shared_body_input(source: &str) -> Option<(Vec<u8>, Vec<usize>)> {
+    let mut input = None;
+    let mut bodies = Vec::new();
+    let signature = |s: &str| s.contains('(') && s.contains(')') && !s.contains([';', '{', '}']);
+    for offsets in line_byte_offsets(source).windows(6) {
+        let line = |i: usize| source[offsets[i]..offsets[i + 1]].trim();
+        if line(2) != "#else"
+            || line(4) != "#endif"
+            || !line(0).starts_with("#if")
+            || !source[offsets[5]..].trim_start().starts_with('{')
+            || !signature(line(1))
+            || !signature(line(3))
+        {
+            continue;
+        }
+        let bytes = input.get_or_insert_with(|| source.as_bytes().to_vec());
+        for i in [0, 2, 4] {
+            bytes[offsets[i]..offsets[i + 1] - 1].fill(b' ');
+        }
+        bytes[offsets[2]..offsets[2] + 2].copy_from_slice(b"{}");
+        bodies.push(offsets[2]);
+    }
+    input.map(|bytes| (bytes, bodies))
+}
+
+fn cpp_shared_body<'tree>(node: Node<'tree>, offsets: &[usize]) -> Option<Node<'tree>> {
+    if offsets.is_empty() || node.kind() != "function_definition" {
+        return None;
+    }
+    let body = node.child_by_field_name("body")?;
+    offsets.binary_search(&body.start_byte()).ok()?;
+    node.next_named_sibling()?.child_by_field_name("body")
 }
 
 /// Deepest nesting one parsed tree holds, read with a cursor rather than a
@@ -231,11 +302,19 @@ fn assemble_output(
 ) -> ExtractionOutput {
     let mut output = Vec::new();
     let mut entity_heads = Vec::with_capacity(entities.len());
+    let package = source_package(tree.root_node(), source.text.as_bytes(), code_format);
     for entity in entities {
         // Fragments are appended contiguously in walk order, so the output
         // length before each append is that entity's head fragment index.
         entity_heads.push(output.len());
-        append_entity(source, entity, max_chars, overlap_chars, &mut output);
+        append_entity(
+            source,
+            entity,
+            package.as_deref(),
+            max_chars,
+            overlap_chars,
+            &mut output,
+        );
     }
     // Anonymous retrieval chunks follow the symbols, preserving graph ordinals.
     append_code_gaps(
@@ -258,7 +337,7 @@ fn assemble_output(
             .then(|| partition_walk(graph_context, entity_heads))
             .filter(|graph| !graph.directives.is_empty());
         return ExtractionOutput {
-            fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
+            fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
             graph: partitioned,
         };
     }
@@ -281,6 +360,7 @@ fn grammar(format: FileFormat, jsx: bool) -> Option<Language> {
         FileFormat::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         FileFormat::Go => tree_sitter_go::LANGUAGE.into(),
         FileFormat::Java => tree_sitter_java::LANGUAGE.into(),
+        FileFormat::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
         FileFormat::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         FileFormat::Php => tree_sitter_php::LANGUAGE_PHP.into(),
         FileFormat::Python => tree_sitter_python::LANGUAGE.into(),
@@ -309,6 +389,24 @@ fn resolve_options(options: ChunkOptions) -> Result<(usize, usize), EngineError>
     Ok((max_chars, overlap_chars))
 }
 
+/// Reserves space for the `file:` prefix before slicing metadata-free code text.
+fn plain_code_chunk_options(
+    source: &TextSource,
+    max_chars: usize,
+    overlap_chars: usize,
+) -> (usize, usize) {
+    chunk_options_for_metadata_with_path(max_chars, overlap_chars, None, Some(source.relative_path))
+}
+
+fn extract_plain_code_entities(
+    source: &TextSource,
+    max_chars: usize,
+    overlap_chars: usize,
+) -> Vec<ExtractedEntity> {
+    let (content_max, content_overlap) = plain_code_chunk_options(source, max_chars, overlap_chars);
+    extract_plain_text_entities(source.text, content_max, content_overlap)
+}
+
 /// What a file no adapter parses still yields: its text, chunked, and no
 /// graph. Nothing was walked, so there are no edges to partition.
 fn fallback_output(
@@ -317,7 +415,7 @@ fn fallback_output(
     overlap_chars: usize,
 ) -> ExtractionOutput {
     ExtractionOutput {
-        fragments: extract_plain_text_entities(source.text, max_chars, overlap_chars),
+        fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
         graph: None,
     }
 }
@@ -341,16 +439,13 @@ struct CodeEntity<'tree> {
     documentation: Option<String>,
     arity: Option<usize>,
     is_exported: bool,
-    /// Drives the language-specific scope separator; queries spell Java
+    /// Drives the language-specific scope separator; queries spell Java and Kotlin
     /// scopes with dots (`CallHierarchy.Base::bar`) and the rest with `::`.
     format: FileFormat,
     /// Pure declaration without a body (C/C++ prototypes); definitions
     /// shadow them in name-based binding.
     is_declaration: bool,
     is_conditional: bool,
-    /// The Java `package` this source declares, empty for the default package;
-    /// `None` for every other language.
-    package: Option<String>,
     /// Whether a C/C++ declaration has internal linkage (unnamed namespace or
     /// file-scope `static`), so only its own file can address it by name.
     has_internal_linkage: bool,
@@ -429,7 +524,9 @@ fn walk_entity_node<'tree>(
         // must not bind to a bodyless prototype when a definition exists
         // anywhere in the workspace, and the resolver's name index applies that
         // preference globally.
-        if !adapter.is_declaration(entity, source) {
+        // Kotlin package members and explicit imports compete even with a
+        // same-file declaration. Only the resolver sees the full candidate set.
+        if format != FileFormat::Kotlin && !adapter.is_declaration(entity, source) {
             graph_context.register_symbol(name.as_deref(), entity_index);
             graph_context.register_scoped_symbol(name.as_deref(), entity_index);
             // A module puts the items it declares in bare scope for every body
@@ -565,7 +662,7 @@ fn walk_entity_node<'tree>(
         }
         out.push(CodeEntity {
             node: entity,
-            end_node: entity,
+            end_node: cpp_shared_body(entity, &graph_context.cpp_shared_bodies).unwrap_or(entity),
             language: adapter.language(),
             name,
             symbol_type,
@@ -577,7 +674,6 @@ fn walk_entity_node<'tree>(
             format,
             is_declaration: adapter.is_declaration(entity, source),
             is_conditional,
-            package: java_package(entity, source, format),
             has_internal_linkage: collecting && adapter.has_internal_linkage(entity, source),
             declares_type: collecting && declares_type(entity),
             alias_of,
@@ -611,22 +707,12 @@ fn walk_entity_node<'tree>(
         } else {
             None
         };
-        scan_call_edges(
-            entity.node,
-            entity_index,
-            source,
-            format,
-            graph_context,
-            boundary,
-        );
-        scan_binding_declarations(
-            entity.node,
-            entity_index,
-            source,
-            format,
-            graph_context,
-            boundary,
-        );
+        // Both alternative C++ methods own the calls in the shared body.
+        let shared = (entity.end_node != entity.node).then_some(entity.end_node);
+        for part in std::iter::once(entity.node).chain(shared) {
+            scan_call_edges(part, entity_index, source, format, graph_context, boundary);
+            scan_binding_declarations(part, entity_index, source, format, graph_context, boundary);
+        }
         collect_inheritance_edges(entity.node, source, format, entity_index, graph_context);
     }
     // Synthetic members have no separate declaration walk. Descend their
@@ -740,9 +826,25 @@ fn csharp_top_level_statement(node: Node<'_>) -> bool {
         })
 }
 
-fn add_csharp_entry<'tree>(
+fn script_statement(node: Node<'_>, format: FileFormat, adapter: &LanguageAdapter) -> bool {
+    if format == FileFormat::CSharp {
+        return csharp_top_level_statement(node);
+    }
+    node.parent()
+        .is_some_and(|parent| parent.kind() == "source_file")
+        && !node.is_extra()
+        && !node.is_error()
+        && !adapter.is_entity(node)
+        && !matches!(
+            node.kind(),
+            "shebang" | "file_annotation" | "package_header" | "import"
+        )
+}
+
+fn add_script_entry<'tree>(
     root: Node<'tree>,
     adapter: &LanguageAdapter,
+    format: FileFormat,
     source: &[u8],
     out: &mut Vec<CodeEntity<'tree>>,
     context: &mut WalkContext,
@@ -751,10 +853,12 @@ fn add_csharp_entry<'tree>(
     let mut statements = Vec::new();
     while let Some(node) = pending.pop() {
         for child in named_children(node) {
-            if csharp_preprocessor::activity(child, source) == Some(false) {
+            if format == FileFormat::CSharp
+                && csharp_preprocessor::activity(child, source) == Some(false)
+            {
                 continue;
             }
-            if csharp_top_level_statement(child) {
+            if script_statement(child, format, adapter) {
                 statements.push(child);
             } else if matches!(child.kind(), "preproc_if" | "preproc_else" | "preproc_elif") {
                 pending.push(child);
@@ -766,7 +870,7 @@ fn add_csharp_entry<'tree>(
         return;
     };
     let owner = context.next_entity_index();
-    context.csharp_entry = Some(owner);
+    context.script_entry = Some(owner);
     context.register_function_scope(owner);
     out.push(CodeEntity {
         node: first,
@@ -779,10 +883,9 @@ fn add_csharp_entry<'tree>(
         documentation: None,
         arity: Some(0),
         is_exported: false,
-        format: FileFormat::CSharp,
+        format,
         is_declaration: false,
         is_conditional: false,
-        package: None,
         has_internal_linkage: true,
         declares_type: false,
         alias_of: None,
@@ -879,8 +982,8 @@ fn walk_code_node_inner<'tree>(
         let is_scope = adapter.is_scope(child);
         let is_entity = adapter.is_entity(child);
         let entry = graph_context
-            .csharp_entry
-            .filter(|_| csharp_top_level_statement(child));
+            .script_entry
+            .filter(|_| script_statement(child, format, adapter));
         let saved_breadcrumb = entry.map(|owner| {
             graph_context.push_scope(owner);
             std::mem::replace(
@@ -1024,13 +1127,18 @@ fn walk_code_node_inner<'tree>(
 fn append_entity(
     source: &TextSource,
     entity: &CodeEntity<'_>,
+    package: Option<&str>,
     max_chars: usize,
     overlap_chars: usize,
     output: &mut Vec<ExtractedEntity>,
 ) {
-    let metadata = code_entity_metadata(entity);
-    let (content_max, content_overlap) =
-        chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
+    let metadata = code_entity_metadata(entity, source.text, package);
+    let (content_max, content_overlap) = chunk_options_for_metadata_with_path(
+        max_chars,
+        overlap_chars,
+        Some(&metadata),
+        Some(source.relative_path),
+    );
     let range = TextRange::from_coordinates(
         entity.node.start_byte(),
         entity.end_node.end_byte(),
@@ -1056,7 +1164,7 @@ fn append_entity(
     });
 }
 
-// PHP and C# retain all code outside declarations. JS/TS also needs the bodies of
+// PHP, Kotlin and C# retain all code outside declarations. JS/TS also needs the bodies of
 // callbacks with no symbol owner: excluding their local variables must not
 // remove their contents from retrieval. C/C++ keeps the text no entity bounded
 // — a file whose only entity owns a call still has to answer for the constants,
@@ -1077,6 +1185,7 @@ fn append_code_gaps(
                 | FileFormat::Cpp
                 | FileFormat::CSharp
                 | FileFormat::JavaScript
+                | FileFormat::Kotlin
                 | FileFormat::Php
                 | FileFormat::TypeScript
         )
@@ -1097,7 +1206,11 @@ fn append_code_gaps(
             };
             let mut sibling = declaration.prev_named_sibling();
             let mut run: Option<(usize, usize)> = None;
-            while let Some(comment) = sibling.filter(|node| node.kind() == "comment") {
+            while let Some(comment) = sibling.filter(|node| {
+                node.kind() == "comment"
+                    || (format == FileFormat::Kotlin
+                        && matches!(node.kind(), "line_comment" | "block_comment"))
+            }) {
                 run = Some((
                     comment.start_byte(),
                     run.map_or(comment.end_byte(), |run| run.1),
@@ -1120,7 +1233,7 @@ fn append_code_gaps(
 
     // A JS/TS gap is a statement of a body no entity owns; only callbacks
     // carry contents worth searching, and indexing the rest would duplicate
-    // the statements between declarations. C/C++, C# and PHP gaps are the whole
+    // the statements between declarations. C/C++, C#, Kotlin and PHP gaps are the whole
     // uncovered text, so they are taken as they are.
     if matches!(format, FileFormat::JavaScript | FileFormat::TypeScript) {
         let mut callbacks = Vec::new();
@@ -1140,6 +1253,7 @@ fn append_code_gaps(
         return;
     }
 
+    let (gap_max, gap_overlap) = plain_code_chunk_options(source, max_chars, overlap_chars);
     let line_offsets = line_byte_offsets(source.text);
     for (start, end) in gaps {
         let gap = &source.text[start..end];
@@ -1148,7 +1262,7 @@ fn append_code_gaps(
             continue;
         }
         let text_start = start + (gap.len() - gap.trim_start().len());
-        let chunks = extract_plain_text_entities(text, max_chars, overlap_chars);
+        let chunks = extract_plain_text_entities(text, gap_max, gap_overlap);
         let remapped = remap_script_block_entities(source, chunks, &line_offsets, text_start);
         output.extend(remapped);
     }
@@ -1190,12 +1304,16 @@ fn has_searchable_text(text: &str) -> bool {
         .any(char::is_alphanumeric)
 }
 
-fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
-    // Java scopes join with dots — `CallHierarchy.Base::bar` is the language's
+fn code_entity_metadata(
+    entity: &CodeEntity<'_>,
+    source: &str,
+    package: Option<&str>,
+) -> EntityMetadata {
+    // Java and Kotlin scopes join with dots — `CallHierarchy.Base::bar` is the language's
     // own qualified-member spelling, and relationship queries split the symbol
     // at the last `::` expecting exactly that scope spelling.
     let scope_separator = match entity.format {
-        FileFormat::Java => ".",
+        FileFormat::Java | FileFormat::Kotlin => ".",
         _ => "::",
     };
     EntityMetadata::Code(CodeMetadata {
@@ -1204,13 +1322,18 @@ fn code_entity_metadata(entity: &CodeEntity<'_>) -> EntityMetadata {
         scope: (!entity.breadcrumb.is_empty()).then(|| entity.breadcrumb.join(scope_separator)),
         signature: entity.signature.clone(),
         documentation: entity.documentation.clone(),
-        visibility: None,
+        visibility: (entity.format == FileFormat::Kotlin
+            && entity.name.as_deref() != Some("<top-level>"))
+        .then(|| kotlin::visibility(entity.node)),
         language: Some(entity.language),
         arity: entity.arity,
         is_exported: entity.is_exported,
         is_declaration: entity.is_declaration,
         is_conditional: entity.is_conditional,
-        package: entity.package.clone(),
+        has_rust_path_override: entity.format == FileFormat::Rust
+            && entity.node.kind() == "mod_item"
+            && rust_modules::has_path_override(entity.node, source),
+        package: package.map(str::to_owned),
         has_internal_linkage: entity.has_internal_linkage,
         declares_type: entity.declares_type,
         alias_of: entity.alias_of.clone(),
@@ -1283,7 +1406,7 @@ fn scan_export_aliases(
     aliases
 }
 
-/// The `package` a Java source declares, read from the declaration at the root
+/// The `package` a Java or Kotlin source declares, read once at the root
 /// of its syntax tree: `Some("")` when the file declares none (the default
 /// package), `None` for languages without the declaration. A Java symbol's
 /// name does not carry the package, so this is the only evidence that
@@ -1293,13 +1416,15 @@ fn scan_export_aliases(
 /// from the source: comments and linebreaks between the segments are extras
 /// the grammar allows (`package com /* note */ . acme;`), and they would
 /// otherwise become part of the package this file is known by.
-fn java_package(node: Node<'_>, source: &[u8], format: FileFormat) -> Option<String> {
+fn source_package(root: Node<'_>, source: &[u8], format: FileFormat) -> Option<String> {
+    if format == FileFormat::Kotlin {
+        let package = kotlin::child(root, "package_header")
+            .and_then(|header| kotlin::child(header, "qualified_identifier"))
+            .map(|path| kotlin::dotted(path, source));
+        return Some(package.unwrap_or_default());
+    }
     if format != FileFormat::Java {
         return None;
-    }
-    let mut root = node;
-    while let Some(parent) = root.parent() {
-        root = parent;
     }
     let declared = named_children(root)
         .into_iter()

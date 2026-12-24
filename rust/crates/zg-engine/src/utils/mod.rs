@@ -4,6 +4,7 @@ pub(crate) mod base64_bytes;
 mod encoding;
 mod filesystem;
 mod hash;
+pub(crate) mod image;
 mod text;
 
 // Encoding.
@@ -31,6 +32,7 @@ pub(crate) use text::byte_offset_at_utf16_floor;
 pub(crate) use text::collapse_whitespace;
 pub(crate) use text::line_byte_offsets;
 pub(crate) use text::map_text_range;
+pub(crate) use text::replace_nul_with_space;
 pub(crate) use text::slice_text;
 pub(crate) use text::take_utf16;
 pub(crate) use text::text_range_from_offsets;

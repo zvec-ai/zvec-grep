@@ -7,13 +7,14 @@ use crate::{
     EngineError,
     api::{
         context::{ContextOptions, ContextResult},
+        definitions::{DefinitionOptions, DefinitionResult},
         index::{IndexOptions, IndexResult},
         info::{DropResult, InfoOptions, InfoResult},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
     models::ModelRuntimeManager,
     pipelines::{
-        direct_search::DirectSearchService, indexed_search,
+        definitions, direct_search::DirectSearchService, indexed_search,
         indexing::service::WorkspaceIndexService, relationships,
     },
     storage::read_session::ReadSessionCache,
@@ -57,21 +58,7 @@ impl EngineService {
     pub(crate) async fn context(
         &self,
         options: ContextOptions,
-    ) -> Result<ContextResult, EngineError> {
-        self.context_with_refresh(options, false).await
-    }
-
-    pub(crate) async fn context_after_refresh(
-        &self,
-        options: ContextOptions,
-    ) -> Result<ContextResult, EngineError> {
-        self.context_with_refresh(options, true).await
-    }
-
-    async fn context_with_refresh(
-        &self,
-        options: ContextOptions,
-        refresh_completed: bool,
+        prepared: Option<indexed_search::context::NormalizedContextRequest>,
     ) -> Result<ContextResult, EngineError> {
         self.ensure_open()?;
         options.validate_file_selection()?;
@@ -84,10 +71,24 @@ impl EngineService {
                 &self.models,
                 &options,
                 cache.as_ref(),
-                refresh_completed,
+                prepared,
             )
             .await
         }
+    }
+
+    pub(crate) async fn find_definition(
+        &self,
+        options: DefinitionOptions,
+    ) -> Result<DefinitionResult, EngineError> {
+        self.ensure_open()?;
+        definitions::service::find_definition(
+            &self.indexing,
+            self.direct_search.pattern(),
+            &options,
+            self.read_session_cache().as_ref(),
+        )
+        .await
     }
 
     pub(crate) async fn relationships(

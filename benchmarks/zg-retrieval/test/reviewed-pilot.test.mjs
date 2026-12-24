@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildCombined } from "../expansion/combined.mjs";
 import { loadPilot, targetsForTask } from "../expansion/datasets.mjs";
-import { PILOT_PROTOCOL, PILOT_QA_SCORING } from "../expansion/config.mjs";
+import {
+  LEGACY_PILOT_QA_SCORING,
+  PILOT_PROTOCOL,
+  PILOT_QA_SCORING,
+} from "../expansion/config.mjs";
 import { summarizePilotEntity } from "../expansion/gold.mjs";
 import {
   additionalPilotScores,
@@ -36,9 +40,9 @@ async function fixture(name, reviewedGoldId) {
           ]
         : [];
       if (name === "quarry" && task === lock.tasks[0] && mode === "hybrid") {
-        // A basename only hits the legacy File scorer. Unverified bytes at
+        // A basename only hits the legacy File scorer. Missing line numbers at
         // rank two leave Entity Recall@10 unknown while Hit@1 is known.
-        const { path, start_line, end_line } = entry.targets[0];
+        const { path } = entry.targets[0];
         items.push(
           {
             rank: 1,
@@ -49,8 +53,7 @@ async function fixture(name, reviewedGoldId) {
           {
             rank: 2,
             path,
-            range: { kind: "text", start_line, end_line },
-            range_unverified_reason: "full_entity_range_unverified",
+            range: { kind: "file" },
             matched_by: null,
           },
         );
@@ -79,7 +82,7 @@ async function fixture(name, reviewedGoldId) {
           includeFileRecall: true,
           exactPaths: true,
         }),
-        qa_quality_mean: summarizePilotEntity(calls, entry),
+        qa_quality_mean: summarizePilotEntity(calls, entry, name),
         ...additionalPilotScores(pilot, task, calls),
       };
     }),
@@ -91,7 +94,7 @@ async function fixture(name, reviewedGoldId) {
     preview: "full",
     qa_gold: gold.identity,
     original_qa_gold: gold.originalIdentity,
-    qa_scoring: PILOT_QA_SCORING,
+    qa_scoring: PILOT_QA_SCORING[name],
     suite: lock.suite,
     model: pilot.model,
     candidate_commit: candidateCommit,
@@ -102,6 +105,17 @@ async function fixture(name, reviewedGoldId) {
     breakdown: summarizePilotBreakdown(pilot, rows),
   };
 }
+
+test("schema 3 and 4 keep distinct File rules even with identical BEIR Gold", async () => {
+  const report = await fixture("beir");
+  const check = async () =>
+    (await buildCombined({ beir: report, candidateCommit })).pilots.beir;
+  assert.equal((await check()).status, "success");
+  report.schema_version = 3;
+  assert.match((await check()).error, /scoring rules changed/);
+  report.qa_scoring = LEGACY_PILOT_QA_SCORING.beir;
+  assert.equal((await check()).status, "success");
+});
 
 test("Quarry v2 reports retain their original scoring and cannot be relabeled as v3", async () => {
   const report = await fixture("quarry", "quarry20-entity-v2");

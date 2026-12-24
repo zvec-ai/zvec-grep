@@ -5,15 +5,184 @@ mod projection;
 pub use options::ContextOptions;
 pub use result::ContextResult;
 
+/// A normalized query retained while a resident coordinator refreshes its index.
+/// The original options and normalized input stay together until execution.
+pub struct PreparedContext {
+    pub(crate) options: ContextOptions,
+    pub(crate) request: crate::pipelines::indexed_search::context::NormalizedContextRequest,
+}
+
+impl PreparedContext {
+    #[must_use]
+    pub fn options(&self) -> &ContextOptions {
+        &self.options
+    }
+
+    /// Check the published collections after earlier writers finish and before
+    /// scheduling a refresh that might send workspace contents.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable collection or incompatible input.
+    pub fn validate_refresh_targets(
+        &self,
+        info: &crate::api::info::InfoResult,
+    ) -> crate::EngineResult<()> {
+        if !self.options.target_kinds.is_empty() || self.options.query_image.is_some() {
+            crate::pipelines::indexed_search::service::validate_existing_targets(
+                &info.root,
+                &crate::domain::WorkspaceLayout::at(info.home.clone())?,
+                &self.options,
+                self.request.input(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 pub mod stage_trace;
 
 /// Options accepted by [`crate::ZvecGrep::context`].
 pub mod options {
-    pub use crate::domain::{FileCategory, FileFormat, GlobRule, SymbolType};
+    pub use crate::domain::{CollectionKind, FileCategory, FileFormat, GlobRule, SymbolType};
 
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use serde::{Deserialize, Serialize};
+
+    /// An encoded image supplied independently of the workspace being searched.
+    #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum QueryImage {
+        /// A file on the engine host. Clients resolve paths before forwarding requests.
+        Path { path: PathBuf },
+        /// Encoded PNG, JPEG or static WebP. The wire representation uses base64.
+        Bytes {
+            format: FileFormat,
+            #[serde(
+                serialize_with = "crate::utils::base64_bytes::serialize",
+                deserialize_with = "deserialize_image_bytes"
+            )]
+            data: Vec<u8>,
+        },
+    }
+
+    impl std::fmt::Debug for QueryImage {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Path { path } => f.debug_struct("Path").field("path", path).finish(),
+                Self::Bytes { format, data } => f
+                    .debug_struct("Bytes")
+                    .field("format", format)
+                    .field("size", &data.len())
+                    .finish(),
+            }
+        }
+    }
+
+    impl QueryImage {
+        /// Maximum size of an encoded image supplied to a search.
+        pub const MAX_BYTES: u64 = crate::extraction::image::MAX_IMAGE_BYTES;
+
+        fn snapshot(file: std::fs::File) -> crate::EngineResult<Self> {
+            let data = crate::extraction::image::read_image_bytes(file)?;
+            let format = crate::extraction::image::detected_format(&data)?;
+            Ok(Self::Bytes { format, data })
+        }
+    }
+
+    // Resolve in-workspace symlinks first, then don't follow any replacements
+    // while opening the checked path. NONBLOCK prevents a FIFO from hanging us.
+    #[cfg(unix)]
+    fn open_workspace_image(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, open, openat};
+
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let mut file = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+        for name in relative {
+            file = openat(&file, name, flags, Mode::empty())?;
+        }
+        Ok(file.into())
+    }
+
+    #[cfg(windows)]
+    fn open_workspace_image(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+
+        // Hold each directory without FILE_SHARE_DELETE until its child is open.
+        let mut path = root.to_path_buf();
+        let mut parents = Vec::new();
+        let mut open = std::fs::File::options();
+        open.read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        let mut names = relative.iter();
+        loop {
+            let file = open.open(&path)?;
+            check_image_handle(&file)?;
+            let Some(name) = names.next() else {
+                return Ok(file);
+            };
+            parents.push(file);
+            path.push(name);
+        }
+    }
+
+    #[cfg(windows)]
+    #[allow(
+        unsafe_code,
+        reason = "the standard library does not expose reparse tags"
+    )]
+    fn check_image_handle(file: &std::fs::File) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+            GetFileInformationByHandleEx,
+        };
+
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: the borrowed handle remains open and the output buffer
+        // matches the requested information class in size and alignment.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&raw mut info).cast(),
+                u32::try_from(size_of_val(&info)).expect("attribute tag size fits DWORD"),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && !is_image_placeholder(info.ReparseTag)
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    // Only known placeholders are safe here. Links, mount points and unknown
+    // providers must not redirect the path after the workspace root check.
+    #[cfg(windows)]
+    fn is_image_placeholder(tag: u32) -> bool {
+        use windows_sys::Win32::System::SystemServices::{
+            IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_ONEDRIVE,
+            IO_REPARSE_TAG_PROJFS,
+        };
+
+        matches!(tag, IO_REPARSE_TAG_ONEDRIVE | IO_REPARSE_TAG_PROJFS)
+            || tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
+    }
+
+    fn deserialize_image_bytes<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        crate::utils::base64_bytes::deserialize_bounded(deserializer, QueryImage::MAX_BYTES)
+    }
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct ContextRoute {
@@ -57,11 +226,19 @@ pub mod options {
     #[allow(clippy::struct_excessive_bools)]
     pub struct ContextOptions {
         pub query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub query_image: Option<QueryImage>,
         pub queries: Vec<String>,
         pub rg: bool,
+        /// Search a Git revision with managed rg. Omit to search the working tree.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub revision: Option<String>,
         pub rg_options: RgOptions,
         pub rg_paths: Vec<PathBuf>,
         pub routes: Vec<ContextRoute>,
+        /// Collections to search. An empty list selects all compatible collections.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub target_kinds: Vec<CollectionKind>,
         pub fuse: bool,
         /// Workspace root. `None` uses the process working directory.
         pub root: Option<PathBuf>,
@@ -95,20 +272,22 @@ pub mod options {
         /// Maximum time to wait for workspace admission, in milliseconds (default: 30 seconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub lock_timeout_ms: Option<u64>,
+        /// Restrict remote requests to services configured by the operator. Set by MCP.
+        #[serde(skip)]
+        pub configured_endpoints_only: bool,
         /// Allows remote embedding for this operation without persisting a grant.
         #[serde(default)]
         pub allow_remote: bool,
-        /// Exact destinations approved by interactive consent for this operation.
-        /// Separate from the explicit blanket `allow_remote` option.
+        /// Destinations approved for the query input. Also applies to refreshes unless scoped below.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub authorized_remote: Vec<crate::authorization::IndexAuthorization>,
+        /// When present, only these one-time grants cover workspace content during refresh.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub authorized_refresh: Option<Vec<crate::authorization::IndexAuthorization>>,
         #[serde(default)]
         pub api_key: Option<String>,
         #[serde(default)]
         pub endpoint: Option<String>,
-        /// Model disclosed by an interactive caller; reject a changed index model.
-        #[serde(default)]
-        pub authorization_model: Option<String>,
         #[serde(default)]
         pub device: Option<crate::api::index::options::Device>,
         #[serde(default)]
@@ -122,7 +301,150 @@ pub mod options {
     }
 
     impl ContextOptions {
+        /// Pin a user-selected file before waiting for interactive consent.
+        /// MCP must use `snapshot_workspace_query_image` to enforce its root.
+        ///
+        /// # Errors
+        /// Returns an error for unreadable files, unsupported formats or excessive size.
+        pub async fn snapshot_query_image(&mut self) -> crate::EngineResult<()> {
+            use crate::extraction::image;
+
+            if let Some(QueryImage::Path { path }) = &self.query_image {
+                let path = path.clone();
+                let snapshot = image::run_image_task(self.signal.clone(), move || {
+                    QueryImage::snapshot(image::open_image(&path)?)
+                })
+                .await?;
+                self.query_image = Some(snapshot);
+            }
+            Ok(())
+        }
+
+        /// Pin a workspace-scoped image before authorization. Explicit byte inputs
+        /// and queries without images require no filesystem access.
+        ///
+        /// # Errors
+        /// Returns an error for files outside the root or invalid image inputs.
+        pub fn snapshot_workspace_query_image(&mut self) -> crate::EngineResult<()> {
+            use crate::{EngineError, utils::resolve_directory};
+
+            let Some(QueryImage::Path { path }) = &self.query_image else {
+                return Ok(());
+            };
+            let root = resolve_directory(self.root.as_deref())?;
+            let path = path
+                .canonicalize()
+                .map_err(|error| EngineError::from_io("resolve query image", &error))?;
+            let relative = path.strip_prefix(&root).map_err(|_| {
+                EngineError::invalid_argument("query image is outside the workspace root")
+            })?;
+            let file = open_workspace_image(&root, relative)
+                .map_err(|error| EngineError::from_io("open query image", &error))?;
+            self.query_image = Some(QueryImage::snapshot(file)?);
+            self.root = Some(root);
+            Ok(())
+        }
+
+        /// Whether this input and target selection permit a lexical-only fallback.
+        #[must_use]
+        pub fn can_use_fts_only(&self) -> bool {
+            self.query_image.is_none()
+                && (self.target_kinds.is_empty()
+                    || self
+                        .target_kinds
+                        .iter()
+                        .any(|kind| *kind != CollectionKind::Image))
+        }
+
+        /// Approve exactly the destination and data categories shown by the consent prompt.
+        pub fn authorize_once(&mut self, scope: &crate::authorization::QueryAuthorization) {
+            let refresh = self
+                .authorized_refresh
+                .get_or_insert_with(|| self.authorized_remote.clone());
+            if scope.workspace_content || scope.workspace_images {
+                let mut target = scope.target.clone();
+                target.images = scope.workspace_images;
+                if !refresh.contains(&target) {
+                    refresh.push(target);
+                }
+            }
+            if scope.query_text || scope.query_image {
+                let mut target = scope.target.clone();
+                target.images = scope.query_image;
+                if !self.authorized_remote.contains(&target) {
+                    self.authorized_remote.push(target);
+                }
+            }
+        }
+
+        pub(crate) fn waits_for_refresh(&self) -> bool {
+            self.refresh
+                .map_or(self.auto_update, |policy| policy == RefreshPolicy::Wait)
+        }
+
+        /// Destinations authorized to receive file contents during this query's refresh.
+        #[must_use]
+        pub fn refresh_authorizations(&self) -> &[crate::authorization::IndexAuthorization] {
+            self.authorized_refresh
+                .as_deref()
+                .unwrap_or(&self.authorized_remote)
+        }
+
+        /// Pin the input before waiting. A running rebuild can change which
+        /// collections and models are available, so check targets after admission.
+        ///
+        /// # Errors
+        /// Returns an error for invalid query options or an unreadable image.
+        pub async fn prepare_for_refresh(self) -> crate::EngineResult<super::PreparedContext> {
+            let request =
+                crate::pipelines::indexed_search::context::prepare_search(&self, None).await?;
+            Ok(super::PreparedContext {
+                options: self,
+                request,
+            })
+        }
+
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
+            if self.query_image.is_some()
+                && (self.query.is_some()
+                    || !self.queries.is_empty()
+                    || !self.routes.is_empty()
+                    || self.rg
+                    || self.fuse
+                    || self.prefer_symbol)
+            {
+                return Err(crate::EngineError::invalid_argument(
+                    "an image query cannot be combined with text queries, routes, rg, fusion or symbol preference",
+                ));
+            }
+            if self.rg && !self.target_kinds.is_empty() {
+                return Err(crate::EngineError::invalid_argument(
+                    "collection targets apply to indexed searches only",
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            if self.target_kinds.iter().any(|kind| !seen.insert(kind)) {
+                return Err(crate::EngineError::invalid_argument(
+                    "target kinds must be distinct",
+                ));
+            }
+            if self.revision.is_some() {
+                if !self.rg {
+                    return Err(crate::EngineError::invalid_argument(
+                        "a Git revision requires rg mode",
+                    ));
+                }
+                if self.follow
+                    || self.rg_options.one_file_system
+                    || !self.ignore_files.is_empty()
+                    || self.rg_options.modified_after_epoch_ms.is_some()
+                    || self.rg_options.modified_before_epoch_ms.is_some()
+                {
+                    return Err(crate::EngineError::invalid_argument(
+                        "--rev cannot be combined with --follow, --one-file-system, --ignore-file, --modified-after or --modified-before",
+                    ));
+                }
+            }
             if self.rg {
                 if self.filter != QueryFilter::default() {
                     return Err(crate::EngineError::invalid_argument(
@@ -154,11 +476,14 @@ pub mod options {
         fn default() -> Self {
             Self {
                 query: None,
+                query_image: None,
                 queries: Vec::new(),
                 rg: false,
+                revision: None,
                 rg_options: RgOptions::default(),
                 rg_paths: Vec::new(),
                 routes: Vec::new(),
+                target_kinds: Vec::new(),
                 fuse: false,
                 root: None,
                 limit: None,
@@ -180,11 +505,12 @@ pub mod options {
                 follow: false,
                 embedding_concurrency: None,
                 lock_timeout_ms: None,
+                configured_endpoints_only: false,
                 allow_remote: false,
                 authorized_remote: Vec::new(),
+                authorized_refresh: None,
                 api_key: None,
                 endpoint: None,
-                authorization_model: None,
                 device: None,
                 model_cache: None,
                 on_progress: None,
@@ -250,6 +576,126 @@ pub mod options {
     #[cfg(test)]
     mod selection_tests {
         use super::*;
+
+        #[cfg(windows)]
+        #[test]
+        fn workspace_image_accepts_only_known_placeholder_tags() {
+            use windows_sys::Win32::System::SystemServices::{
+                IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_F, IO_REPARSE_TAG_MOUNT_POINT,
+                IO_REPARSE_TAG_ONEDRIVE, IO_REPARSE_TAG_PROJFS, IO_REPARSE_TAG_PROJFS_TOMBSTONE,
+                IO_REPARSE_TAG_SYMLINK,
+            };
+
+            for tag in [
+                IO_REPARSE_TAG_CLOUD,
+                IO_REPARSE_TAG_CLOUD_F,
+                IO_REPARSE_TAG_ONEDRIVE,
+                IO_REPARSE_TAG_PROJFS,
+            ] {
+                assert!(is_image_placeholder(tag));
+            }
+            for tag in [
+                IO_REPARSE_TAG_SYMLINK,
+                IO_REPARSE_TAG_MOUNT_POINT,
+                IO_REPARSE_TAG_PROJFS_TOMBSTONE,
+                IO_REPARSE_TAG_CLOUD | 0x2000_0000,
+                0,
+                0x8000_ffff,
+            ] {
+                assert!(!is_image_placeholder(tag));
+            }
+        }
+
+        #[test]
+        fn one_time_image_consent_is_scoped_to_query_or_refresh() {
+            use crate::authorization::{IndexAuthorization, QueryAuthorization};
+
+            for (query_image, workspace_images) in [(true, false), (false, true)] {
+                let scope = QueryAuthorization {
+                    target: IndexAuthorization {
+                        root: "/project".into(),
+                        workspace_roots: vec!["/project".into()],
+                        index_dir: None,
+                        model: "vision".into(),
+                        endpoint: "https://example.org/embed".into(),
+                        endpoint_host: "example.org".into(),
+                        images: true,
+                    },
+                    query_text: !query_image,
+                    query_image,
+                    workspace_content: true,
+                    workspace_images,
+                };
+                let mut request = ContextOptions::default();
+                request.authorize_once(&scope);
+                request.authorize_once(&scope);
+                assert_eq!(request.authorized_remote.len(), 1);
+                assert_eq!(request.authorized_remote[0].images, query_image);
+                assert_eq!(request.refresh_authorizations().len(), 1);
+                assert_eq!(request.refresh_authorizations()[0].images, workspace_images);
+            }
+        }
+
+        #[test]
+        fn git_revision_is_optional_on_the_wire_and_requires_rg() {
+            let mut request = ContextOptions::default();
+            let original = serde_json::to_value(&request).expect("serialize");
+            assert!(original.get("revision").is_none());
+            assert_eq!(
+                serde_json::from_value::<ContextOptions>(original).expect("deserialize"),
+                request
+            );
+            request.revision = Some("HEAD~1".into());
+            assert!(request.validate_file_selection().is_err());
+            request.rg = true;
+            assert!(request.validate_file_selection().is_ok());
+            let value = serde_json::to_value(&request).expect("serialize");
+            assert_eq!(value["revision"], "HEAD~1");
+            assert_eq!(
+                serde_json::from_value::<ContextOptions>(value).expect("deserialize"),
+                request
+            );
+        }
+
+        #[test]
+        fn git_revision_rejects_working_tree_file_selection() {
+            for mut request in [
+                ContextOptions {
+                    follow: true,
+                    ..Default::default()
+                },
+                ContextOptions {
+                    rg_options: RgOptions {
+                        one_file_system: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ContextOptions {
+                    ignore_files: vec!["ignore.txt".into()],
+                    ..Default::default()
+                },
+                ContextOptions {
+                    rg_options: RgOptions {
+                        modified_after_epoch_ms: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ContextOptions {
+                    rg_options: RgOptions {
+                        modified_before_epoch_ms: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ] {
+                request.rg = true;
+                assert!(request.validate_file_selection().is_ok());
+                request.revision = Some("HEAD".into());
+                assert!(request.validate_file_selection().is_err());
+            }
+        }
 
         #[test]
         fn query_modes_reject_each_others_selection_contract() {
@@ -478,6 +924,9 @@ pub mod result {
 
     #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
     pub struct ContextGroupResult {
+        /// Ranking groups indexing this query group's own item list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub result_groups: Vec<IndexResultGroup>,
         pub id: String,
         pub query: String,
         pub role: ContextQueryGroupRole,
@@ -506,6 +955,8 @@ pub mod result {
         /// In-process evidence from the workspace that served this read.
         #[serde(skip)]
         pub scan: Option<std::sync::Arc<crate::api::index::options::ScanRules>>,
+        #[serde(skip)]
+        pub images_enabled: bool,
     }
 
     pub use crate::domain::PdfRect;
@@ -523,9 +974,11 @@ pub mod result {
     #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
     pub struct ContextItem {
         pub kind: ContextItemKind,
-        /// One-based position in the final result order.
+        /// One-based position in the result group or the ungrouped result list.
         pub rank: usize,
+        #[serde(with = "crate::api::native_path")]
         pub absolute_path: PathBuf,
+        #[serde(with = "crate::api::native_path")]
         pub relative_path: PathBuf,
         pub range: ContentRange,
         /// Exact matched evidence within the source; does not limit returned content.
@@ -625,8 +1078,19 @@ pub mod result {
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct IndexDiagnostics {
         pub hits_returned: usize,
+        /// Contiguous slices of the returned items, each ranked in one score space.
+        #[serde(default)]
+        pub result_groups: Vec<IndexResultGroup>,
         pub query_groups: Vec<IndexQueryGroupDiagnostics>,
         pub routes: Vec<IndexRouteDiagnostics>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct IndexResultGroup {
+        pub kinds: Vec<super::options::CollectionKind>,
+        pub models: Vec<String>,
+        pub item_start: usize,
+        pub item_count: usize,
     }
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -652,6 +1116,12 @@ pub mod result {
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct RgDiagnostics {
+        /// Requested Git revision, independent of which search strategy ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub revision: Option<String>,
+        /// Selected Git paths that could not be represented on this platform.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub skipped_non_utf8_paths: Option<std::num::NonZeroUsize>,
         /// Sources searched as raw files because their extraction index is unavailable.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub unindexed_files: Vec<PathBuf>,
@@ -820,7 +1290,7 @@ impl result::ContextItem {
 }
 
 impl result::PdfBox {
-    pub(crate) fn from_entity(entity: &crate::domain::Entity) -> Vec<Self> {
+    pub(crate) fn from_entity<I>(entity: &crate::domain::Entity<I>) -> Vec<Self> {
         entity
             .source_map()
             .map_or_else(Vec::new, |source| Self::from_source(source))
@@ -841,7 +1311,7 @@ impl result::PdfBox {
 }
 
 impl result::ContentRange {
-    pub(crate) fn from_entity(entity: &crate::domain::Entity) -> Self {
+    pub(crate) fn from_entity<I>(entity: &crate::domain::Entity<I>) -> Self {
         let mut range: Self = entity.source_range().into();
         if let (
             Self::Pdf {

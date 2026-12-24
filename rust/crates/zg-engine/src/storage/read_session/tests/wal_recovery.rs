@@ -106,15 +106,9 @@ async fn first_search_recovers_interrupted_incremental_wal() {
         let cache = cache();
         let indexing = WorkspaceIndexService::new();
         let models = ModelRuntimeManager::new();
-        let result = context(
-            &indexing,
-            &models,
-            &options,
-            cached.then_some(&cache),
-            false,
-        )
-        .await
-        .expect("first search or automatic refresh check recovers WAL");
+        let result = context(&indexing, &models, &options, cached.then_some(&cache), None)
+            .await
+            .expect("first search or automatic refresh check recovers WAL");
         assert_eq!(result.items.len(), 1, "recovered incremental content");
         assert_eq!(models.snapshot().cached_runtimes, 0, "no reindex is needed");
     }
@@ -154,14 +148,14 @@ async fn wal_recovery_requires_exclusive_storage_access_and_restores_shared_read
     let models = ModelRuntimeManager::new();
     let cache = cache();
     options.routes[0].query = "vineyard".into();
-    let error = context(&indexing, &models, &options, Some(&cache), false)
+    let error = context(&indexing, &models, &options, Some(&cache), None)
         .await
         .expect_err("recovery must not write under a shared storage lock");
     assert_eq!(error.code(), EngineError::RESOURCE_BUSY);
     assert_wal_pending(&fixture);
     drop(storage_lock);
 
-    let result = context(&indexing, &models, &options, Some(&cache), false)
+    let result = context(&indexing, &models, &options, Some(&cache), None)
         .await
         .expect("recovery succeeds after the competing reader leaves");
     assert_eq!(result.items.len(), 1);

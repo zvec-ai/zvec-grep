@@ -280,7 +280,11 @@ test("CI exposes diagnostic QA scores and denominators while formal scores remai
   const result = await buildCiSummary({ zg: report });
   assert.equal(result.status, "success", result.errors.join("\n"));
   assert.deepEqual(result.qa_gold, suite.qa_gold);
-  assert.deepEqual(result.qa_scoring, { version: 2, entity_match: "contains" });
+  assert.deepEqual(result.qa_scoring, {
+    version: 3,
+    entity_match: "contains",
+    range: "source_lines",
+  });
   for (const [index, mode] of ZG_MODES.entries()) {
     const qa = result.rows[index].qa_retrieval;
     assert.deepEqual(qa, report.modes[mode].qa_retrieval);
@@ -406,11 +410,16 @@ test("QA comparisons bind matching rules independently of unchanged Gold", () =>
   const candidate = clone(baseline);
   const result = compareReports(baseline, candidate, { suite });
   assert.deepEqual(result.qa_gold, suite.qa_gold);
-  assert.deepEqual(result.qa_scoring, { version: 2, entity_match: "contains" });
+  assert.deepEqual(result.qa_scoring, {
+    version: 3,
+    entity_match: "contains",
+    range: "source_lines",
+  });
   for (const scoring of [
     undefined,
     { version: 1, entity_match: "identity" },
     { version: 1, entity_match: "contains" },
+    { version: 2, entity_match: "contains" },
   ]) {
     const legacy = clone(candidate);
     if (scoring) legacy.qa_scoring = scoring;

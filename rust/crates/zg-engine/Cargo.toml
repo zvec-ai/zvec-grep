@@ -12,7 +12,6 @@ default = []
 # Matching CUDA builds reuse the pinned native SDK; custom CUDA/Vulkan
 # configurations require source toolchains. Runtime CPU fallback is unchanged.
 cuda = [
-    "dep:zg-llama-native",
     "dep:zg-ort-native",
     "llama-cpp-2/cuda",
     "llama-cpp-2/dynamic-backends",
@@ -21,18 +20,17 @@ cuda = [
 vulkan = ["llama-cpp-2/vulkan", "ort/webgpu"]
 
 [dependencies]
+anyhow = "1"
 async-trait.workspace = true
 base64 = "0.23.1"
 chacha20poly1305 = { version = "0.10.1", features = ["std"] }
 encoding_rs = "0.8.35"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
-globset.workspace = true
-grep.workspace = true
 half = "2.7.1"
 hex = "0.4.3"
 http.workspace = true
-ignore.workspace = true
 httpdate = "1.0.3"
 hyper.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "client-proxy"] }
@@ -45,6 +43,7 @@ liteparse.workspace = true
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rayon = "1.11.0"
+ripgrep.workspace = true
 roxmltree = "0.20.0"
 safetensors = "0.5.3"
 serde.workspace = true
@@ -72,14 +71,17 @@ tree-sitter-go.workspace = true
 tree-sitter-java.workspace = true
 tree-sitter-php.workspace = true
 tree-sitter-javascript.workspace = true
+tree-sitter-kotlin-ng.workspace = true
 tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
+unicode-segmentation = "1.13.3"
 uuid.workspace = true
 zg-engine-macros = { path = "macros" }
 zg-host-native = { path = "../zg-host-native" }
+zg-pattern = { path = "pattern" }
 zg-pdfium = { path = "../zg-pdfium" }
-zg-llama-native = { path = "../zg-llama-native", optional = true }
+zg-llama-native = { path = "../zg-llama-native" }
 zg-ort-native = { path = "../zg-ort-native", optional = true }
 zvec-rust.workspace = true
 
@@ -92,6 +94,7 @@ ort = { workspace = true, features = ["coreml"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 dunce = "1.0.5"
 ort = { workspace = true, features = ["directml"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
 # Count SQLite VM instructions in graph query performance regression tests.

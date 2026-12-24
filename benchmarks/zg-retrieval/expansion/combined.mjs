@@ -21,7 +21,6 @@ import {
   PILOT_NAMES,
   PILOT_SUITES,
   PILOT_PROTOCOL,
-  PILOT_QA_SCORING,
 } from "./config.mjs";
 import { summarizePilotEntity } from "./gold.mjs";
 import {
@@ -30,7 +29,6 @@ import {
   pilotCorpusIds,
   targetsForTask,
 } from "./datasets.mjs";
-import { aacrCorpusId, validateAacrSourceAudits } from "./aacr.mjs";
 import {
   markdownPilotReport,
   additionalPilotScores,
@@ -100,7 +98,7 @@ async function checkPilot(name, report, candidateCommit) {
       );
       assert.deepEqual(
         report.qa_scoring,
-        current ? PILOT_QA_SCORING : LEGACY_PILOT_QA_SCORING,
+        current ? pilot.config.qaScoring : LEGACY_PILOT_QA_SCORING[name],
         "Pilot scoring rules changed",
       );
     } else {
@@ -142,17 +140,6 @@ async function checkPilot(name, report, candidateCommit) {
     for (const row of report.rows) {
       const task = pilot.lock.tasks.find((item) => item.id === row.task_id);
       assert.equal(row.query, task.query, `rewritten query ${row.task_id}`);
-      if (name === "aacr" && row.status === "success")
-        assert.equal(
-          row.corpus_id,
-          aacrCorpusId({ repository: task.repository, commit: task.revision }),
-          `Wrong AACR corpus for ${row.task_id}`,
-        );
-      assert.equal(
-        row.evaluation_role,
-        task.evaluation_role,
-        "Changed query role",
-      );
       assert.deepEqual(
         row.targets,
         current
@@ -238,7 +225,7 @@ async function checkPilot(name, report, candidateCommit) {
         if (hasQa)
           assert.deepEqual(
             row.qa_quality_mean,
-            summarizePilotEntity(row.calls, entry),
+            summarizePilotEntity(row.calls, entry, name),
             `QA scores differ from Gold for ${row.task_id}/${row.mode}`,
           );
       } else {
@@ -267,7 +254,6 @@ async function checkPilot(name, report, candidateCommit) {
       summarizePilotBreakdown(pilot, report.rows),
     );
     assert.ok(["success", "failed"].includes(report.status));
-    let sourceAudits;
     if (report.status === "success") {
       assert.equal(report.failures.length, 0);
       assert.ok(
@@ -275,12 +261,6 @@ async function checkPilot(name, report, candidateCommit) {
           (row) => row.completed === pilot.lock.tasks.length,
         ),
       );
-      if (name === "aacr")
-        sourceAudits = validateAacrSourceAudits(
-          report.source_audits,
-          pilot.lock,
-          pilot.model,
-        );
     }
     return {
       status: report.status,
@@ -290,7 +270,6 @@ async function checkPilot(name, report, candidateCommit) {
         ...(indexSettings === undefined
           ? {}
           : { index_settings: indexSettings }),
-        ...(sourceAudits === undefined ? {} : { source_audits: sourceAudits }),
       },
       model: pilot.model,
       error: null,

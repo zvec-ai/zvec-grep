@@ -1,6 +1,7 @@
 //! Direct file search, request normalization, and context-result assembly.
 
 mod extracted;
+mod native_pdf;
 #[cfg(test)]
 mod pdf_tests;
 mod structure;
@@ -16,33 +17,35 @@ use crate::{
         ContextOptions, ContextResult,
         result::{
             ContextContainer, ContextContentRole, ContextCoverage, ContextDiagnostics, ContextItem,
-            ContextItemKind, ContextItemStatus, ContextSource, EmptyReason, MatchedBy,
-            RgDiagnostics, TimingEntry,
+            ContextItemKind, ContextItemStatus, ContextSource, EmptyReason, MatchedBy, TimingEntry,
         },
     },
-    lexical::{
-        LexicalSearchService,
-        types::{LexicalCoverage, LexicalOptions, LexicalSearchReply, LexicalSearchRequest},
+    pipelines::pattern_search::{
+        PatternSearchService,
+        types::{DeferredSources, PatternSearchReply, PatternSearchRequest, ScanOptions},
     },
 };
 
+#[cfg(test)]
+use self::native_pdf::PdfSources;
+pub(crate) use self::native_pdf::register_pdf_source;
 use self::structure::{
-    EnrichedLexicalMatch, StructureEnrichmentResult, enrich_lexical_matches_with_structure,
-    lexical_matches_without_structure,
+    EnrichedPatternMatch, StructureEnrichmentResult, enrich_pattern_matches_with_structure,
+    pattern_matches_without_structure,
 };
 
 const DEFAULT_MAX_CONCURRENT_SEARCHES: usize = 2;
 
 #[derive(Clone)]
 pub(crate) struct DirectSearchService {
-    lexical: LexicalSearchService,
+    pattern: PatternSearchService,
     writers: crate::pipelines::indexed_search::writer::WriterContexts,
 }
 
 impl std::fmt::Debug for DirectSearchService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DirectSearchService")
-            .field("lexical", &self.lexical)
+            .field("pattern", &self.pattern)
             .finish_non_exhaustive()
     }
 }
@@ -50,10 +53,14 @@ impl std::fmt::Debug for DirectSearchService {
 impl DirectSearchService {
     pub(crate) fn new() -> Self {
         Self {
-            lexical: LexicalSearchService::default()
+            pattern: PatternSearchService::default()
                 .with_max_searches(DEFAULT_MAX_CONCURRENT_SEARCHES),
             writers: crate::pipelines::indexed_search::writer::WriterContexts::default(),
         }
+    }
+
+    pub(crate) fn pattern(&self) -> &PatternSearchService {
+        &self.pattern
     }
 
     pub(crate) fn with_writers(
@@ -94,25 +101,21 @@ impl DirectSearchService {
             ));
         }
         let structure_max_file_size_bytes = options.max_file_size_bytes;
-        let modified_after_epoch_ms = options.rg_options.modified_after_epoch_ms;
-        let modified_before_epoch_ms = options.rg_options.modified_before_epoch_ms;
         // Path lookup groups fragment hits by their complete owning entity.
         let use_entity_ranges = selected_files.is_some();
         let (paths, structure_file_limit) = selected_files
             .map_or((options.rg_paths, None), |(paths, limit)| {
                 (paths, Some(limit))
             });
-        let request = LexicalSearchRequest {
-            signal: options.signal.clone(),
+        let request = PatternSearchRequest {
+            signal: options.signal,
             root: Some(root.clone()),
+            revision: options.revision,
             patterns: normalized.patterns,
-            pattern_files: options.rg_options.pattern_files.clone(),
             paths_selected: use_entity_ranges,
-            // Each candidate may belong to a different (or nested) workspace.
-            defer_extracted_sources: true,
             paths,
             limit: options.limit,
-            options: LexicalOptions {
+            options: ScanOptions {
                 matching: options.rg_options,
                 hidden: options.hidden,
                 no_ignore: options.no_ignore,
@@ -124,25 +127,29 @@ impl DirectSearchService {
                 ignore_files: options.ignore_files,
                 max_depth: options.max_depth,
                 max_file_size_bytes: options.max_file_size_bytes,
-                modified_after_epoch_ms,
-                modified_before_epoch_ms,
             },
         };
-        let mut reply = self.lexical.search(&root, &request).await?;
-        let mut extracted = extracted::search(
-            std::mem::take(&mut reply.extracted_paths),
-            &request,
-            options.lock_timeout_ms,
-            &self.writers,
-        )
-        .await?;
-        self.include_raw_fallback(&root, &request, &extracted.raw_paths, &mut reply)
-            .await?;
-        limit_matches(&mut reply, &mut extracted.matches, request.limit);
-        let extracted_items = extracted::context_items(extracted.matches, &request)?;
+        let mut reply = self.pattern.search(&root, &request).await?;
+        if request.revision.is_some() {
+            // Never enrich a historical result with the workspace's current content.
+            return Ok(context_from_pattern(
+                normalized.display_query,
+                reply,
+                None,
+                false,
+            ));
+        }
+        let extracted_items = if let Some(sources) = reply.deferred.take() {
+            Some(
+                self.search_deferred(sources, &request, &mut reply, options.lock_timeout_ms)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let structure_started = Instant::now();
         let enrichment = structure_file_limit.map(|file_limit| {
-            enrich_lexical_matches_with_structure(
+            enrich_pattern_matches_with_structure(
                 &root,
                 std::mem::take(&mut reply.matches),
                 structure_max_file_size_bytes,
@@ -150,19 +157,14 @@ impl DirectSearchService {
             )
         });
         let structure_duration = enrichment.as_ref().map(|_| structure_started.elapsed());
-        let mut result = context_from_lexical(
+        let mut result = context_from_pattern(
             normalized.display_query,
             reply,
             enrichment,
             use_entity_ranges,
         );
-        merge_extracted_items(&mut result, extracted_items, extracted.truncated);
-        if let Some(rg) = &mut result.diagnostics.rg {
-            rg.unindexed_files = extracted.unavailable;
-            let mut index_warnings = extracted.warnings;
-            index_warnings.sort();
-            index_warnings.dedup();
-            rg.index_warnings = index_warnings;
+        if let Some(extracted_items) = extracted_items {
+            merge_extracted_items(&mut result, extracted_items);
         }
         if let Some(duration) = structure_duration {
             result.diagnostics.timings.push(TimingEntry {
@@ -174,42 +176,42 @@ impl DirectSearchService {
         Ok(result)
     }
 
-    async fn include_raw_fallback(
+    async fn search_deferred(
         &self,
-        root: &Path,
-        request: &LexicalSearchRequest,
-        paths: &[PathBuf],
-        reply: &mut LexicalSearchReply,
-    ) -> EngineResult<()> {
-        if paths.is_empty() {
-            return Ok(());
+        sources: DeferredSources,
+        request: &PatternSearchRequest,
+        reply: &mut PatternSearchReply,
+        timeout_ms: Option<u64>,
+    ) -> EngineResult<Vec<ContextItem>> {
+        let mut extracted = extracted::search(
+            sources.paths,
+            &sources.plan,
+            request,
+            timeout_ms,
+            &self.writers,
+        )
+        .await?;
+        if !extracted.raw_paths.is_empty() {
+            let fallback = self
+                .pattern
+                .search_raw(&reply.root, request, extracted.raw_paths, sources.plan)
+                .await?;
+            reply.matches.extend(fallback.matches);
+            reply.diagnostics.truncated |= fallback.diagnostics.truncated;
         }
-        // These files passed the original walker filters. Reuse the ordinary
-        // matcher and binary policy, with no extraction loop.
-        let fallback = self
-            .lexical
-            .search(
-                root,
-                &LexicalSearchRequest {
-                    paths: paths.to_vec(),
-                    paths_selected: true,
-                    defer_extracted_sources: false,
-                    ..request.clone()
-                },
-            )
-            .await?;
-        reply.matches.extend(fallback.matches);
-        if fallback.coverage == LexicalCoverage::Truncated {
-            reply.coverage = LexicalCoverage::Truncated;
-            reply.diagnostics.truncated = true;
-        }
-        Ok(())
+        limit_matches(reply, &mut extracted.matches, request.limit);
+        reply.diagnostics.truncated |= extracted.truncated;
+        reply.diagnostics.unindexed_files = extracted.unavailable;
+        extracted.warnings.sort();
+        extracted.warnings.dedup();
+        reply.diagnostics.index_warnings = extracted.warnings;
+        extracted::context_items(extracted.matches, request)
     }
 }
 
 /// Count matching records before entity grouping, including ordinary/raw files.
 fn limit_matches(
-    reply: &mut LexicalSearchReply,
+    reply: &mut PatternSearchReply,
     extracted: &mut Vec<extracted::EntityMatches>,
     limit: Option<usize>,
 ) {
@@ -233,18 +235,18 @@ fn limit_matches(
         })
         .collect::<Vec<_>>();
     for (index, matched) in extracted.iter().enumerate() {
-        order.extend(matched.hits.iter().map(|hit| {
+        order.extend(matched.hit_offsets.iter().map(|&offset| {
             (
                 matched.relative_path.as_path(),
-                matched
-                    .source_start
-                    .saturating_add(hit.range.start_byte_offset() as u64),
+                offset,
                 MatchIndex::Entity(index),
             )
         }));
     }
+    if order.len() <= limit {
+        return;
+    }
     order.sort_by(|left, right| left.0.cmp(right.0).then(left.1.cmp(&right.1)));
-    let truncated = order.len() > limit;
     let mut keep_files = vec![false; reply.matches.len()];
     let mut keep_entities = vec![0; extracted.len()];
     for (_, _, matched) in order.into_iter().take(limit) {
@@ -258,20 +260,13 @@ fn limit_matches(
         .matches
         .retain(|_| keep.next().expect("one flag per match"));
     for (matched, count) in extracted.iter_mut().zip(keep_entities) {
-        matched.hits.truncate(count);
+        matched.hit_offsets.truncate(count);
     }
-    extracted.retain(|matched| !matched.hits.is_empty());
-    if truncated {
-        reply.coverage = LexicalCoverage::Truncated;
-        reply.diagnostics.truncated = true;
-    }
+    extracted.retain(|matched| !matched.hit_offsets.is_empty());
+    reply.diagnostics.truncated = true;
 }
 
-fn merge_extracted_items(
-    result: &mut ContextResult,
-    extracted_items: Vec<ContextItem>,
-    extracted_truncated: bool,
-) {
+fn merge_extracted_items(result: &mut ContextResult, extracted_items: Vec<ContextItem>) {
     result.items.extend(extracted_items);
     result.items.sort_by(|left, right| {
         left.relative_path.cmp(&right.relative_path).then(
@@ -280,17 +275,8 @@ fn merge_extracted_items(
                 .cmp(&right.range.start_byte_offset()),
         )
     });
-    let truncated = extracted_truncated || result.coverage == ContextCoverage::RgTruncated;
     for (i, item) in result.items.iter_mut().enumerate() {
         item.rank = i + 1;
-    }
-    result.coverage = if truncated {
-        ContextCoverage::RgTruncated
-    } else {
-        ContextCoverage::RgExhaustive
-    };
-    if let Some(rg) = &mut result.diagnostics.rg {
-        rg.truncated = truncated;
     }
     if !result.items.is_empty() {
         result.diagnostics.empty_reason = None;
@@ -357,9 +343,9 @@ fn normalize_request(options: &ContextOptions) -> EngineResult<NormalizedRequest
     })
 }
 
-fn context_from_lexical(
+fn context_from_pattern(
     query: String,
-    reply: LexicalSearchReply,
+    reply: PatternSearchReply,
     enrichment: Option<StructureEnrichmentResult>,
     use_entity_ranges: bool,
 ) -> ContextResult {
@@ -370,7 +356,7 @@ fn context_from_lexical(
             Some(enrichment.diagnostics),
         ),
         None => (
-            lexical_matches_without_structure(reply.matches)
+            pattern_matches_without_structure(reply.matches)
                 .map(convert)
                 .collect(),
             None,
@@ -393,9 +379,10 @@ fn context_from_lexical(
         query,
         root: reply.root,
         source: ContextSource::Rg,
-        coverage: match reply.coverage {
-            LexicalCoverage::Exhaustive => ContextCoverage::RgExhaustive,
-            LexicalCoverage::Truncated => ContextCoverage::RgTruncated,
+        coverage: if reply.diagnostics.truncated {
+            ContextCoverage::RgTruncated
+        } else {
+            ContextCoverage::RgExhaustive
         },
         workspace_index: None,
         items,
@@ -404,26 +391,15 @@ fn context_from_lexical(
         diagnostics: ContextDiagnostics {
             empty_reason,
             index: None,
-            rg: Some(RgDiagnostics {
-                unindexed_files: Vec::new(),
-                index_warnings: Vec::new(),
-                backend: reply.diagnostics.backend,
-                command: reply.diagnostics.command,
-                args: reply.diagnostics.args,
-                ignored_directories: reply.diagnostics.ignored_directories,
-                missing_paths: reply.diagnostics.missing_paths,
-                searched_paths: reply.diagnostics.searched_paths,
-                limit: reply.diagnostics.limit,
-                truncated: reply.diagnostics.truncated,
-            }),
+            rg: Some(reply.diagnostics),
             structure,
             timings: Vec::new(),
         },
     }
 }
 
-fn context_item(enriched: EnrichedLexicalMatch, use_entity_ranges: bool) -> ContextItem {
-    let EnrichedLexicalMatch {
+fn context_item(enriched: EnrichedPatternMatch, use_entity_ranges: bool) -> ContextItem {
+    let EnrichedPatternMatch {
         mut matched,
         container,
     } = enriched;

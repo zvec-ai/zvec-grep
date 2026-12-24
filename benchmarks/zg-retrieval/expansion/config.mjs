@@ -1,18 +1,25 @@
+import { QA_SCORING } from "../core/suite.mjs";
+
 export const PILOT_PROTOCOL = "retrieval-pilots-mcp-full-v1";
 export const PILOT_PREVIEW = "full";
-export const AACR_LOOKUP_CONTROLS = ["Q09", "Q213"];
-export const LEGACY_PILOT_QA_SCORING = Object.freeze({
+const TEXT_QA_SCORING = Object.freeze({
   version: 2,
   entity_match: "contains",
   range: "source_bytes",
   evidence_sets: "any_complete_set",
 });
-export const PILOT_QA_SCORING = Object.freeze({
-  ...LEGACY_PILOT_QA_SCORING,
-  version: 3,
-  file_match: "exact_relative_path",
-  evidence_roles_version: 1,
+// Schema 3 recorded Entity rules only. Schema 4 also identifies File and evidence scoring.
+export const LEGACY_PILOT_QA_SCORING = Object.freeze({
+  beir: TEXT_QA_SCORING,
+  duretrieval: TEXT_QA_SCORING,
+  quarry: QA_SCORING,
 });
+const pilotScoring = (entity) =>
+  Object.freeze({
+    ...entity,
+    file_match: "exact_relative_path",
+    evidence_roles_version: 1,
+  });
 export const PILOT_FILE_RECALL_METRICS = [1, 5, 10].map(
   (k) => `file_recall_at_${k}`,
 );
@@ -20,14 +27,17 @@ export const PILOT_FILE_RECALL_METRICS = [1, 5, 10].map(
 // Suite metadata lives here; original queries, gold labels, and source hashes
 // remain in the corresponding data/*.json lock files.
 // targetKind selects document qrels or unique source-file paths; a null
-// breakdownBy omits the grouped score table.
+// breakdownBy omits the grouped score table; a null ftsLang preserves zg's
+// default FTS settings instead of passing --fts-lang.
 export const PILOT_SUITES = {
   beir: {
     suite: "beir20",
+    qaScoring: pilotScoring(TEXT_QA_SCORING),
     goldVersion: 2,
     lockFile: "beir20.json",
     taskCount: 20,
     model: "local/bekko-256-int8",
+    ftsLang: null,
     targetKind: "qrels",
     breakdownBy: "dataset",
     indexTimeoutMinutes: 180,
@@ -45,11 +55,13 @@ export const PILOT_SUITES = {
   },
   duretrieval: {
     suite: "duretrieval10",
+    qaScoring: pilotScoring(TEXT_QA_SCORING),
     baseGoldVersion: 1,
     goldVersion: 2,
     lockFile: "duretrieval10.json",
     taskCount: 10,
     model: "local/bekko-256-int8",
+    ftsLang: "zh",
     targetKind: "qrels",
     breakdownBy: null,
     indexTimeoutMinutes: 300,
@@ -66,6 +78,7 @@ export const PILOT_SUITES = {
   },
   quarry: {
     suite: "quarry20",
+    qaScoring: pilotScoring(QA_SCORING),
     baseGoldVersion: 1,
     goldVersion: 3,
     lockFile: "quarry20.json",
@@ -73,6 +86,7 @@ export const PILOT_SUITES = {
       "Quarry projects original preimage functions to files. These are pilot file metrics, not the official Quarry function recall.",
     taskCount: 20,
     model: "local/potion-code-16m-v2",
+    ftsLang: null,
     targetKind: "positive_units",
     breakdownBy: "language",
     indexTimeoutMinutes: 40,
@@ -96,33 +110,18 @@ export const PILOT_SUITES = {
       ].join(" "),
     },
   },
-  aacr: {
-    suite: "aacr",
-    goldVersion: 2,
-    lockFile: "aacr.json",
-    taskCount: 10,
-    model: "local/potion-code-16m-v2",
-    targetKind: "positive_units",
-    breakdownBy: "repository",
-    indexTimeoutMinutes: 60,
-    fileExtensions: {
-      PHP: "php",
-      Rust: "rs",
-      Python: "py",
-      C: "c",
-      Go: "go",
-      Java: "java",
-    },
-    report: {
-      comparison: "AACR traces",
-      title: "AACR search traces",
-      overview: "AACR / natural code-review searches",
-      note: "Semantic diagnostics use source-reviewed AI labels. Q09 and Q213 are reported separately as exact-lookup controls.",
-    },
-  },
 };
 
 export const PILOT_NAMES = Object.keys(PILOT_SUITES);
+export const PILOT_QA_SCORING = Object.freeze(
+  Object.fromEntries(
+    PILOT_NAMES.map((name) => [name, PILOT_SUITES[name].qaScoring]),
+  ),
+);
+export function pilotUsesBytes(name) {
+  return PILOT_QA_SCORING[name].range === "source_bytes";
+}
+
 // Reports carry the pinned suite ID, while CLI arguments and CI jobs use names.
 export const PILOT_SUITES_BY_ID = Object.fromEntries(
   Object.values(PILOT_SUITES).map((config) => [config.suite, config]),

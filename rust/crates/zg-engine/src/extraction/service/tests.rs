@@ -1,6 +1,5 @@
 use super::*;
 use crate::domain::{PdfBlock, PdfSourceMap, PdfSourcePart};
-use crate::extraction::PdfExtractionError;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -87,19 +86,20 @@ async fn dependency_failure_is_scoped_to_source_kind_and_operation() {
             .is_err()
     );
     assert_eq!(pdf.calls.load(Ordering::SeqCst), 1);
-    assert!(
+    assert!(matches!(
         operation
             .prepare(request(&path, &[FileFormat::Markdown], b"ok"))
-            .await
-            .expect("markdown unaffected")
-            .is_some()
-    );
-    let recovered = service
+            .await,
+        Ok(Preparation::Ready(_))
+    ));
+    let Preparation::Ready(recovered) = service
         .start_operation()
         .prepare(request(&path, &[FileFormat::Pdf], b"ok"))
         .await
         .expect("new operation retries PDF")
-        .expect("recovered PDF source");
+    else {
+        panic!("expected recovered PDF source");
+    };
     let extracted = recovered
         .extract(&path, &[FileFormat::Pdf], ChunkOptions::default(), false)
         .expect("extract recovered PDF");
@@ -124,13 +124,12 @@ async fn document_failure_and_cancellation_do_not_poison_dependencies() {
                 .await
                 .is_err()
         );
-        assert!(
+        assert!(matches!(
             operation
                 .prepare(request(&path, &[FileFormat::Pdf], b"ok"))
-                .await
-                .expect("pdf still works")
-                .is_some()
-        );
+                .await,
+            Ok(Preparation::Ready(_))
+        ));
     }
     assert_eq!(pdf.calls.load(Ordering::SeqCst), 4);
     assert!(
@@ -156,11 +155,13 @@ async fn text_preparation_preserves_decoding_and_never_prepares_models() {
     let mut operation = extractor.start_operation();
     let path = SourcePath::new("notes.md").expect("valid fixture");
     let formats = &[FileFormat::Markdown];
-    let source = operation
+    let Preparation::Ready(source) = operation
         .prepare(request(&path, formats, b"\xef\xbb\xbf# Heading\n\nContent"))
         .await
         .expect("prepare native Markdown")
-        .expect("searchable Markdown");
+    else {
+        panic!("expected searchable Markdown");
+    };
     assert_eq!(source.text(), Some("# Heading\n\nContent"));
     let extracted = source
         .extract(&path, formats, ChunkOptions::default(), false)
@@ -169,13 +170,12 @@ async fn text_preparation_preserves_decoding_and_never_prepares_models() {
         extracted.fragments[0].metadata.as_ref(),
         Some(crate::domain::EntityMetadata::Markdown(section)) if section.heading.as_deref() == Some("Heading")
     ));
-    assert!(
+    assert!(matches!(
         operation
             .prepare(request(&path, formats, b"\x00\x80\xff"))
-            .await
-            .expect("binary bytes skip cleanly")
-            .is_none()
-    );
+            .await,
+        Ok(Preparation::Skipped(SkippedFileReason::Binary))
+    ));
     let bom_error = operation
         .prepare(request(&path, formats, b"\xff\xfe\x00"))
         .await
@@ -199,11 +199,15 @@ async fn image_preparation_and_extraction_preserve_bytes_without_copying() {
     let mut operation = extractor.start_operation();
     let path = SourcePath::new("diagram.png").expect("valid fixture");
     let formats = &[FileFormat::Png];
-    let expected_bytes = b"\x89PNG\r\n\x1a\n";
-    let bytes = expected_bytes.to_vec();
+    let mut output = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut output, image::ImageFormat::Png)
+        .expect("encode PNG");
+    let expected_bytes = output.into_inner();
+    let bytes = expected_bytes.clone();
     let ptr = bytes.as_ptr();
 
-    let source = operation
+    let Preparation::Ready(source) = operation
         .prepare(ExtractionRequest {
             path: &path,
             formats,
@@ -213,7 +217,9 @@ async fn image_preparation_and_extraction_preserve_bytes_without_copying() {
         })
         .await
         .expect("prepare PNG")
-        .expect("non-empty image");
+    else {
+        panic!("expected non-empty image");
+    };
     assert_eq!(source.text(), None);
 
     let extracted = source
@@ -232,13 +238,10 @@ async fn image_preparation_and_extraction_preserve_bytes_without_copying() {
     assert_eq!(image.data(), expected_bytes);
     assert_eq!(image.data().as_ptr(), ptr);
 
-    assert!(
-        operation
-            .prepare(request(&path, formats, b""))
-            .await
-            .expect("empty image skips cleanly")
-            .is_none()
-    );
+    assert!(matches!(
+        operation.prepare(request(&path, formats, b"")).await,
+        Ok(Preparation::Skipped(SkippedFileReason::Unsupported))
+    ));
     let unsupported = operation
         .prepare(request(&path, &[FileFormat::Svg], b"<svg/>"))
         .await

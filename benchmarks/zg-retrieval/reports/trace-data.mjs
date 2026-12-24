@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { loadSuite } from "../core/suite.mjs";
-import { PILOT_NAMES, PILOT_SUITES } from "../expansion/config.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { loadSuite, QA_SCORING } from "../core/suite.mjs";
+import {
+  LEGACY_PILOT_QA_SCORING,
+  PILOT_NAMES,
+  PILOT_QA_SCORING,
+  PILOT_SUITES,
+} from "../expansion/config.mjs";
 import { loadPilot } from "../expansion/datasets.mjs";
 import { pilotQaTargets } from "../expansion/gold.mjs";
 import { GOLD_STAGES, summarizeGoldStages } from "../metrics/gold-stages.mjs";
-import { stageResponseHash, validateGoldStageSummary } from "./gold-stages.mjs";
+import { goldStageSummary, validateGoldStageSummary } from "./gold-stages.mjs";
 import { validatePdfReport } from "./pdf.mjs";
 import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 
@@ -139,6 +145,13 @@ async function buildSide(
     const cached = report?.gold_stages;
     if (!trace && !cached) return { summary: null, tasks };
     assert.ok(report?.qa_gold, "Missing report Gold identity");
+    const scoring =
+      report.schema_version === 3 ? LEGACY_PILOT_QA_SCORING : PILOT_QA_SCORING;
+    assert.deepEqual(
+      report.qa_scoring,
+      name === "zg" ? QA_SCORING : scoring[name],
+      "Unsupported report scoring rules",
+    );
     if (name !== "zg") {
       if (report.schema_version === 3 && gold.originalTasks)
         gold = { identity: gold.originalIdentity, tasks: gold.originalTasks };
@@ -168,32 +181,26 @@ async function buildSide(
               return [id, pilotQaTargets(entry)];
             }),
           );
-    if (!trace) {
-      validateGoldStageSummary(cached, report);
-      return { summary: cached, tasks };
-    }
-    if (report.schema_version === 4 || report.responses_sha256 !== undefined)
-      assert.ok(trace.summary?.qa_gold, "Missing stage Gold identity");
-    validateCalls(trace.calls, tasks, repetitions, pairs);
-    // Older traces without response hashes need the original embedded summary.
-    const digest = trace.summary?.responses_sha256 ?? cached?.responses_sha256;
-    if (digest !== undefined || !cached) {
-      assert.ok(digest, "Missing stage response hashes");
+    const summary = trace ? trace.summary : cached;
+    validateGoldStageSummary(summary, report);
+    if (!trace) return { summary, tasks };
+    if (cached)
       assert.ok(
-        stageResponseHash(trace.calls) === digest,
-        "Stage response hashes differ from per-call evidence",
+        isDeepStrictEqual(summary, cached),
+        "Stage summary differs from the main report",
       );
+    validateCalls(trace.calls, tasks, repetitions, pairs);
+    const rebuilt = goldStageSummary(trace.calls, report);
+    if (summary.responses_sha256 === undefined) {
+      // Older traces require the report's original summary and call hash.
+      assert.ok(cached, "Missing stage response hashes");
+      delete rebuilt.qa_gold;
+      delete rebuilt.responses_sha256;
     }
-    const rebuilt = summarizeGoldStages(trace.calls);
-    const validated = validateGoldStageSummary(rebuilt);
-    for (const summary of [trace.summary, cached]) {
-      if (!summary) continue;
-      assert.deepEqual(
-        validateGoldStageSummary(summary, report),
-        validated,
-        "Cached stage summary differs from per-call evidence",
-      );
-    }
+    assert.ok(
+      isDeepStrictEqual(rebuilt, summary),
+      "Cached stage summary differs from per-call evidence",
+    );
     for (const task of tasks) {
       const calls = trace.calls.filter(({ task_id }) => task_id === task.id);
       if (task.qualification === "unavailable")
@@ -218,7 +225,7 @@ async function buildSide(
         });
       }
     }
-    return { summary: rebuilt, tasks };
+    return { summary, tasks };
   } catch (error) {
     // A diagnostic failure must not change retrieval quality or imply a miss.
     return {

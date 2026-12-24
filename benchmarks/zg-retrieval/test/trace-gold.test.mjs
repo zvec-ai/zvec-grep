@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { objectHash } from "../core/io.mjs";
+import {
+  LEGACY_PILOT_QA_SCORING,
+  PILOT_QA_SCORING,
+} from "../expansion/config.mjs";
 import { loadPilot } from "../expansion/datasets.mjs";
 import { pilotStageCalls } from "../expansion/run.mjs";
 import { summarizeGoldStages } from "../metrics/gold-stages.mjs";
@@ -21,6 +25,9 @@ function fixture(legacy = false) {
   const report = {
     schema_version: legacy ? 3 : 4,
     qa_gold: legacy ? gold.originalIdentity : gold.identity,
+    qa_scoring: legacy
+      ? LEGACY_PILOT_QA_SCORING.quarry
+      : PILOT_QA_SCORING.quarry,
     gold_stage_source_offsets: {},
     rows: lock.tasks.flatMap(({ id, query }) =>
       modes.map((mode) => ({
@@ -40,8 +47,12 @@ function fixture(legacy = false) {
   const calls = pilotStageCalls(report, tasks, new Map());
   if (legacy) for (const call of calls) delete call.raw_sha256;
   report.gold_stages = legacy
-    ? summarizeGoldStages(calls)
-    : goldStageSummary(calls, report.qa_gold);
+    ? {
+        ...summarizeGoldStages(calls),
+        qa_scoring: report.qa_scoring,
+        calls_sha256: objectHash(calls),
+      }
+    : goldStageSummary(calls, report);
   return {
     reports: { quarry: report },
     traces: { quarry: { summary: report.gold_stages, calls } },
@@ -76,12 +87,14 @@ test("stage evidence is bound to the Gold used for scoring each side", async (t)
   report.gold_stages = await writeGoldStages(
     directory,
     current.traces.quarry.calls,
-    report.qa_gold,
+    report,
   );
   current.traces.quarry = JSON.parse(
     await readFile(join(directory, "gold-stages.json")),
   );
   assert.deepEqual(current.traces.quarry.summary.qa_gold, report.qa_gold);
+  assert.deepEqual(current.traces.quarry.summary.qa_scoring, report.qa_scoring);
+  assert.deepEqual(current.traces.quarry.summary, report.gold_stages);
   assert.equal(
     current.traces.quarry.calls[0].raw_sha256,
     report.rows[0].calls[0].raw_sha256,
@@ -135,7 +148,10 @@ test("trace rejects changes to eligibility, targets, repetitions or Gold hash ev
     const trace = side.traces.quarry;
     const identity = { ...gold.identity };
     mutate(trace.calls, identity);
-    trace.summary = goldStageSummary(trace.calls, identity);
+    trace.summary = goldStageSummary(trace.calls, {
+      ...side.reports.quarry,
+      qa_gold: identity,
+    });
     delete side.reports.quarry.gold_stages;
     unavailable((await build(side)).candidate);
   }
@@ -187,20 +203,20 @@ test("a missing call can have a placeholder but cannot claim observed coverage",
   const trace = side.traces.quarry;
   report.rows[0].calls.shift();
   trace.calls = pilotStageCalls(report, gold.tasks, new Map());
-  trace.summary = goldStageSummary(trace.calls, report.qa_gold);
+  trace.summary = goldStageSummary(trace.calls, report);
   delete report.gold_stages;
   assert.equal((await build(side)).candidate.error, undefined);
   const target = trace.calls[0].targets[0];
   target.coverage.actual_top10 = true;
-  trace.summary = goldStageSummary(trace.calls, report.qa_gold);
+  trace.summary = goldStageSummary(trace.calls, report);
   unavailable((await build(side)).candidate);
   target.coverage.actual_top10 = null;
   target.ranks.selected = 1;
-  trace.summary = goldStageSummary(trace.calls, report.qa_gold);
+  trace.summary = goldStageSummary(trace.calls, report);
   unavailable((await build(side)).candidate);
   target.ranks.selected = "unobserved";
   trace.calls[0].state = "observed";
-  trace.summary = goldStageSummary(trace.calls, report.qa_gold);
+  trace.summary = goldStageSummary(trace.calls, report);
   unavailable((await build(side)).candidate);
 });
 

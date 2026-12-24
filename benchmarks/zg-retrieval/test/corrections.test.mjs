@@ -23,11 +23,11 @@ const quarryV2 = await loadPilot("quarry", {
 });
 const du = await loadPilot("duretrieval", { embedding: "local" });
 
-function score(entry, target, end_byte = target.end_byte) {
-  return scoreTargets(entry, [{ ...target, end_byte }]);
+function score(entry, target, name = "quarry") {
+  return scoreTargets(entry, [target], name);
 }
 
-function scoreTargets(entry, targets) {
+function scoreTargets(entry, targets, name = "quarry") {
   const items = targets.map(
     ({ path, start_line, end_line, start_byte, end_byte }, index) => ({
       rank: index + 1,
@@ -41,7 +41,7 @@ function scoreTargets(entry, targets) {
     status: "success",
     items,
   }));
-  return summarizePilotEntity(calls, entry);
+  return summarizePilotEntity(calls, entry, name);
 }
 
 test("v2 corrections bind the original Gold and preserve upstream labels", async () => {
@@ -115,7 +115,15 @@ test("Quarry #2 includes the stored dial callback as well as its declaration and
   );
   assert.equal(score(previous, field).entity.hit_at_1, 0);
   assert.equal(score(entry, field).entity.recall_at_10, 1 / 5);
-  assert.equal(score(entry, field, field.end_byte - 1).entity.hit_at_1, 0);
+  // Code matches the entire line even when the last byte is omitted.
+  assert.equal(
+    score(entry, { ...field, end_byte: field.end_byte - 1 }).entity.hit_at_1,
+    1,
+  );
+  assert.equal(
+    score(entry, { ...field, start_line: 41, end_line: 41 }).entity.hit_at_1,
+    0,
+  );
 });
 
 test("Quarry #3 scores the two public API comments, never implementation functions alone", () => {
@@ -192,8 +200,12 @@ test("DuRetrieval preserves school File relevance and adds exact damage evidence
     answer.sha256,
     sha256("黄字伤害是指伤害增加数值,而白字是指伤害附加数值"),
   );
-  assert.equal(score(damage, answer).entity.hit_at_1, 1);
-  const partial = score(damage, answer, answer.end_byte - 1);
+  assert.equal(score(damage, answer, du.name).entity.hit_at_1, 1);
+  const partial = score(
+    damage,
+    { ...answer, end_byte: answer.end_byte - 1 },
+    du.name,
+  );
   assert.equal(partial.file.hit_at_1, 1);
   assert.equal(partial.entity.hit_at_1, 0);
 });

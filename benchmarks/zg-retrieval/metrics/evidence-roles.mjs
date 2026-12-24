@@ -47,13 +47,6 @@ const reviews = new Map([
     },
   ],
   [
-    "Q07",
-    {
-      source: "expansion/gold/aacr.json",
-      support: (target) => target.role === "bridge",
-    },
-  ],
-  [
     "b6c7f92a161053116e216da1e53f9be8",
     {
       source: du,

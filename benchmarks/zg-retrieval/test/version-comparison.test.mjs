@@ -15,13 +15,11 @@ import { QUALITY_METRICS } from "../reports/ci.mjs";
 import { QA_ENTITY_METRICS } from "../reports/zg.mjs";
 import { QA_SCORING } from "../core/suite.mjs";
 import { summarizeIndexSettings } from "../core/index-settings.mjs";
-import { REMOTE_EMBEDDING_MODEL } from "../core/embedding.mjs";
 import { pdfReport } from "./fixtures/pdf-suite.mjs";
 import { PDF_METRICS } from "../reports/pdf.mjs";
 import {
   LEGACY_PILOT_QA_SCORING,
   PILOT_FILE_RECALL_METRICS,
-  AACR_LOOKUP_CONTROLS,
   PILOT_NAMES,
   PILOT_QA_SCORING,
   PILOT_SUITES,
@@ -33,13 +31,6 @@ const baseSha = "a".repeat(40),
 const metadata = {
   baseline: { repository: "upstream/zg", commit: baseSha },
   candidate: { repository: "fork/zg", commit: headSha },
-};
-const aacrAudits = {
-  corpus: { source_sha256: "a".repeat(64), model_sha256: "b".repeat(64) },
-};
-const aacrScope = {
-  run_queries: PILOT_SUITES.aacr.taskCount,
-  semantic_queries: PILOT_SUITES.aacr.taskCount - AACR_LOOKUP_CONTROLS.length,
 };
 function tableRow(markdown, suite, mode, level) {
   const section = markdown.split(`### ${suite}\n`)[1]?.split("\n### ")[0];
@@ -79,22 +70,7 @@ function result(commit, value = 0.5) {
           model: "local/multilingual",
           report: {
             preview: "full",
-            summary: structuredClone(rows).map((row) =>
-              name === "aacr"
-                ? {
-                    ...row,
-                    completed: aacrScope.run_queries,
-                    qa_retrieval: { planned_tasks: aacrScope.semantic_queries },
-                    lookup_controls: {
-                      Q09: { file_recall_at_10: 1, entity_recall_at_10: 1 },
-                      Q213: { file_recall_at_10: 1, entity_recall_at_10: 1 },
-                    },
-                  }
-                : row,
-            ),
-            ...(name === "aacr"
-              ? { source_audits: structuredClone(aacrAudits) }
-              : {}),
+            summary: structuredClone(rows),
           },
         },
       ]),
@@ -102,15 +78,15 @@ function result(commit, value = 0.5) {
   };
 }
 
-test("PDF is the sixth suite with its own validated metrics and matching frozen identities", () => {
+test("PDF is the fifth suite with its own validated metrics and matching frozen identities", () => {
   const before = result(baseSha),
     after = result(headSha);
   before.schema_version = after.schema_version = 2;
   before.pdf = { status: "success", report: pdfReport(baseSha, 5) };
   after.pdf = { status: "success", report: pdfReport(headSha, 1) };
   const comparison = compareCombinedResults(before, after, metadata);
-  assert.equal(comparison.schema_version, 3);
-  assert.equal(comparison.rows.length, 18);
+  assert.equal(comparison.schema_version, 4);
+  assert.equal(comparison.rows.length, 15);
   const pdf = comparison.rows.find((row) => row.suite === "pdf");
   assert.deepEqual(Object.keys(pdf.metrics), PDF_METRICS);
   assert.ok(Math.abs(pdf.metrics.page_mrr_at_10.delta - 0.8) < 1e-12);
@@ -162,7 +138,7 @@ test("PDF comparisons accept the fixed small profile and reject mixed small/full
   const comparison = compareCombinedResults(before, after, metadata);
   assert.equal(comparison.pdf_identity.profile, "small");
   assert.equal(comparison.pdf_identity.corpus.queries, 50);
-  assert.equal(comparison.rows.length, 18);
+  assert.equal(comparison.rows.length, 15);
   const markdown = markdownVersionComparison(comparison);
   assert.match(markdown, /small profile · 50 original English queries/);
   assert.match(markdown, /Excluding queries 201 and 206 \(48 queries\)/);
@@ -280,53 +256,6 @@ test("comparison shows the disputes inherited by each Quarry revision", () => {
     );
 });
 
-test("a lookup regression changes only that control's scores", () => {
-  const before = result(baseSha);
-  const after = result(headSha);
-  const old = compareCombinedResults(before, after, metadata);
-  const controls = after.pilots.aacr.report.summary[0].lookup_controls;
-  controls.Q213.file_recall_at_10 = 0.6;
-  controls.Q213.entity_recall_at_10 = 0;
-  const comparison = compareCombinedResults(before, after, metadata);
-  assert.deepEqual(comparison.aacr_scope, aacrScope);
-  const expected = structuredClone(old);
-  expected.rows.find(
-    (row) => row.suite === "aacr" && row.mode === "hybrid",
-  ).additional_lookup_controls[0].candidate = {
-    file_recall_at_10: 0.6,
-    entity_recall_at_10: 0,
-  };
-  assert.deepEqual(comparison, expected);
-  const markdown = markdownVersionComparison(comparison);
-  assert.ok(
-    markdown.includes(
-      `${aacrScope.run_queries} queries run per mode. The semantic means cover ${aacrScope.semantic_queries} queries`,
-    ),
-  );
-  assert.match(markdown, /#### Exact-lookup controls/);
-  assert.ok(
-    markdown.includes("| Q213 | hybrid | 100.00% | 60.00% | 100.00% | 0.00% |"),
-  );
-  assert.ok(
-    markdown.includes(
-      "| Q09 | hybrid | 100.00% | 100.00% | 100.00% | 100.00% |",
-    ),
-  );
-  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks =
-    aacrScope.run_queries;
-  assert.throws(
-    () => compareCombinedResults(before, after, metadata),
-    /semantic query count/,
-  );
-  after.pilots.aacr.report.summary[1].qa_retrieval.planned_tasks =
-    aacrScope.semantic_queries;
-  delete controls.Q213;
-  assert.throws(
-    () => compareCombinedResults(before, after, metadata),
-    /Wrong AACR lookup controls/,
-  );
-});
-
 test("indexed corpus counts compare once per suite and preserve unknown totals", () => {
   const before = result(baseSha),
     after = result(headSha);
@@ -374,7 +303,6 @@ test("indexed corpus counts compare once per suite and preserve unknown totals",
       "Indexed corpus: **1,007 Entities · 2,011 Fragments**.",
       "Indexed corpus: **1,007 → 1,008 Entities · 2,011 Fragments**.",
       "Indexed corpus: **N/A Entities · N/A → 11 Fragments**.",
-      "Indexed corpus: **N/A Entities · N/A Fragments**.",
       "Indexed corpus: **N/A Entities · N/A Fragments**.",
     ],
   );
@@ -549,24 +477,6 @@ test("incomplete, mixed-harness, wrong-commit and mixed-model results are reject
   }
 });
 
-test("AACR version comparisons require equal source and local model identities", () => {
-  const before = result(baseSha);
-  const after = result(headSha);
-  const compare = () => compareCombinedResults(before, after, metadata);
-  assert.doesNotThrow(compare);
-  const { corpus } = after.pilots.aacr.report.source_audits;
-  for (const field of ["source_sha256", "model_sha256"]) {
-    corpus[field] = "c".repeat(64);
-    assert.throws(compare, /AACR source or local model identity differs/);
-    corpus[field] = aacrAudits.corpus[field];
-  }
-  before.pilots.aacr.model = after.pilots.aacr.model = REMOTE_EMBEDDING_MODEL;
-  assert.throws(compare, /requires verified local model artifacts/);
-  before.pilots.aacr.model = after.pilots.aacr.model = "local/multilingual";
-  delete after.pilots.aacr.report.source_audits;
-  assert.throws(compare, /Missing AACR source audits/);
-});
-
 test("File and Entity diagnostics retain their own scores and question counts", () => {
   const before = result(baseSha);
   const after = result(headSha);
@@ -677,6 +587,42 @@ test("compact cells hide counts and retain rounded differences and missing versi
   assert.deepEqual(
     tableRow(same, "SWE-QA20", "hybrid", "File").slice(2, 5),
     Array(3).fill("50.00%"),
+  );
+});
+
+test("direct comparison rejects retired pilots on either side regardless of status", () => {
+  for (const side of ["baseline", "candidate"])
+    for (const status of ["success", "failed"]) {
+      const baseline = result(baseSha);
+      const candidate = result(headSha);
+      const input = side === "baseline" ? baseline : candidate;
+      input.pilots.retired = { status };
+      assert.throws(
+        () => compareCombinedResults(baseline, candidate, metadata),
+        new RegExp(`${side}: unknown pilot retired`),
+      );
+    }
+});
+
+test("Markdown rejects unrecognized suites instead of marking a partial table complete", () => {
+  const comparison = compareCombinedResults(
+    result(baseSha),
+    result(headSha),
+    metadata,
+  );
+  comparison.rows.push({ ...comparison.rows[0], suite: "retired" });
+  assert.throws(
+    () => markdownVersionComparison(comparison),
+    /unknown suite retired/,
+  );
+});
+
+test("replay rejects a saved run with a retired pilot", async () => {
+  const baseline = { summary: result(baseSha), reports: {} };
+  baseline.summary.pilots.retired = { status: "success" };
+  await assert.rejects(
+    compareRuns(baseline, baseline, metadata),
+    /unknown pilot retired, use the original harness commit/,
   );
 });
 
@@ -842,13 +788,32 @@ test("rejected artifact identity cannot attribute stage evidence to the requeste
       assert.equal(suite[side].summary, null);
 });
 
+test("comparisons reject older byte-based Quarry scores with unchanged Gold", () => {
+  const before = result(baseSha);
+  const after = result(headSha);
+  for (const side of [before, after]) {
+    const report = side.pilots.quarry.report;
+    report.qa_gold = { id: "quarry20-entity-v3", sha256: "a".repeat(64) };
+    report.qa_scoring = { ...PILOT_QA_SCORING.quarry };
+    for (const row of report.summary)
+      for (const key of PILOT_FILE_RECALL_METRICS) row.metrics[key] = 0.5;
+  }
+  const comparison = compareCombinedResults(before, after, metadata);
+  assert.deepEqual(comparison.pilot_qa_scoring.quarry, PILOT_QA_SCORING.quarry);
+  before.pilots.quarry.report.qa_scoring = { ...PILOT_QA_SCORING.beir };
+  assert.throws(
+    () => compareCombinedResults(before, after, metadata),
+    /quarry: different pilot scoring rules/,
+  );
+});
+
 test("paired pilot reports render added scores only under the same Gold and scoring rules", () => {
   const before = result(baseSha);
   const after = result(headSha);
   for (const side of [before, after]) {
     const report = side.pilots.beir.report;
     report.qa_gold = { id: "beir20-entity-v2", sha256: "a".repeat(64) };
-    report.qa_scoring = { ...PILOT_QA_SCORING };
+    report.qa_scoring = { ...PILOT_QA_SCORING.beir };
     for (const row of report.summary) {
       for (const key of PILOT_FILE_RECALL_METRICS) row.metrics[key] = 0.375;
       row.qa_retrieval = {
@@ -877,12 +842,19 @@ test("paired pilot reports render added scores only under the same Gold and scor
     Array(8).fill("25.00%"),
   );
   assert.match(markdown, /Diagnostic Entity results/);
-  after.pilots.beir.report.qa_scoring = LEGACY_PILOT_QA_SCORING;
+  assert.match(markdown, /File metrics require exact relative paths/);
+  const legacy = markdownVersionComparison({
+    ...comparison,
+    pilot_qa_scoring: LEGACY_PILOT_QA_SCORING,
+  });
+  assert.match(legacy, /File metrics use the original positive paths/);
+  assert.doesNotMatch(legacy, /retain the published-label scores/);
+  after.pilots.beir.report.qa_scoring = LEGACY_PILOT_QA_SCORING.beir;
   assert.throws(
     () => compareCombinedResults(before, after, metadata),
     /different pilot scoring rules/,
   );
-  after.pilots.beir.report.qa_scoring = { ...PILOT_QA_SCORING };
+  after.pilots.beir.report.qa_scoring = { ...PILOT_QA_SCORING.beir };
   after.pilots.beir.report.qa_gold.sha256 = "b".repeat(64);
   assert.throws(
     () => compareCombinedResults(before, after, metadata),

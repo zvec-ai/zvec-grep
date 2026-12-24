@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { inside, sha256 } from "../core/io.mjs";
 import { relativePath } from "../core/response.mjs";
 import { summarizeDiagnosticRetrieval } from "../metrics/entities.mjs";
-import { PILOT_SUITES_BY_ID } from "./config.mjs";
+import { PILOT_SUITES_BY_ID, pilotUsesBytes } from "./config.mjs";
 import { applyCorrections, labelSources } from "./corrections.mjs";
 
 const goldDirectory = fileURLToPath(new URL("./gold/", import.meta.url));
@@ -306,8 +306,8 @@ export function indexedSourceOffsets(files) {
   );
 }
 
-export function summarizePilotEntity(calls, entry) {
+export function summarizePilotEntity(calls, entry, name) {
   return summarizeDiagnosticRetrieval(calls, pilotQaTargets(entry), {
-    entityByteRanges: true,
+    entityByteRanges: pilotUsesBytes(name),
   });
 }
