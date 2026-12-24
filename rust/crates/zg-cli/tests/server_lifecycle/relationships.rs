@@ -77,17 +77,29 @@ fn non_unicode_relationship_paths_match_across_direct_daemon_and_mcp() -> Result
     )))
 }
 
+fn write_relationship_sources(workspace: &Path, file: &Path) -> std::io::Result<()> {
+    std::fs::write(
+        workspace.join(file),
+        "fn target() {\n}\n\nfn caller() {\n    target();\n}\n",
+    )?;
+    write_long_signature(workspace)?;
+    std::fs::write(
+        workspace.join("Report.kt"),
+        "package reports\nfun renderReport() {}\n",
+    )?;
+    std::fs::write(
+        workspace.join("daily.kts"),
+        "import reports.renderReport\nrenderReport()\n",
+    )
+}
+
 fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
     let _permit = server_test_permit();
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
     let home = TempDir::new()?;
     let workspace = TempDir::new()?;
     let embedding = EmbeddingServer::start()?;
-    std::fs::write(
-        workspace.path().join(file),
-        "fn target() {\n}\n\nfn caller() {\n    target();\n}\n",
-    )?;
-    write_long_signature(workspace.path())?;
+    write_relationship_sources(workspace.path(), file)?;
     let indexed = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
@@ -95,7 +107,7 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             "ZVEC_GREP_WORKSPACE_REGISTRY",
             home.path().join("workspaces.json"),
         )
-        .env("ZVEC_GREP_API_KEY", "local-test-key")
+        .envs(qwen_env(&home, &embedding))
         .args([
             "--index",
             "--graph",
@@ -104,9 +116,7 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             "--allow-remote",
             "--embedding",
             "qwen/text-embedding-v4",
-            "--endpoint",
         ])
-        .arg(format!("http://{}/embeddings", embedding.address))
         .output()?;
     assert_command_success(&indexed);
     // Relationship reads must work with the embedding service shut down.
@@ -120,9 +130,24 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             "clientInfo": {"name": "relationships-test", "version": "1"}}
     }))?;
     bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
-    for (id, tool, symbol, endpoint) in [
-        (2, "callers", "target", "caller"),
-        (3, "callees", "caller", "target"),
+    let rust_call = format!("call at {}:5:5", file.display());
+    for (id, tool, symbol, endpoint, location) in [
+        (2, "callers", "target", "caller", rust_call.as_str()),
+        (3, "callees", "caller", "target", rust_call.as_str()),
+        (
+            4,
+            "callers",
+            "renderReport",
+            "<top-level>",
+            "call at daily.kts:2:1",
+        ),
+        (
+            5,
+            "callees",
+            "<top-level>",
+            "renderReport",
+            "call at daily.kts:2:1",
+        ),
     ] {
         let mut replies = Vec::new();
         for mode in ["direct", "server", "auto"] {
@@ -138,7 +163,7 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             let text = String::from_utf8(output.stdout)?;
             assert!(text.contains(symbol));
             assert!(text.contains(endpoint));
-            assert!(text.contains(&format!("call at {}:5:5", file.display())));
+            assert!(text.contains(location), "{text}");
             replies.push(text);
             let (reader, writer) = std::io::pipe()?;
             drop(reader);
@@ -177,7 +202,7 @@ fn assert_definitions(
         arguments["globs"] = json!([path]);
     }
     let definition = bridge.request(&json!({
-        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
         "params": {"name": "zvec_grep_find_definition", "arguments": arguments}
     }))?;
     for mode in ["direct", "server", "auto"] {

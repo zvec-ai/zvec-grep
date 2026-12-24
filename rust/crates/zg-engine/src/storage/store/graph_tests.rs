@@ -39,7 +39,7 @@ fn options(path: &Path, read_only: bool, graph_enabled: bool) -> WorkspaceIndexS
             fts: crate::domain::FtsConfig::default(),
             graph_enabled,
             storage_path: path.to_owned(),
-            embeddings: vec![
+            indexes: vec![ContentIndex::text(
                 EmbeddingModelInfo::new(
                     ModelInfo::new(
                         "fixture",
@@ -54,7 +54,7 @@ fn options(path: &Path, read_only: bool, graph_enabled: bool) -> WorkspaceIndexS
                     None,
                 )
                 .expect("embedding model"),
-            ],
+            )],
         }
     }
 }
@@ -222,7 +222,10 @@ fn resolve(store: &IndexStore, target: &Entity) -> i64 {
     id
 }
 
-fn stored_entities(store: &IndexStore, entities: &[Entity]) -> HashMap<EntityId, Entity> {
+fn stored_entities(
+    store: &IndexStore,
+    entities: &[Entity],
+) -> HashMap<EntityId, crate::domain::IndexedEntity> {
     let ids = entities
         .iter()
         .map(|entity| entity.id().clone())
@@ -277,7 +280,7 @@ fn default_storage_skips_graph_io_and_preserves_existing_database() {
     );
     assert_eq!(
         store
-            .search_vector("fixture/graph", &[1.0, 0.0, 0.0], 10, None)
+            .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, None)
             .expect("vector search")
             .len(),
         1
@@ -584,7 +587,7 @@ fn unavailable_graph_preserves_canonical_reads_and_rejects_writes_without_recrea
         );
         assert_eq!(
             reader
-                .search_vector("fixture/graph", &[1.0, 0.0, 0.0], 10, None)
+                .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, None)
                 .expect("vector search")
                 .len(),
             1
@@ -1060,6 +1063,59 @@ fn process_exit_during_canonical_replacement_recovers_from_durable_status() {
 }
 
 mod resolution_tests;
+
+#[test]
+fn consent_inspection_never_borrows_a_writer() {
+    use crate::workspace::lock::{LockMode, acquire_workspace_lock};
+
+    let temporary = tempfile::tempdir().expect("workspace");
+    let layout = WorkspaceLayout::new(temporary.path()).expect("layout");
+    let admission = acquire_workspace_lock(&layout, LockMode::Exclusive, "index").expect("lock");
+    let writer = open(layout.index_dir(), false);
+    let inspect =
+        || IndexStore::inspect_published(&layout, IndexStore::list_files).expect("inspect");
+    assert!(inspect().is_none(), "writer holds workspace admission");
+    drop(admission);
+    assert!(
+        inspect().is_none(),
+        "a writer is still open in the registry"
+    );
+    writer.close().expect("retire writer");
+    assert!(inspect().is_some(), "published data can now be inspected");
+    let _lock = acquire_workspace_lock(&layout, LockMode::Exclusive, "delete").expect("lock");
+    IndexStore::delete(layout.index_dir()).expect("no stale writer or inspector");
+}
+
+#[test]
+fn consent_inspection_leaves_graph_mode_to_the_first_reader() {
+    use crate::workspace::lock::{LockMode, acquire_workspace_lock};
+
+    let temporary = tempfile::tempdir().expect("workspace");
+    let layout = WorkspaceLayout::new(temporary.path()).expect("layout");
+    let admission = acquire_workspace_lock(&layout, LockMode::Exclusive, "index").expect("lock");
+    open(layout.index_dir(), false).close().expect("seed graph");
+    drop(admission);
+    for enabled in [true, false] {
+        let reader = IndexStore::inspect_published(&layout, |inspection| {
+            assert!(
+                !inspection.graph_enabled(),
+                "preflight does not open SQLite"
+            );
+            let reader = IndexStore::open(options(layout.index_dir(), true, enabled))?;
+            assert_eq!(reader.graph_enabled(), enabled);
+            Ok(reader)
+        })
+        .expect("inspect before first reader")
+        .expect("published snapshot");
+        assert!(
+            IndexStore::inspect_published(&layout, IndexStore::list_files)
+                .expect("inspect alongside an existing reader")
+                .is_some()
+        );
+        assert_eq!(reader.graph_enabled(), enabled);
+        reader.close().expect("close reader");
+    }
+}
 
 #[test]
 fn read_only_graph_enablement_is_preserved_when_sharing_handles() {

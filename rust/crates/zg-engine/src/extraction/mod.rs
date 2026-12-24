@@ -3,6 +3,7 @@
 mod chunking;
 mod embedding_input;
 mod extractors;
+pub(crate) mod image;
 mod service;
 mod source_map;
 #[cfg(test)]
@@ -14,6 +15,7 @@ pub(crate) use service::ExtractionOperation;
 pub(crate) use service::ExtractionRequest;
 pub(crate) use service::ExtractionService;
 pub(crate) use service::Preparation;
+pub(crate) use service::preview_fragments;
 pub(crate) use service::supports;
 
 // Extraction inputs and results.

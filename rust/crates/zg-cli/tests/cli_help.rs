@@ -71,6 +71,16 @@ fn every_documented_help_topic_is_available() {
 }
 
 #[test]
+fn auth_help_describes_workspace_and_command_permissions() {
+    let help = stdout(&["--help", "auth"]);
+    assert!(help.contains("zg --auth grant [root] --capability embedding --scope workspace\n"));
+    assert!(help.contains("all remote embedding models and endpoints"));
+    assert!(help.contains("images, including future watcher updates"));
+    assert!(help.contains("--allow-remote"));
+    assert!(!help.contains("--embedding") && !help.contains("--endpoint"));
+}
+
+#[test]
 fn integration_help_documents_pi_and_its_configuration_directory() {
     for topic in ["install", "uninstall"] {
         assert!(stdout(&["--help", topic]).contains("|pi|"));
@@ -80,6 +90,19 @@ fn integration_help_documents_pi_and_its_configuration_directory() {
     assert!(install.contains("timeout in seconds"));
     assert!(install.contains("zg --auth grant"));
     assert!(stdout(&["--help", "environment"]).contains("PI_CODING_AGENT_DIR"));
+}
+
+#[test]
+fn integration_help_describes_kiro_profile_selection() {
+    for topic in ["install", "uninstall"] {
+        let help = stdout(&["--help", topic]);
+        assert!(help.contains("|kiro|"));
+        assert!(help.contains("KIRO_HOME"));
+    }
+    let install = stdout(&["--help", "install"]);
+    assert!(install.contains("~/.kiro/settings/mcp.json"));
+    assert!(install.contains("~/.kiro/steering/zvec-grep.md"));
+    assert!(stdout(&["--help", "environment"]).contains("KIRO_HOME"));
 }
 
 #[test]
@@ -94,7 +117,8 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
     assert!(help.contains("zg --rg --help"));
     assert!(help.contains("--sort path"));
     assert!(help.contains("default: short"));
-    assert!(help.contains("TTY affects only color"));
+    assert!(help.contains("Image hits show one ranked path per line by default"));
+    assert!(help.contains("--preview detail for image format and byte count"));
     assert!(!help.contains("--human"));
     assert!(!help.contains("zg query"));
 }
@@ -113,6 +137,13 @@ fn rg_help_is_provided_by_the_embedded_ripgrep() {
 fn models_help_uses_the_rust_transformers_backend_name() {
     let help = stdout(&["--help", "models"]);
     assert!(help.contains("local/all-minilm-l6-v2"));
+    for model in ["local/embeddinggemma-2", "qwen/qwen3-vl-embedding"] {
+        assert!(
+            help.lines()
+                .any(|line| line.contains(model) && line.contains("text,image"))
+        );
+    }
+    assert!(help.contains("555 MB of additional vision weights"));
     assert!(help.contains("  transformers\n"));
     assert!(!help.contains("transformers-js"));
 }
@@ -135,6 +166,15 @@ fn index_help_uses_root_paths_without_workspace_names() {
 #[test]
 fn index_help_distinguishes_explicit_indexing_from_automatic_search_indexing() {
     let help = stdout(&["--help", "index"]);
+    for option in [
+        "text=<model|default>",
+        "image=<model|default>",
+        "--image[=auto|true|false]",
+        "--image=false",
+        "local/embeddinggemma-2",
+    ] {
+        assert!(help.contains(option), "{help}");
+    }
     assert!(
         help.contains("workspace recommendation: local/potion-code-16m-v2"),
         "{help}"

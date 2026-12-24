@@ -8,10 +8,10 @@ const SHORT_LINES: usize = 24;
 const SHORT_BYTES: usize = 3 * 1024;
 const FULL_BYTES: usize = 16 * 1024;
 
-pub(super) fn capture(
+pub(super) fn capture<I>(
     mode: DefinitionPreview,
     declaration: bool,
-    content: &Content,
+    content: &Content<I>,
 ) -> Option<DefinitionSource> {
     let (Content::Code(text) | Content::Text(text)) = content else {
         return None;

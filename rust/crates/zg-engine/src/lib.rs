@@ -19,7 +19,7 @@ mod utils;
 mod workspace;
 
 use api::{
-    context::{ContextOptions, ContextResult},
+    context::{ContextOptions, ContextResult, PreparedContext},
     definitions::{DefinitionOptions, DefinitionResult},
     files::{FilesOptions, FilesResult},
     index::{IndexOptions, IndexResult},
@@ -47,6 +47,7 @@ pub struct ZvecGrep {
 pub struct WorkspaceWatch {
     pub session: std::sync::Arc<dyn zg_host_native::WorkspaceWatchSessionPort>,
     pub scan: api::index::options::ScanRules,
+    pub images_enabled: bool,
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -60,7 +61,7 @@ impl ZvecGrep {
 
     pub async fn context(&self, options: ContextOptions) -> EngineResult<ContextResult> {
         self.service
-            .context(options)
+            .context(options, None)
             .await
             .map_err(|error| error.report_here())
     }
@@ -108,8 +109,21 @@ impl ZvecGrep {
         &self,
         options: ContextOptions,
     ) -> EngineResult<ContextResult> {
+        if options.rg {
+            return self.context(options).await;
+        }
+        self.prepared_context_after_refresh(options.prepare_for_refresh().await?)
+            .await
+    }
+
+    /// Run a query prepared with [`ContextOptions::prepare_for_refresh`] before
+    /// the coordinator waited for indexing. File inputs are never reopened.
+    pub async fn prepared_context_after_refresh(
+        &self,
+        prepared: PreparedContext,
+    ) -> EngineResult<ContextResult> {
         self.service
-            .context_after_refresh(options)
+            .context(prepared.options, Some(prepared.request))
             .await
             .map_err(|error| error.report_here())
     }
@@ -231,7 +245,11 @@ impl ZvecGrep {
         let workspace = info
             .workspace_index
             .ok_or_else(|| EngineError::invalid_argument("workspace configuration is missing"))?;
-        let root = file_selection::ScanPolicy::root_spec(&workspace.root, &workspace.scan)?;
+        let root = file_selection::ScanPolicy::root_spec(
+            &workspace.root,
+            &workspace.scan,
+            workspace.image_embedding.is_some(),
+        )?;
         let session = zg_host_native::NativeWatcherFactory::default()
             .watch(&zg_host_native::WatchRequest { root }, control)
             .await
@@ -239,6 +257,7 @@ impl ZvecGrep {
         Ok(WorkspaceWatch {
             session,
             scan: workspace.scan,
+            images_enabled: workspace.image_embedding.is_some(),
         })
     }
 

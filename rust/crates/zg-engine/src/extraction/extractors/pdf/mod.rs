@@ -19,6 +19,7 @@ mod enhancement;
 mod filter;
 mod render;
 mod service;
+pub(in crate::extraction) use render::native_text;
 pub(crate) use service::{PdfExtractionError, PdfExtractionPort, PdfExtractionService};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

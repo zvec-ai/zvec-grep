@@ -2,9 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use zg_app::{
-    ColorMode, OutputOptions, PreviewMode, write_context_status, write_context_with_options,
-};
+use zg_app::{PreviewMode, write_context_status, write_mcp_context};
 use zg_engine::api::context::ContextResult;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -31,20 +29,12 @@ pub(crate) fn format_search_result(reply: &ContextResult, preview: SearchPreview
         bytes.extend(diagnostics);
         bytes.push(b'\n');
     }
-    write_context_with_options(
-        &mut bytes,
-        reply,
-        OutputOptions {
-            preview: match preview {
-                SearchPreview::Short => PreviewMode::Short,
-                SearchPreview::Full => PreviewMode::Full,
-            },
-            color: ColorMode::Never,
-            ..OutputOptions::default()
-        },
-        false,
-    )
-    .expect("writing search output to a byte buffer cannot fail");
+    let preview = match preview {
+        SearchPreview::Short => PreviewMode::Short,
+        SearchPreview::Full => PreviewMode::Full,
+    };
+    write_mcp_context(&mut bytes, reply, preview)
+        .expect("writing search output to a byte buffer cannot fail");
     String::from_utf8(bytes).expect("search output is UTF-8")
 }
 

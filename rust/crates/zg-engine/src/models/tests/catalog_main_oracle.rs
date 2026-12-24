@@ -66,6 +66,7 @@ fn entry_value(entry: EmbeddingCatalogEntry) -> Value {
             model,
             uri,
             cache_file,
+            projector: _,
             download,
             dimension,
             metric,

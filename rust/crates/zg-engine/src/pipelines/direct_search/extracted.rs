@@ -5,7 +5,7 @@ use crate::{
         ContentRange, ContextContentRole, ContextItem, ContextItemKind, ContextItemStatus,
         MatchedBy,
     },
-    domain::{Content, Entity, FileRecord, WorkspaceLayout},
+    domain::{Content, ContentKind, FileRecord, IndexedEntity, WorkspaceLayout},
     pipelines::{
         freshness::file_freshness_status,
         indexed_search::writer::WriterContexts,
@@ -42,7 +42,7 @@ pub(super) struct EntityMatches {
     pub hits: Vec<PatternMatch>,
     path: PathBuf,
     status: ContextItemStatus,
-    entity: Entity,
+    entity: IndexedEntity,
 }
 
 pub(super) fn index_warning(path: &Path, error: EngineError) -> EngineResult<String> {
@@ -174,7 +174,7 @@ pub(super) fn indexed_entities(
     storage: &IndexStore,
     root: &Path,
     path: &Path,
-) -> EngineResult<Option<(FileRecord, Vec<Entity>)>> {
+) -> EngineResult<Option<(FileRecord, Vec<IndexedEntity>)>> {
     let Ok(relative) = path.strip_prefix(root) else {
         return Ok(None);
     };
@@ -213,7 +213,7 @@ fn search_store(
             result.unavailable.push(path.clone());
             continue;
         };
-        let status = file_freshness_status(root, &file);
+        let status = file_freshness_status(root, &file, ContentKind::Text);
         let mut state = ExtractedFileState::default();
         for entity in entities {
             if let Content::Text(text) | Content::Code(text) = entity.content() {

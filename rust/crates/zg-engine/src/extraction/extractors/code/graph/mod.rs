@@ -29,6 +29,7 @@
 //! buffers into in-file resolved edges and pending references.
 
 mod collector;
+pub(super) mod kotlin;
 mod partition;
 mod preprocessor;
 mod vocabulary;
@@ -258,8 +259,8 @@ pub(crate) struct RustScopeTables {
 pub(crate) struct WalkContext {
     /// Offsets of temporary empty bodies in recovered C++ signature pairs.
     pub(super) cpp_shared_bodies: Vec<usize>,
-    /// Shared executable owner for C# top-level statements; absent in other languages.
-    pub(crate) csharp_entry: Option<usize>,
+    /// Shared executable owner for C# top-level statements and Kotlin scripts.
+    pub(crate) script_entry: Option<usize>,
     /// Conditional declarations retain their names without proving graph targets.
     pub(crate) conditional_entities: HashSet<usize>,
     resolved_edges: Vec<WalkEdge>,
@@ -325,7 +326,7 @@ impl WalkContext {
     fn with_collection(collecting: bool) -> Self {
         Self {
             cpp_shared_bodies: Vec::new(),
-            csharp_entry: None,
+            script_entry: None,
             conditional_entities: HashSet::new(),
             resolved_edges: Vec::new(),
             name_edges: Vec::new(),

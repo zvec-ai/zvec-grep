@@ -50,6 +50,7 @@ async fn scan(
                         }
                         .apply(options)
                         .expect("scan rules"),
+                        false,
                     )
                     .expect("policy"),
                 ],
@@ -239,7 +240,7 @@ async fn walked_children_keep_file_rules_and_scoped_roots_check_their_ancestors(
     );
 
     for entry in ["blocked/api", "blocked/api/main.rs"] {
-        let mut spec = ScanPolicy::root_spec(root, &rules).expect("policy");
+        let mut spec = ScanPolicy::root_spec(root, &rules, false).expect("policy");
         spec.path = root.join(entry);
         let snapshot = NativeScanner::new()
             .discover(

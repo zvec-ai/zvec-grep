@@ -82,6 +82,10 @@ pub(super) fn import_vocabulary_for(format: FileFormat) -> Option<ImportVocabula
             // the first identifier-like named child instead.
             module_fields: &[],
         },
+        FileFormat::Kotlin => ImportVocabulary {
+            import_types: &["import"],
+            module_fields: &[],
+        },
         FileFormat::CSharp => ImportVocabulary {
             import_types: &["using_directive"],
             module_fields: &[],
