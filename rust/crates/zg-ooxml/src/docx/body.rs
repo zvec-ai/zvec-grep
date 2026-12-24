@@ -46,6 +46,8 @@ pub struct StoryContext<'a> {
     pub diagnostics: Vec<String>,
     pub referenced_media_set: HashSet<String>,
     pub referenced_media_order: Vec<String>,
+    /// True when `<w:lastRenderedPageBreak/>` was observed in the main document body.
+    pub has_cached_page_breaks: bool,
 }
 
 /// O(1) rollback checkpoint for deleted table rows (`<w:trPr>/<w:del/>`) so dropped rows never
@@ -185,6 +187,8 @@ struct SdtFrame {
 struct TableFrame {
     depth: usize,
     table_id: u32,
+    body_table_index: Option<u32>,
+    cached_page: Option<u32>,
     declared_grid_cols: u32,
     rows: Vec<RawTableRow>,
     cur_row: Option<RawTableRow>,
@@ -235,6 +239,9 @@ struct SequencedHyperlink {
 #[derive(Debug, Clone)]
 struct ParagraphState {
     depth: usize,
+    body_para_index: Option<u32>,
+    body_para_end_index: Option<u32>,
+    cached_page: Option<u32>,
     style_id: Option<String>,
     direct_outline_lvl: Option<u8>,
     direct_num_pr: Option<NumPr>,
@@ -256,9 +263,17 @@ struct ParagraphState {
 }
 
 impl ParagraphState {
-    const fn new(depth: usize, in_subcontainer: bool) -> Self {
+    const fn new(
+        depth: usize,
+        in_subcontainer: bool,
+        body_para_index: Option<u32>,
+        cached_page: Option<u32>,
+    ) -> Self {
         Self {
             depth,
+            body_para_index,
+            body_para_end_index: body_para_index,
+            cached_page,
             style_id: None,
             direct_outline_lvl: None,
             direct_num_pr: None,
@@ -319,6 +334,15 @@ impl ParagraphState {
         self.text_boxes.extend(next.text_boxes);
         self.has_non_formula_content |= next.has_non_formula_content;
         self.has_seq_field |= next.has_seq_field;
+        if let Some(next_end) = next.body_para_end_index.or(next.body_para_index) {
+            if self.body_para_index.is_none() {
+                self.body_para_index = next.body_para_index;
+            }
+            self.body_para_end_index = Some(next_end);
+        }
+        if self.cached_page.is_none() {
+            self.cached_page = next.cached_page;
+        }
         // Propagate continuation if the merged paragraph ALSO has a deleted pilcrow!
         self.para_mark_deleted = next.para_mark_deleted;
     }
@@ -403,6 +427,10 @@ struct StoryParser<'a, 'b> {
     root_blocks: Vec<WordBlock>,
     root_pending_merge: Option<ParagraphState>,
     para_ordinal: u32,
+    next_body_para_index: u32,
+    next_body_table_index: u32,
+    cached_page: u32,
+    has_last_rendered_page_break: bool,
     tables: Vec<TableFrame>,
     sdts: Vec<SdtFrame>,
     fields: Vec<FieldFrame>,
@@ -445,6 +473,10 @@ impl<'a, 'b> StoryParser<'a, 'b> {
             root_blocks: Vec::new(),
             root_pending_merge: None,
             para_ordinal: 0,
+            next_body_para_index: 1,
+            next_body_table_index: 1,
+            cached_page: 1,
+            has_last_rendered_page_break: false,
             tables: Vec::new(),
             sdts: Vec::new(),
             fields: Vec::new(),
@@ -519,10 +551,18 @@ impl<'a, 'b> StoryParser<'a, 'b> {
             self.story_ctx,
         )?;
 
+        if self.require_document_root {
+            if self.has_last_rendered_page_break {
+                self.story_ctx.has_cached_page_breaks = true;
+            } else {
+                clear_cached_pages(&mut self.root_blocks);
+            }
+        }
+
         Ok(self.root_blocks)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn on_start_or_empty(
         &mut self,
         reader: &quick_xml::NsReader<&[u8]>,
@@ -611,7 +651,19 @@ impl<'a, 'b> StoryParser<'a, 'b> {
 
         if ns == OoxmlNs::Word && local == "p" && self.cur_para.is_none() {
             let sub = self.in_subcontainer || !self.tables.is_empty();
-            let p = ParagraphState::new(cur_depth, sub);
+            let is_direct_body_para = self.require_document_root
+                && self.body_depth.is_some_and(|d| cur_depth == d + 1)
+                && self.tables.is_empty()
+                && self.sdts.is_empty();
+            let body_para_index = if is_direct_body_para {
+                let idx = self.next_body_para_index;
+                self.next_body_para_index = self.next_body_para_index.saturating_add(1);
+                Some(idx)
+            } else {
+                None
+            };
+            let cached_page = self.require_document_root.then_some(self.cached_page);
+            let p = ParagraphState::new(cur_depth, sub, body_para_index, cached_page);
             if is_empty {
                 finish_paragraph(
                     p,
@@ -815,9 +867,23 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                 )?;
                 let tid = self.story_ctx.next_table_id;
                 self.story_ctx.next_table_id = self.story_ctx.next_table_id.saturating_add(1);
+                let is_direct_body_table = self.require_document_root
+                    && self.body_depth.is_some_and(|d| cur_depth == d + 1)
+                    && self.tables.is_empty()
+                    && self.sdts.is_empty();
+                let body_table_index = if is_direct_body_table {
+                    let idx = self.next_body_table_index;
+                    self.next_body_table_index = self.next_body_table_index.saturating_add(1);
+                    Some(idx)
+                } else {
+                    None
+                };
+                let cached_page = self.require_document_root.then_some(self.cached_page);
                 self.tables.push(TableFrame {
                     depth: cur_depth,
                     table_id: tid,
+                    body_table_index,
+                    cached_page,
                     declared_grid_cols: 0,
                     rows: Vec::new(),
                     cur_row: None,
@@ -1207,6 +1273,18 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                     p.text.push('\t');
                 }
             }
+            "lastRenderedPageBreak" => {
+                if self.require_document_root {
+                    self.has_last_rendered_page_break = true;
+                    self.cached_page = self.cached_page.saturating_add(1);
+                    if let Some(p) = self.cur_para.as_mut()
+                        && p.text.trim().is_empty()
+                        && !p.has_non_formula_content
+                    {
+                        p.cached_page = Some(self.cached_page);
+                    }
+                }
+            }
             "br" => {
                 if run_visible(
                     self.cur_para.as_ref(),
@@ -1567,13 +1645,15 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                 {
                     emit_paragraph_into(pm, &mut cell.blocks, &mut self.para_ordinal, self.story_ctx)?;
                 }
-                let resolved = finalize_table(
+                let mut resolved = finalize_table(
                     done_t.table_id,
                     done_t.declared_grid_cols,
                     None,
                     done_t.rows,
                     self.story_ctx.limits.max_table_cells,
                 )?;
+                resolved.body_table_index = done_t.body_table_index;
+                resolved.cached_page = done_t.cached_page;
                 if let Some(parent_cell) = self.tables.last_mut().and_then(|pt| pt.cur_cell.as_mut()) {
                     parent_cell.blocks.push(WordBlock::Table(resolved));
                 } else {
@@ -2086,6 +2166,9 @@ fn emit_paragraph_into(
         let endnote_refs = para.endnote_refs.into_iter().map(|(r, _)| r).collect();
         out.push(WordBlock::Paragraph(WordParagraph {
             ordinal: ord,
+            body_para_index: para.body_para_index,
+            body_para_end_index: para.body_para_end_index,
+            cached_page: para.cached_page,
             heading_level,
             is_toc,
             list_marker,
@@ -2200,4 +2283,22 @@ fn is_equation_number_core(core: &str) -> bool {
         }
     }
     has_digit
+}
+
+fn clear_cached_pages(blocks: &mut [WordBlock]) {
+    for block in blocks {
+        match block {
+            WordBlock::Paragraph(p) => p.cached_page = None,
+            WordBlock::Table(t) => {
+                t.cached_page = None;
+                for row in &mut t.rows {
+                    for cell in &mut row.cells {
+                        clear_cached_pages(&mut cell.blocks);
+                    }
+                }
+            }
+            WordBlock::TextBox { blocks: inner, .. } => clear_cached_pages(inner),
+            WordBlock::Formula(_) => {}
+        }
+    }
 }

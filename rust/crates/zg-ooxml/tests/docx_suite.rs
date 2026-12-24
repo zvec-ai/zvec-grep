@@ -2090,3 +2090,72 @@ fn s02_r3_docx_media_preflight_exact_opc_encoding_and_budget_semantics() {
         "S02-R3: package exceeding cumulative preflight decompression budget must return Uncertain"
     );
 }
+
+#[test]
+fn body_ordinals_align_with_python_docx_and_track_cached_page_breaks() {
+    // Layout in `<w:body>`:
+    //   doc.paragraphs[0] -> p#1: Heading "3. 违约责任" (page 1)
+    //   doc.paragraphs[1] -> p#2: empty spacer `<w:p/>` (skipped from logical blocks, MUST still advance index!)
+    //   doc.tables[0]     -> table#1 (contains nested table & cell paragraphs that MUST NOT advance body indices)
+    //   doc.paragraphs[2] -> p#3: "Paragraph A " with deleted pilcrow merged with
+    //   doc.paragraphs[3] -> p#4: "and B"  => merged paragraph covers p#3-4
+    //   doc.paragraphs[4] -> p#5: starts with `<w:lastRenderedPageBreak/>` => cached_page = 2
+    //   doc.tables[1]     -> table#2 (cached_page = 2)
+    let body_with_breaks = r"
+        <w:p><w:r><w:t>3. 违约责任</w:t></w:r></w:p>
+        <w:p/>
+        <w:tbl>
+          <w:tr><w:tc>
+            <w:p><w:r><w:t>Outer cell</w:t></w:r></w:p>
+            <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nested cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+          </w:tc></w:tr>
+        </w:tbl>
+        <w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>Paragraph A </w:t></w:r></w:p>
+        <w:p><w:r><w:t>and B</w:t></w:r></w:p>
+        <w:p><w:r><w:lastRenderedPageBreak/><w:t>Page two body</w:t></w:r></w:p>
+        <w:tbl>
+          <w:tr><w:tc><w:p><w:r><w:t>Table two row 1</w:t></w:r></w:p></w:tc></w:tr>
+        </w:tbl>
+    ";
+    let docx_bytes = make_docx(body_with_breaks, None, None, None, "", &[]);
+    let parsed = parse_docx(&docx_bytes, &OoxmlLimits::default()).expect("parse docx with breaks");
+    assert!(parsed.document.has_cached_page_breaks);
+
+    let mut body_paras = Vec::new();
+    let mut body_tables = Vec::new();
+    for block in &parsed.document.blocks {
+        match block {
+            WordBlock::Paragraph(p) => body_paras.push((
+                p.text.as_str(),
+                p.body_para_index,
+                p.body_para_end_index,
+                p.cached_page,
+            )),
+            WordBlock::Table(t) => body_tables.push((t.body_table_index, t.cached_page)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        body_paras,
+        vec![
+            ("3. 违约责任", Some(1), Some(1), Some(1)),
+            ("Paragraph A and B", Some(3), Some(4), Some(1)),
+            ("Page two body", Some(5), Some(5), Some(2)),
+        ]
+    );
+    assert_eq!(body_tables, vec![(Some(1), Some(1)), (Some(2), Some(2))]);
+
+    // Without `<w:lastRenderedPageBreak/>`, cached_page MUST be None everywhere!
+    let body_no_breaks = body_with_breaks.replace("<w:lastRenderedPageBreak/>", "");
+    let docx_no_breaks = make_docx(&body_no_breaks, None, None, None, "", &[]);
+    let parsed_no_breaks =
+        parse_docx(&docx_no_breaks, &OoxmlLimits::default()).expect("parse docx without breaks");
+    assert!(!parsed_no_breaks.document.has_cached_page_breaks);
+    for block in &parsed_no_breaks.document.blocks {
+        match block {
+            WordBlock::Paragraph(p) => assert_eq!(p.cached_page, None),
+            WordBlock::Table(t) => assert_eq!(t.cached_page, None),
+            _ => {}
+        }
+    }
+}

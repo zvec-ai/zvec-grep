@@ -2508,3 +2508,131 @@ async fn d08_r3_version_probe_inherited_stdout_and_saturated_permit_wait_bounded
     .expect("both permits released after workers exit");
     assert_eq!(workers_done.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn word_extraction_populates_python_docx_coordinates_and_optional_approx_page() {
+    use crate::domain::{EntityMetadata, WordLocationPart};
+
+    // Document layout in `<w:body>`:
+    //   p#1: Heading1 "3. 违约责任"
+    //   p#2: Heading2 "3.1 一般条款"
+    //   p#3: body prose "一般违约说明。"
+    //   p#4: Heading2 "3.2 赔偿上限" (preceded by `<w:lastRenderedPageBreak/>` -> cached page 2)
+    //   table#1: 2-row table under "3.2 赔偿上限" (only non-heading content -> part=table, table#1 r1-2)
+    //   p#5: Heading2 "3.3 免责条款"
+    //   p#6: empty spacer `<w:p/>`
+    //   p#7: body prose "不可抗力免责。"
+    let body_xml = r#"
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>3. 违约责任</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>3.1 一般条款</w:t></w:r></w:p>
+        <w:p><w:r><w:t>一般违约说明。</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:lastRenderedPageBreak/><w:t>3.2 赔偿上限</w:t></w:r></w:p>
+        <w:tbl>
+          <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>情形</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>上限</w:t></w:r></w:p></w:tc></w:tr>
+          <w:tr><w:tc><w:p><w:r><w:t>违约</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>20%</w:t></w:r></w:p></w:tc></w:tr>
+        </w:tbl>
+        <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>3.3 免责条款</w:t></w:r></w:p>
+        <w:p/>
+        <w:p><w:r><w:t>不可抗力免责。</w:t></w:r></w:p>
+    "#;
+    let wrap_doc = |body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>{body}</w:body>
+</w:document>"#
+        )
+    };
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Heading1"><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading2"><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>
+</w:styles>"#;
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
+
+    let bytes = build_docx(&wrap_doc(body_xml), Some(styles_xml), Some(rels_xml), &[]);
+    let svc = WordExtractionService::with_ports(
+        Arc::new(DisabledWordPaginator),
+        Arc::new(zg_ooxml::formula::LatexRustFormulaRenderer::new()),
+    );
+    let WordPrepareOutcome::Prepared(prepared) = svc
+        .prepare(
+            &SourcePath::new("docs/msa.docx").expect("source path"),
+            bytes,
+            false,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected prepared docx");
+    };
+    let out = extract(&prepared, ChunkOptions::default(), false).expect("extract");
+
+    let find_meta = |heading: &str| {
+        out.fragments
+            .iter()
+            .find_map(|e| match &e.metadata {
+                Some(EntityMetadata::Word(w)) if w.heading.as_deref() == Some(heading) => Some(w),
+                _ => None,
+            })
+            .expect("section meta")
+    };
+
+    let s31 = find_meta("3.1 一般条款");
+    assert_eq!(s31.location_part, Some(WordLocationPart::Body));
+    assert_eq!(s31.body_para_range, Some((2, 3)));
+    assert_eq!(s31.approx_page, Some(1));
+    assert_eq!(s31.location_label(), "3. 违约责任 > 3.1 一般条款 | body p#2-3");
+
+    let s32 = find_meta("3.2 赔偿上限");
+    assert_eq!(s32.location_part, Some(WordLocationPart::Table));
+    assert_eq!(s32.body_table_index, Some(1));
+    assert_eq!(s32.table_row_range, Some((1, 2)));
+    assert_eq!(s32.approx_page, Some(2));
+    assert_eq!(s32.location_label(), "3. 违约责任 > 3.2 赔偿上限 | table#1 r1-2");
+
+    // Empty `<w:p/>` at p#6 MUST keep p#7 aligned with `python-docx` `doc.paragraphs[6]`!
+    let s33 = find_meta("3.3 免责条款");
+    assert_eq!(s33.location_part, Some(WordLocationPart::Body));
+    assert_eq!(s33.body_para_range, Some((5, 7)));
+    assert_eq!(s33.approx_page, Some(2));
+    assert_eq!(s33.location_label(), "3. 违约责任 > 3.3 免责条款 | body p#5-7");
+
+    // Without `<w:lastRenderedPageBreak/>`, approx_page MUST be None across every entity!
+    let bytes_no_breaks = build_docx(
+        &wrap_doc(&body_xml.replace("<w:lastRenderedPageBreak/>", "")),
+        Some(styles_xml),
+        Some(rels_xml),
+        &[],
+    );
+    let WordPrepareOutcome::Prepared(prepared_nb) = svc
+        .prepare(
+            &SourcePath::new("docs/msa_no_breaks.docx").expect("source path"),
+            bytes_no_breaks,
+            false,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepare no breaks")
+    else {
+        panic!("expected prepared docx");
+    };
+    let out_nb = extract(&prepared_nb, ChunkOptions::default(), false).expect("extract no breaks");
+    for entity in &out_nb.fragments {
+        if let Some(EntityMetadata::Word(w)) = &entity.metadata {
+            assert_eq!(
+                w.approx_page, None,
+                "approx_page must stay None without <w:lastRenderedPageBreak/>"
+            );
+        }
+    }
+}

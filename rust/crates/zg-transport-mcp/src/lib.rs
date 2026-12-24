@@ -2676,7 +2676,9 @@ const fn is_false(value: &bool) -> bool {
 }
 
 fn context_result_to_tool_result(reply: &ContextResult) -> CallToolResult {
-    CallToolResult::success(vec![ContentBlock::text(rg_format::format(reply))])
+    let mut result = CallToolResult::success(vec![ContentBlock::text(rg_format::format(reply))]);
+    result.structured_content = Some(search_format::structured_rg_payload(reply));
+    result
 }
 
 #[cfg(test)]
@@ -2692,6 +2694,7 @@ fn search_result_to_tool_result_with_budget(
     let mut result = CallToolResult::success(vec![ContentBlock::text(
         search_format::format_search_result(reply, preview),
     )]);
+    result.structured_content = Some(search_format::structured_search_payload(reply));
     if !reply.stage_traces.is_empty() {
         // Keep observations out of the agent-visible search text. The caller owns
         // any aggregation and persistence; the stdio bridge forwards this metadata.
@@ -2864,7 +2867,9 @@ fn fit_search_result_to_budget(
                 &sliced, preview, media_plan, None, true,
             );
             append_budget_notice(&mut text, omitted_items, max_serialized_response_bytes);
-            CallToolResult::success(vec![ContentBlock::text(text)])
+            let mut candidate = CallToolResult::success(vec![ContentBlock::text(text)]);
+            candidate.structured_content = Some(search_format::structured_search_payload(&sliced));
+            candidate
         };
         let mut lo = 1usize;
         let mut hi = total_items - 1;
@@ -3065,19 +3070,28 @@ fn reply_has_media(reply: &ContextResult) -> bool {
             .any(|group| group.items.iter().any(|item| !item.media.is_empty()))
 }
 
-fn format_media_location(location: &zg_engine::api::context::result::MediaLocation) -> String {
+fn format_media_location(
+    location: &zg_engine::api::context::result::MediaLocation,
+) -> Option<String> {
     match location {
         zg_engine::api::context::result::MediaLocation::Word(loc) => {
             let agg = loc.to_aggregate();
-            zg_cli::format_word_pages(
-                &agg.verified_pages,
-                &agg.coarse_evidence_pages,
-                agg.completeness,
-                &agg.unavailable_reasons,
-            )
+            if !agg.verified_pages.is_empty()
+                || !agg.coarse_evidence_pages.is_empty()
+                || zg_cli::has_actionable_page_unavailable_reasons(&agg.unavailable_reasons)
+            {
+                Some(zg_cli::format_word_pages(
+                    &agg.verified_pages,
+                    &agg.coarse_evidence_pages,
+                    agg.completeness,
+                    &agg.unavailable_reasons,
+                ))
+            } else {
+                None
+            }
         }
         zg_engine::api::context::result::MediaLocation::Unavailable { reason } => {
-            format!("unavailable ({reason})")
+            Some(format!("unavailable ({reason})"))
         }
     }
 }
@@ -3095,13 +3109,15 @@ fn media_result_to_tool_result(media: &ReadMediaResult) -> CallToolResult {
         format!("path: {}", output_path(&media.relative_path).display()),
         format!("occurrence: {}", media.occurrence_id),
         format!("kind: {kind}"),
-        format!("pages: {}", format_media_location(&media.location)),
-        format!(
-            "rendition: {rendition} ({}x{}, {} bytes, resized: {})",
-            media.width, media.height, media.byte_size, media.resized
-        ),
-        format!("mime: {}", media.mime),
     ];
+    if let Some(pages) = format_media_location(&media.location) {
+        lines.push(format!("pages: {pages}"));
+    }
+    lines.push(format!(
+        "rendition: {rendition} ({}x{}, {} bytes, resized: {})",
+        media.width, media.height, media.byte_size, media.resized
+    ));
+    lines.push(format!("mime: {}", media.mime));
     if let Some(section) = media.section_path.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("section: {section}"));
     }
@@ -3159,17 +3175,19 @@ fn build_search_tool_result_with_plan(
                     .handle
                     .as_deref()
                     .map_or_else(String::new, |h| format!(" handle={h}"));
+                let pages_part = format_media_location(&media.location)
+                    .map_or_else(String::new, |p| format!(", pages: {p}"));
                 media_notes.push(format!(
-                    "  - #{index} [{}] {path_display} ({width}x{height}, {byte_size} bytes, resized: {resized}, pages: {}){handle_part}",
+                    "  - #{index} [{}] {path_display} ({width}x{height}, {byte_size} bytes, resized: {resized}{pages_part}){handle_part}",
                     media.occurrence_id,
-                    format_media_location(&media.location),
                 ));
             }
             zg_cli::MediaDeliveryStatus::Deduplicated { target_index } => {
+                let pages_part = format_media_location(&media.location)
+                    .map_or_else(String::new, |p| format!(" ({p})"));
                 media_notes.push(format!(
-                    "  - [{}] {path_display} ({}) -> attached image #{target_index} (deduplicated)",
+                    "  - [{}] {path_display}{pages_part} -> attached image #{target_index} (deduplicated)",
                     media.occurrence_id,
-                    format_media_location(&media.location),
                 ));
             }
             zg_cli::MediaDeliveryStatus::Omitted { reason } => {
@@ -3207,6 +3225,7 @@ fn build_search_tool_result_with_plan(
     content.push(ContentBlock::text(text));
     content.extend(image_blocks.iter().cloned());
     let mut result = CallToolResult::success(content);
+    result.structured_content = Some(search_format::structured_search_payload(reply));
     if !reply.stage_traces.is_empty() {
         let mut metadata = serde_json::Map::new();
         metadata.insert(

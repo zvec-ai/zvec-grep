@@ -49,10 +49,10 @@ pub(super) fn write_items(
         if index > 0 {
             writeln!(writer)?;
         }
-        let suffix = if matches!(item.range, ContentRange::Pdf { .. } | ContentRange::Word { .. }) {
-            String::new()
-        } else {
-            format!(":{}", range_label(&item.range))
+        let suffix = match &item.range {
+            ContentRange::Pdf { .. } => String::new(),
+            ContentRange::Word { .. } => format!(" {}", format_word_header_bracket(item, &item.range)),
+            _ => format!(":{}", range_label(&item.range)),
         };
         let header = format!(
             "#{} {}{}",
@@ -145,26 +145,10 @@ pub(super) fn write_item_preview_with_plan(
                     .join(",")
             )?;
         }
-        ContentRange::Word {
-            verified_pages,
-            coarse_evidence_pages,
-            completeness,
-            unavailable_reasons,
-            ..
-        } => {
-            writeln!(
-                writer,
-                "{} {}",
-                theme.metadata_label("pages:"),
-                format_word_pages(
-                    verified_pages,
-                    coarse_evidence_pages,
-                    *completeness,
-                    unavailable_reasons
-                )
-            )?;
+        ContentRange::Word { .. } => {
             if preview_truncated
                 && let Some(agg) = item.locate_preview_pages(&preview.visible_byte_spans)
+                && (!agg.verified_pages.is_empty() || !agg.coarse_evidence_pages.is_empty())
             {
                 writeln!(
                     writer,
@@ -213,7 +197,9 @@ pub(super) fn write_item_preview_with_plan(
                     .join(",")
             )?;
         }
-        if *completeness != WordPageCompleteness::Complete && !unavailable_reasons.is_empty() {
+        if *completeness != WordPageCompleteness::Complete
+            && has_actionable_page_unavailable_reasons(unavailable_reasons)
+        {
             writeln!(
                 writer,
                 "{} {}",
@@ -250,12 +236,7 @@ pub(super) fn write_item_preview_with_plan(
                 writeln!(writer, "{} {scope}", theme.metadata_label("scope:"))?;
             }
         }
-        Some(EntityMetadata::Word(word)) => {
-            if let Some(section) = format_word_section(word.scope.as_deref(), word.heading.as_deref()) {
-                writeln!(writer, "{} {section}", theme.metadata_label("section:"))?;
-            }
-        }
-        Some(EntityMetadata::Markdown(_)) | None => {}
+        Some(EntityMetadata::Word(_) | EntityMetadata::Markdown(_)) | None => {}
     }
     if item.embedding_truncated {
         writeln!(
@@ -314,10 +295,89 @@ pub(super) fn write_item_preview_with_plan(
 #[must_use]
 pub fn format_word_section(scope: Option<&str>, heading: Option<&str>) -> Option<String> {
     match (scope, heading) {
-        (Some(s), Some(h)) => Some(format!("{} → {h}", s.replace("::", " → "))),
-        (None, Some(h)) => Some(h.to_owned()),
-        (Some(s), None) => Some(s.replace("::", " → ")),
-        (None, None) => None,
+        (Some(s), Some(h)) if !s.is_empty() => Some(format!("{} > {h}", s.replace("::", " > "))),
+        (None | Some(""), Some(h)) => Some(h.to_owned()),
+        (Some(s), None) if !s.is_empty() => Some(s.replace("::", " > ")),
+        _ => None,
+    }
+}
+
+/// Format sorted page numbers into compact ranges (e.g. `[8]` -> `"8"`, `[8, 9, 10]` -> `"8-10"`).
+#[must_use]
+pub fn format_page_numbers_compact(pages: &[u32]) -> String {
+    if pages.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let mut run_start = pages[0];
+    let mut run_end = pages[0];
+    for &p in &pages[1..] {
+        if p == run_end || p == run_end.saturating_add(1) {
+            run_end = p;
+        } else {
+            if run_start == run_end {
+                parts.push(run_start.to_string());
+            } else {
+                parts.push(format!("{run_start}-{run_end}"));
+            }
+            run_start = p;
+            run_end = p;
+        }
+    }
+    if run_start == run_end {
+        parts.push(run_start.to_string());
+    } else {
+        parts.push(format!("{run_start}-{run_end}"));
+    }
+    parts.join(",")
+}
+
+/// True when `reasons` contains an actionable pagination failure rather than simply
+/// default-disabled pagination (`PaginationDisabled`).
+#[must_use]
+pub fn has_actionable_page_unavailable_reasons(reasons: &[WordPageUnavailableReason]) -> bool {
+    reasons
+        .iter()
+        .any(|r| !matches!(r, WordPageUnavailableReason::PaginationDisabled))
+}
+
+/// Build the compact bracketed structural coordinate shown beside a Word (`.docx`) path:
+/// - `[3. 违约责任 > 3.2.1 赔偿上限 | body p#42-45 | ~p.8]`
+/// - `[3. 违约责任 > 3.2.1 赔偿上限 | table#2 r1-6]`
+/// - `[3. 违约责任 > 3.2.1 赔偿上限 | comment by Legal]`
+///
+/// Pagination is included only when verified pages exist (`p.N`) or cached
+/// `<w:lastRenderedPageBreak/>` / coarse evidence pages exist (`~p.N`).
+#[must_use]
+pub fn format_word_header_bracket(item: &ContextItem, range: &ContentRange) -> String {
+    let word = match &item.metadata {
+        Some(EntityMetadata::Word(w)) => Some(w),
+        _ => None,
+    };
+    let label = word.map_or_else(|| "body".to_owned(), zg_engine::api::context::result::WordMetadata::location_label);
+    let page_suffix = match range {
+        ContentRange::Word {
+            verified_pages,
+            coarse_evidence_pages,
+            ..
+        } => {
+            if !verified_pages.is_empty() {
+                Some(format!("p.{}", format_page_numbers_compact(verified_pages)))
+            } else if !coarse_evidence_pages.is_empty() {
+                Some(format!(
+                    "~p.{}",
+                    format_page_numbers_compact(coarse_evidence_pages)
+                ))
+            } else {
+                word.and_then(|w| w.approx_page)
+                    .map(|p| format!("~p.{p}"))
+            }
+        }
+        _ => word.and_then(|w| w.approx_page).map(|p| format!("~p.{p}")),
+    };
+    match page_suffix {
+        Some(pages) => format!("[{label} | {pages}]"),
+        None => format!("[{label}]"),
     }
 }
 

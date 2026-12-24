@@ -74,6 +74,14 @@ pub struct WordTableRow {
 pub struct WordTable {
     /// Deterministic table ID within the document (0-based in traversal order).
     pub table_id: u32,
+    /// One-based ordinal among direct `<w:tbl>` children of `word/document.xml <w:body>`,
+    /// aligned with `python-docx` (`doc.tables[body_table_index - 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_table_index: Option<u32>,
+    /// One-based cached page at the start of this table, populated only when the document
+    /// contains `<w:lastRenderedPageBreak/>` markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_page: Option<u32>,
     /// Total logical column count (`max(tblGrid, row widths)`).
     pub col_count: u32,
     /// Number of leading contiguous logical header rows (`tblHeader` starting at row 0).
@@ -223,6 +231,8 @@ pub fn finalize_table(
 
     Ok(WordTable {
         table_id,
+        body_table_index: None,
+        cached_page: None,
         col_count,
         logical_header_rows,
         parent_cell,

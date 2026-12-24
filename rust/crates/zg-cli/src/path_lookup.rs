@@ -189,6 +189,7 @@ fn write_current_text(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_detail_item(
     writer: &mut impl Write,
     item: &ContextItem,
@@ -205,10 +206,7 @@ fn write_detail_item(
             || "markdown".to_owned(),
             |heading| format!("heading {heading}"),
         ),
-        Some(EntityMetadata::Word(word)) => word.heading.as_ref().map_or_else(
-            || "word".to_owned(),
-            |heading| format!("section {heading}"),
-        ),
+        Some(EntityMetadata::Word(word)) => word.location_label(),
         None => match item.kind {
             ContextItemKind::LexicalMatch => "lexical_match".to_owned(),
             ContextItemKind::IndexedEntity => "indexed_entity".to_owned(),
@@ -229,13 +227,23 @@ fn write_detail_item(
     } else {
         &item.range
     };
-    writeln!(
-        writer,
-        "  {} {}  {} {status}",
-        theme.metadata_label("Range:"),
-        range_label(range),
-        theme.metadata_label("Status:")
-    )?;
+    if matches!(item.range, ContentRange::Word { .. }) {
+        writeln!(
+            writer,
+            "  {} {}  {} {status}",
+            theme.metadata_label("Location:"),
+            crate::render::format_word_header_bracket(item, range),
+            theme.metadata_label("Status:")
+        )?;
+    } else {
+        writeln!(
+            writer,
+            "  {} {}  {} {status}",
+            theme.metadata_label("Range:"),
+            range_label(range),
+            theme.metadata_label("Status:")
+        )?;
+    }
     match &item.metadata {
         Some(EntityMetadata::Code(code)) => {
             writeln!(
@@ -363,14 +371,7 @@ fn structural_label(item: &ContextItem) -> Option<String> {
                 .map_or_else(|| heading.clone(), |scope| format!("{scope} > {heading}"));
             Some(format!("heading {qualified}"))
         }
-        EntityMetadata::Word(word) => {
-            let heading = word.heading.as_ref()?;
-            let qualified = word
-                .scope
-                .as_ref()
-                .map_or_else(|| heading.clone(), |scope| format!("{scope} > {heading}"));
-            Some(format!("section {qualified}"))
-        }
+        EntityMetadata::Word(word) => Some(word.location_label()),
     }
 }
 
@@ -413,18 +414,22 @@ fn range_label(range: &ContentRange) -> String {
         ContentRange::Word {
             verified_pages,
             coarse_evidence_pages,
-            completeness,
-            unavailable_reasons,
             ..
-        } => format!(
-            "pages:{}",
-            crate::render::compact::format_word_pages(
-                verified_pages,
-                coarse_evidence_pages,
-                *completeness,
-                unavailable_reasons
-            )
-        ),
+        } => {
+            if !verified_pages.is_empty() {
+                format!(
+                    "p.{}",
+                    crate::render::format_page_numbers_compact(verified_pages)
+                )
+            } else if !coarse_evidence_pages.is_empty() {
+                format!(
+                    "~p.{}",
+                    crate::render::format_page_numbers_compact(coarse_evidence_pages)
+                )
+            } else {
+                "docx".to_owned()
+            }
+        }
     }
 }
 

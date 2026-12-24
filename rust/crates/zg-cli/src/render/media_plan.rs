@@ -12,7 +12,7 @@ use zg_engine::api::context::{
 
 use crate::theme::StatusTheme;
 
-use super::compact::format_word_pages;
+use super::compact::{format_word_pages, has_actionable_page_unavailable_reasons};
 
 /// Planned delivery disposition for a single media occurrence in a search response.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -180,20 +180,33 @@ pub(crate) fn write_media_line(
     } else {
         format!(" {desc}")
     };
-    let pages = match &media.location {
+    let pages: Option<String> = match &media.location {
         zg_engine::api::context::result::MediaLocation::Word(loc) => {
             let agg = loc.to_aggregate();
-            format_word_pages(
-                &agg.verified_pages,
-                &agg.coarse_evidence_pages,
-                agg.completeness,
-                &agg.unavailable_reasons,
-            )
+            if !agg.verified_pages.is_empty()
+                || !agg.coarse_evidence_pages.is_empty()
+                || has_actionable_page_unavailable_reasons(&agg.unavailable_reasons)
+            {
+                Some(format_word_pages(
+                    &agg.verified_pages,
+                    &agg.coarse_evidence_pages,
+                    agg.completeness,
+                    &agg.unavailable_reasons,
+                ))
+            } else {
+                None
+            }
         }
         zg_engine::api::context::result::MediaLocation::Unavailable { reason } => {
-            format!("unavailable ({reason})")
+            Some(format!("unavailable ({reason})"))
         }
     };
+    let pages_inline = pages
+        .as_deref()
+        .map_or_else(String::new, |p| format!(", pages: {p}"));
+    let pages_paren = pages
+        .as_deref()
+        .map_or_else(String::new, |p| format!(" (pages: {p})"));
     let handle_tail = media
         .handle
         .as_deref()
@@ -208,25 +221,25 @@ pub(crate) fn write_media_line(
             resized,
         } => writeln!(
             writer,
-            "{indent}{} #{index} [{kind}] {}{desc_part} ({width}x{height}, {byte_size} bytes, resized: {resized}, pages: {pages}) (attached){handle_tail}",
+            "{indent}{} #{index} [{kind}] {}{desc_part} ({width}x{height}, {byte_size} bytes, resized: {resized}{pages_inline}) (attached){handle_tail}",
             theme.metadata_label("media:"),
             media.occurrence_id,
         ),
         MediaDeliveryStatus::Deduplicated { target_index } => writeln!(
             writer,
-            "{indent}{} #{target_index} [{kind}] {}{desc_part} (pages: {pages}) (deduplicated -> #{target_index}){handle_tail}",
+            "{indent}{} #{target_index} [{kind}] {}{desc_part}{pages_paren} (deduplicated -> #{target_index}){handle_tail}",
             theme.metadata_label("media:"),
             media.occurrence_id,
         ),
         MediaDeliveryStatus::AvailableByHandle { index } => writeln!(
             writer,
-            "{indent}{} #{index} [{kind}] {}{desc_part} (pages: {pages}) (use --export-media, --media, or zvec_grep_read_media){handle_tail}",
+            "{indent}{} #{index} [{kind}] {}{desc_part}{pages_paren} (use --export-media, --media, or zvec_grep_read_media){handle_tail}",
             theme.metadata_label("media:"),
             media.occurrence_id,
         ),
         MediaDeliveryStatus::Omitted { reason } => writeln!(
             writer,
-            "{indent}{} [{kind}] {}{desc_part} (pages: {pages}) (omitted: {reason}){handle_tail}",
+            "{indent}{} [{kind}] {}{desc_part}{pages_paren} (omitted: {reason}){handle_tail}",
             theme.metadata_label("media:"),
             media.occurrence_id,
         ),

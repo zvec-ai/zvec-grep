@@ -294,6 +294,35 @@ pub enum WordUnitKind {
     Media,
 }
 
+/// Canonical OOXML container part reported in structured Word (`.docx`) locations.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordLocationPart {
+    #[default]
+    Body,
+    Table,
+    Header,
+    Footer,
+    Footnote,
+    Comment,
+    Textbox,
+}
+
+impl WordLocationPart {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::Table => "table",
+            Self::Header => "header",
+            Self::Footer => "footer",
+            Self::Footnote => "footnote",
+            Self::Comment => "comment",
+            Self::Textbox => "textbox",
+        }
+    }
+}
+
 /// Lightweight attachment reference stored on a Word section/body/proxy entity linking it
 /// to a persisted file-level [`super::MediaOccurrence`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -365,6 +394,10 @@ pub struct WordTableCellMeta {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WordTableMeta {
     pub table_id: u32,
+    /// One-based ordinal among direct `<w:tbl>` children of `word/document.xml <w:body>`,
+    /// aligned with `python-docx` (`doc.tables[body_table_index - 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_table_index: Option<u32>,
     pub col_count: u32,
     pub logical_header_rows: u32,
     /// Parent `(table_id, row_index, col_index)` when nested inside another table cell.
@@ -422,19 +455,162 @@ pub struct WordMetadata {
     pub note_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pagination_status: Option<WordDocumentPaginationStatus>,
+    /// Canonical Word container part (`body | table | header | footer | footnote | comment | textbox`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_part: Option<WordLocationPart>,
+    /// Inclusive one-based `<w:body>/<w:p>` paragraph range aligned with `python-docx`
+    /// (`doc.paragraphs[start - 1 .. end]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_para_range: Option<(u32, u32)>,
+    /// One-based `<w:body>/<w:tbl>` ordinal aligned with `python-docx` (`doc.tables[index - 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_table_index: Option<u32>,
+    /// Inclusive one-based row range (`r1-6`) within the owning table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_row_range: Option<(u32, u32)>,
+    /// One-based cached page derived strictly from `<w:lastRenderedPageBreak/>`, omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approx_page: Option<u32>,
+    /// Comment author when `location_part == Some(WordLocationPart::Comment)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 impl WordMetadata {
-    /// Formatted display breadcrumb (`scope -> heading`, `heading`, `scope`, or `owner_section_path`).
+    /// Ordered heading breadcrumb segments from root ancestor to current section heading.
+    #[must_use]
+    pub fn section_path_segments(&self) -> Vec<String> {
+        let mut segments = Vec::new();
+        if let Some(scope) = self.scope.as_deref() {
+            for seg in scope.split("::") {
+                let trimmed = seg.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_owned());
+                }
+            }
+        }
+        if let Some(heading) = self.heading.as_deref() {
+            let trimmed = heading.trim();
+            if !trimmed.is_empty() {
+                segments.push(trimmed.to_owned());
+            }
+        }
+        if segments.is_empty()
+            && let Some(owner) = self.owner_section_path.as_deref()
+        {
+            let sep = if owner.contains(" > ") {
+                " > "
+            } else if owner.contains(" → ") {
+                " → "
+            } else {
+                "::"
+            };
+            for seg in owner.split(sep) {
+                let trimmed = seg.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_owned());
+                }
+            }
+        }
+        segments
+    }
+
+    /// Formatted display breadcrumb (`scope > heading`, `heading`, `scope`, or `owner_section_path`).
     #[must_use]
     pub fn section_path(&self) -> Option<String> {
-        match (self.scope.as_deref(), self.heading.as_deref()) {
-            (Some(scope), Some(heading)) if !scope.is_empty() => {
-                Some(format!("{} → {heading}", scope.replace("::", " → ")))
+        let segments = self.section_path_segments();
+        (!segments.is_empty()).then(|| segments.join(" > "))
+    }
+
+    /// Effective Word container part, inferring cleanly from `unit_kind` for legacy persisted records.
+    #[must_use]
+    pub fn effective_part(&self) -> WordLocationPart {
+        if let Some(part) = self.location_part {
+            return part;
+        }
+        match self.unit_kind {
+            WordUnitKind::Table => WordLocationPart::Table,
+            WordUnitKind::Footnote | WordUnitKind::Endnote => WordLocationPart::Footnote,
+            WordUnitKind::Section
+            | WordUnitKind::Body
+            | WordUnitKind::Formula
+            | WordUnitKind::MediaProxy
+            | WordUnitKind::Media => WordLocationPart::Body,
+        }
+    }
+
+    /// Compact `python-docx`-aligned structural index (e.g. `p#42-45`, `table#2 r1-6`, `fn#1`).
+    #[must_use]
+    pub fn location_index(&self) -> Option<String> {
+        match self.effective_part() {
+            WordLocationPart::Body => self.body_para_range.map(|(start, end)| {
+                if start == end {
+                    format!("p#{start}")
+                } else {
+                    format!("p#{start}-{end}")
+                }
+            }),
+            WordLocationPart::Table => {
+                let table_num = self
+                    .body_table_index
+                    .or_else(|| self.table_id.map(|id| id.saturating_add(1)));
+                let rows = self.table_row_range.map(|(start, end)| {
+                    if start == end {
+                        format!("r{start}")
+                    } else {
+                        format!("r{start}-{end}")
+                    }
+                });
+                match (table_num, rows) {
+                    (Some(t), Some(r)) => Some(format!("table#{t} {r}")),
+                    (Some(t), None) => Some(format!("table#{t}")),
+                    (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                }
             }
-            (None | Some(""), Some(heading)) => Some(heading.to_owned()),
-            (Some(scope), None) if !scope.is_empty() => Some(scope.replace("::", " → ")),
-            _ => self.owner_section_path.clone(),
+            WordLocationPart::Footnote => self.note_id.map(|id| {
+                if self.unit_kind == WordUnitKind::Endnote {
+                    format!("en#{id}")
+                } else {
+                    format!("fn#{id}")
+                }
+            }),
+            WordLocationPart::Comment
+            | WordLocationPart::Header
+            | WordLocationPart::Footer
+            | WordLocationPart::Textbox => None,
+        }
+    }
+
+    /// Single-line structural location label (without approximate or verified page suffix), e.g.:
+    /// - `3. 违约责任 > 3.2.1 赔偿上限 | body p#42-45`
+    /// - `3. 违约责任 > 3.2.1 赔偿上限 | table#2 r1-6`
+    /// - `3. 违约责任 > 3.2.1 赔偿上限 | comment by Legal`
+    #[must_use]
+    pub fn location_label(&self) -> String {
+        let part = self.effective_part();
+        let index = self.location_index();
+        let part_segment = match part {
+            WordLocationPart::Body => match index {
+                Some(idx) => format!("body {idx}"),
+                None => "body".to_owned(),
+            },
+            WordLocationPart::Table => index.unwrap_or_else(|| "table".to_owned()),
+            WordLocationPart::Comment => match self.author.as_deref().map(str::trim) {
+                Some(author) if !author.is_empty() => format!("comment by {author}"),
+                _ => "comment".to_owned(),
+            },
+            WordLocationPart::Footnote => match index {
+                Some(idx) => format!("footnote {idx}"),
+                None => "footnote".to_owned(),
+            },
+            WordLocationPart::Header => "header".to_owned(),
+            WordLocationPart::Footer => "footer".to_owned(),
+            WordLocationPart::Textbox => "textbox".to_owned(),
+        };
+        match self.section_path() {
+            Some(section) => format!("{section} | {part_segment}"),
+            None => part_segment,
         }
     }
 }

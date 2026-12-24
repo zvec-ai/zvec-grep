@@ -4,7 +4,9 @@ mod media_plan;
 mod relationships;
 
 pub use compact::{
-    CompactRenderOverrides, format_unavailable_reasons, format_word_pages, format_word_section,
+    CompactRenderOverrides, format_page_numbers_compact, format_unavailable_reasons,
+    format_word_header_bracket, format_word_pages, format_word_section,
+    has_actionable_page_unavailable_reasons,
 };
 pub use media_plan::{MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry};
 pub use relationships::write_relationships;
@@ -271,33 +273,12 @@ pub(crate) fn write_word_rg_preview(
     item: &ContextItem,
     color: bool,
 ) -> io::Result<()> {
-    if let Some(zg_engine::api::context::result::EntityMetadata::Word(word)) = &item.metadata
-        && let Some(section) = compact::format_word_section(
-            word.scope.as_deref(),
-            word.heading.as_deref(),
-        )
-    {
-        writeln!(writer, "  section: {section}")?;
-    }
-    if let ContentRange::Word {
-        verified_pages,
-        coarse_evidence_pages,
-        completeness,
-        unavailable_reasons,
-        ..
-    } = item.excerpt_range.as_ref().unwrap_or(&item.range)
-    {
-        writeln!(
-            writer,
-            "  pages: {}",
-            compact::format_word_pages(
-                verified_pages,
-                coarse_evidence_pages,
-                *completeness,
-                unavailable_reasons
-            )
-        )?;
-    }
+    let active_range = item.excerpt_range.as_ref().unwrap_or(&item.range);
+    writeln!(
+        writer,
+        "  {}",
+        compact::format_word_header_bracket(item, active_range)
+    )?;
     if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
         writeln!(writer, "  status: possibly_stale")?;
     }
@@ -316,6 +297,7 @@ pub(crate) fn write_word_rg_preview(
                 unavailable_reasons,
                 ..
             } = window_range
+            && (!verified_pages.is_empty() || !coarse_evidence_pages.is_empty())
         {
             writeln!(
                 writer,
@@ -2083,8 +2065,6 @@ mod output_tests {
         )
         .expect("render word short preview");
         let rendered = String::from_utf8(buf).expect("UTF-8");
-        assert!(rendered.contains("section: Deployment → Canary → Rollback"), "{rendered}");
-        assert!(rendered.contains("pages: 8,9,10"), "{rendered}");
         assert!(rendered.contains("matched_pages: 9"), "{rendered}");
         assert!(rendered.contains("evidence_pages: 10"), "{rendered}");
         assert!(rendered.contains("note: embedding_input_truncated"), "{rendered}");
@@ -2094,6 +2074,26 @@ mod output_tests {
         assert!(
             rendered.contains("(use --export-media, --media, or zvec_grep_read_media) handle=zgmv1.signed.handle"),
             "{rendered}"
+        );
+
+        let mut indexed_wrap = indexed_result();
+        indexed_wrap.items = vec![item.clone()];
+        let mut indexed_buf = Vec::new();
+        write_context_with_options(
+            &mut indexed_buf,
+            &indexed_wrap,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render full word compact item");
+        let indexed_rendered = String::from_utf8(indexed_buf).expect("UTF-8");
+        assert!(
+            indexed_rendered.contains("[Deployment > Canary > Rollback | body | p.8-10]"),
+            "{indexed_rendered}"
         );
 
         // T06 + S07: Word `--rg` non-contiguous windows at page 2 and page 9 must omit gap text
@@ -2149,14 +2149,117 @@ mod output_tests {
         )
         .expect("render word rg");
         let rg_out = String::from_utf8(rg_buf).expect("UTF-8");
-        assert!(rg_out.contains("section: Deployment → Canary → Rollback"), "{rg_out}");
-        assert!(rg_out.contains("pages: 2,9"), "{rg_out}");
+        assert!(
+            rg_out.contains("[Deployment > Canary > Rollback | body | p.2,9]"),
+            "{rg_out}"
+        );
         assert!(rg_out.contains("[pages: 2]"), "window 1 page label missing: {rg_out}");
         assert!(rg_out.contains("[pages: 9]"), "window 2 page label missing: {rg_out}");
         assert!(rg_out.contains("page two match"), "{rg_out}");
         assert!(rg_out.contains("page nine match"), "{rg_out}");
         assert!(rg_out.contains("…"), "{rg_out}");
         assert!(!rg_out.contains("SECRET_GAP_TEXT_OMITTED"), "gap text leaked: {rg_out}");
+    }
+
+    #[test]
+    fn docx_entity_header_shows_structural_coordinates_and_omits_disabled_pagination() {
+        use zg_engine::api::context::result::{
+            WordLocationPart, WordMetadata, WordPageCompleteness, WordPageUnavailableReason,
+        };
+
+        let make_word_item = |rank: usize, metadata: WordMetadata, content: &str| {
+            let mut item = indexed_item();
+            item.rank = rank;
+            item.relative_path = "docs/msa.docx".into();
+            item.content = content.to_owned();
+            item.range = ContentRange::Word {
+                verified_pages: Vec::new(),
+                coarse_evidence_pages: Vec::new(),
+                completeness: WordPageCompleteness::Unavailable,
+                unavailable_reasons: vec![WordPageUnavailableReason::PaginationDisabled],
+                start_byte_offset: 0,
+                end_byte_offset: content.len(),
+            };
+            item.content_range = item.range.clone();
+            item.excerpt_range = Some(item.range.clone());
+            item.metadata = Some(EntityMetadata::Word(metadata));
+            item
+        };
+
+        let body_item = make_word_item(
+            1,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: Some(WordLocationPart::Body),
+                body_para_range: Some((42, 45)),
+                approx_page: Some(8),
+                ..WordMetadata::default()
+            },
+            "违约赔偿总额不超过合同总价的 20%。",
+        );
+        let table_item = make_word_item(
+            2,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: Some(WordLocationPart::Table),
+                body_table_index: Some(2),
+                table_row_range: Some((1, 6)),
+                ..WordMetadata::default()
+            },
+            "| 违约情形 | 赔偿比例 |",
+        );
+        let comment_item = make_word_item(
+            3,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: Some(WordLocationPart::Comment),
+                author: Some("Legal".into()),
+                ..WordMetadata::default()
+            },
+            "请确认间接损失豁免条款。",
+        );
+
+        let mut res = indexed_result();
+        res.items = vec![body_item, table_item, comment_item];
+        let mut out = Vec::new();
+        write_context_with_options(
+            &mut out,
+            &res,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render docx items");
+        let rendered = String::from_utf8(out).expect("UTF-8");
+        assert!(
+            rendered.contains("#1 docs/msa.docx [3. 违约责任 > 3.2.1 赔偿上限 | body p#42-45 | ~p.8]\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("#2 docs/msa.docx [3. 违约责任 > 3.2.1 赔偿上限 | table#2 r1-6]\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("#3 docs/msa.docx [3. 违约责任 > 3.2.1 赔偿上限 | comment by Legal]\n"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("pagination_disabled")
+                && !rendered.contains("pages: unavailable")
+                && !rendered.contains("preview_pages:")
+                && !rendered.contains("page_note:"),
+            "disabled pagination must stay completely silent: {rendered}"
+        );
+        assert!(
+            !rendered.contains("docs/msa.docx:1"),
+            "never emit derived line numbers for docx: {rendered}"
+        );
     }
 
     #[test]
@@ -2285,7 +2388,10 @@ mod output_tests {
         )
         .expect("render");
         let rendered = String::from_utf8(out).expect("utf8");
-        assert!(rendered.contains("pages: 8,9"), "{rendered}");
+        assert!(
+            rendered.contains("#1 runbook.docx [Deploy > Rollback | body | p.8-9]\n"),
+            "{rendered}"
+        );
         assert!(
             rendered.contains("preview_pages: 9\n"),
             "short preview showing only page 9 lines must project preview_pages: 9: {rendered}"

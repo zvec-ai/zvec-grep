@@ -56,6 +56,18 @@ pub enum WordBlock {
 pub struct WordParagraph {
     /// Deterministic zero-based ordinal among logical paragraphs in this story.
     pub ordinal: u32,
+    /// One-based index among direct `<w:p>` children of `word/document.xml <w:body>`,
+    /// aligned with `python-docx` (`doc.paragraphs[body_para_index - 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_para_index: Option<u32>,
+    /// Inclusive one-based end index when adjacent `<w:body>/<w:p>` elements were merged
+    /// via deleted paragraph marks (`<w:pPr>/<w:rPr>/<w:del/>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_para_end_index: Option<u32>,
+    /// One-based cached page derived strictly from `<w:lastRenderedPageBreak/>` markers.
+    /// Populated only when the document contains at least one `<w:lastRenderedPageBreak/>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_page: Option<u32>,
     /// Effective heading level `1..=9` if this paragraph is a real section heading (never set for TOC/tables/textboxes/notes).
     pub heading_level: Option<u8>,
     /// True if this paragraph belongs to a Table of Contents (SDT `Table of Contents`, `TOC1..9` style, or `TOC` field).
@@ -175,6 +187,9 @@ pub struct WordDocument {
     pub endnotes: Vec<WordNote>,
     /// Distinct media part paths referenced by non-hidden, non-OLE occurrences (for lazy on-demand blob loading).
     pub referenced_media_parts: Vec<String>,
+    /// True when the main document XML contains at least one `<w:lastRenderedPageBreak/>` marker.
+    #[serde(default)]
+    pub has_cached_page_breaks: bool,
     /// Non-fatal extraction diagnostics (non-standard encodings, high compression ratio, capped media/cells, etc.).
     pub diagnostics: Vec<String>,
 }
@@ -259,6 +274,7 @@ pub fn parse_docx<'a>(bytes: &'a [u8], limits: &OoxmlLimits) -> Result<DocxParse
         diagnostics: Vec::new(),
         referenced_media_set: HashSet::new(),
         referenced_media_order: Vec::new(),
+        has_cached_page_breaks: false,
     };
 
     let blocks = parse_story_blocks(
@@ -318,6 +334,7 @@ pub fn parse_docx<'a>(bytes: &'a [u8], limits: &OoxmlLimits) -> Result<DocxParse
         footnotes,
         endnotes,
         referenced_media_parts: story_ctx.referenced_media_order,
+        has_cached_page_breaks: story_ctx.has_cached_page_breaks,
         diagnostics,
     };
 

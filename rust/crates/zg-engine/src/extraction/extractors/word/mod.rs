@@ -26,8 +26,8 @@ use crate::EngineError;
 use crate::domain::{
     Content, EntityMetadata, EntitySourceMap, LocalPageLocation, MediaEntityRef,
     MediaOccurrence, MediaRenderStatus, Range, WordAttachedMedia, WordEntityHyperlink,
-    WordFieldOrigin, WordMediaKind, WordMetadata, WordNoteCitation, WordRange, WordSourceMap,
-    WordSourcePart, WordTableCellMeta, WordTableMeta, WordUnitKind,
+    WordFieldOrigin, WordLocationPart, WordMediaKind, WordMetadata, WordNoteCitation, WordRange,
+    WordSourceMap, WordSourcePart, WordTableCellMeta, WordTableMeta, WordUnitKind,
 };
 use crate::extraction::chunking::text_fragments;
 use crate::extraction::sectioning::{Heading, split_sections};
@@ -54,10 +54,21 @@ const MAX_TABLE_HEADER_VECTOR_PREFIX_CHARS: usize = 1_024;
 /// Target byte window around an occurrence anchor for focused `context_span_refs` (D16).
 const MAX_CONTEXT_SPAN_REF_BYTES: usize = 800;
 
+/// Structural coordinate record for an emitted paragraph in the assembled document.
+#[derive(Clone, Debug)]
+struct AssembledParaLoc {
+    doc_span: ByteSpan<usize>,
+    body_para_start: Option<u32>,
+    body_para_end: Option<u32>,
+    cached_page: Option<u32>,
+}
+
 /// Full structured table provenance collected during document assembly (D14).
 #[derive(Clone, Debug)]
 struct AssembledTableInfo {
     table_id: u32,
+    body_table_index: Option<u32>,
+    cached_page: Option<u32>,
     col_count: u32,
     logical_header_rows: u32,
     parent_cell: Option<(u32, u32, u32)>,
@@ -72,6 +83,7 @@ struct AssembledTableInfo {
 struct AssembledWordDoc {
     text: String,
     parts: Vec<WordSourcePart>,
+    para_locs: Vec<AssembledParaLoc>,
     headings: Vec<Heading>,
     /// Structured tables (including nested child tables) with doc-relative byte spans (D14).
     tables: Vec<AssembledTableInfo>,
@@ -268,6 +280,19 @@ pub(crate) fn extract(
                 })
                 .collect();
 
+            let (location_part, body_para_range, body_table_index, table_row_range) =
+                resolve_entity_location(
+                    &source_map.parts,
+                    &assembled.para_locs,
+                    &top_level_tables,
+                    &trimmed_span,
+                );
+            let approx_page = if source.document.has_cached_page_breaks {
+                resolve_entity_approx_page(&assembled.para_locs, &assembled.tables, &trimmed_span)
+            } else {
+                None
+            };
+
             let metadata = EntityMetadata::Word(WordMetadata {
                 heading,
                 level,
@@ -283,6 +308,12 @@ pub(crate) fn extract(
                 note_citations: section_note_citations,
                 note_id: None,
                 pagination_status: Some(source.pagination.document_status.clone()),
+                location_part: Some(location_part),
+                body_para_range,
+                body_table_index,
+                table_row_range,
+                approx_page,
+                author: None,
             });
 
             let (content_max, content_overlap) =
@@ -394,6 +425,12 @@ pub(crate) fn extract(
             note_citations: Vec::new(),
             note_id: Some(note.note_id),
             pagination_status: Some(source.pagination.document_status.clone()),
+            location_part: Some(WordLocationPart::Footnote),
+            body_para_range: None,
+            body_table_index: None,
+            table_row_range: None,
+            approx_page: None,
+            author: None,
         });
         let (content_max, content_overlap) =
             chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
@@ -655,6 +692,7 @@ fn to_attached_media(
 fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
     let mut text = String::new();
     let mut parts: Vec<WordSourcePart> = Vec::new();
+    let mut para_locs: Vec<AssembledParaLoc> = Vec::new();
     let mut headings: Vec<Heading> = Vec::new();
     let mut tables: Vec<AssembledTableInfo> = Vec::new();
     let mut hyperlinks: Vec<WordEntityHyperlink> = Vec::new();
@@ -670,6 +708,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
             source,
             text: &mut text,
             parts: &mut parts,
+            para_locs: &mut para_locs,
             headings: &mut headings,
             tables: &mut tables,
             hyperlinks: &mut hyperlinks,
@@ -692,6 +731,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
         for note in note_list {
             let mut note_text = String::new();
             let mut note_parts = Vec::new();
+            let mut note_para_locs = Vec::new();
             let mut note_headings = Vec::new();
             let mut note_tables = Vec::new();
             let mut note_hyperlinks = Vec::new();
@@ -702,6 +742,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
                     source,
                     text: &mut note_text,
                     parts: &mut note_parts,
+                    para_locs: &mut note_para_locs,
                     headings: &mut note_headings,
                     tables: &mut note_tables,
                     hyperlinks: &mut note_hyperlinks,
@@ -736,6 +777,7 @@ fn assemble_document(source: &WordPreparedSource) -> AssembledWordDoc {
     AssembledWordDoc {
         text,
         parts,
+        para_locs,
         headings,
         tables,
         hyperlinks,
@@ -750,6 +792,7 @@ struct AssembleCtx<'a, 'doc> {
     source: &'doc WordPreparedSource,
     text: &'a mut String,
     parts: &'a mut Vec<WordSourcePart>,
+    para_locs: &'a mut Vec<AssembledParaLoc>,
     headings: &'a mut Vec<Heading>,
     tables: &'a mut Vec<AssembledTableInfo>,
     hyperlinks: &'a mut Vec<WordEntityHyperlink>,
@@ -973,6 +1016,15 @@ fn emit_paragraph(
         end,
         ctx,
     );
+
+    if p.body_para_index.is_some() || p.cached_page.is_some() {
+        ctx.para_locs.push(AssembledParaLoc {
+            doc_span: start..end,
+            body_para_start: p.body_para_index,
+            body_para_end: p.body_para_end_index.or(p.body_para_index),
+            cached_page: p.cached_page,
+        });
+    }
 
     if !in_subcontainer
         && let Some(level) = p.heading_level
@@ -1313,6 +1365,8 @@ fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_, '_>) {
 
     ctx.tables.push(AssembledTableInfo {
         table_id: table.table_id,
+        body_table_index: table.body_table_index,
+        cached_page: table.cached_page,
         col_count: table.col_count,
         logical_header_rows: table.logical_header_rows,
         parent_cell: table.parent_cell,
@@ -1327,6 +1381,8 @@ fn emit_table(table: &WordTable, ctx: &mut AssembleCtx<'_, '_>) {
 fn shift_assembled_table(t: &AssembledTableInfo, offset: usize) -> AssembledTableInfo {
     AssembledTableInfo {
         table_id: t.table_id,
+        body_table_index: t.body_table_index,
+        cached_page: t.cached_page,
         col_count: t.col_count,
         logical_header_rows: t.logical_header_rows,
         parent_cell: t.parent_cell,
@@ -1599,6 +1655,8 @@ fn collect_cell_segments(
                 let nested_end = out.current_byte_len();
                 out.nested_tables.push(AssembledTableInfo {
                     table_id: nested.table_id,
+                    body_table_index: nested.body_table_index,
+                    cached_page: nested.cached_page,
                     col_count: nested.col_count,
                     logical_header_rows: nested.logical_header_rows,
                     parent_cell: nested.parent_cell.or(parent_cell),
@@ -1943,10 +2001,99 @@ pub(super) fn looks_like_caption(s: &str) -> bool {
 /// Format display section breadcrumb (`scope → heading`).
 fn format_section_path(scope: Option<&str>, heading: Option<&str>) -> Option<String> {
     match (scope, heading) {
-        (Some(s), Some(h)) if !s.is_empty() => Some(format!("{} → {h}", s.replace("::", " → "))),
+        (Some(s), Some(h)) if !s.is_empty() => Some(format!("{} > {h}", s.replace("::", " > "))),
         (None | Some(""), Some(h)) => Some(h.to_owned()),
-        (Some(s), None) if !s.is_empty() => Some(s.replace("::", " → ")),
+        (Some(s), None) if !s.is_empty() => Some(s.replace("::", " > ")),
         _ => None,
+    }
+}
+
+type ResolvedWordEntityLocation = (
+    WordLocationPart,
+    Option<(u32, u32)>,
+    Option<u32>,
+    Option<(u32, u32)>,
+);
+
+/// Derive the canonical Word container part and `python-docx`-aligned structural coordinates
+/// for a section or untitled-body entity.
+fn resolve_entity_location(
+    local_parts: &[WordSourcePart],
+    para_locs: &[AssembledParaLoc],
+    top_level_tables: &[&WordTableMeta],
+    span: &ByteSpan<usize>,
+) -> ResolvedWordEntityLocation {
+    let mut non_heading_origins = local_parts.iter().filter_map(|p| {
+        if matches!(
+            p.origin,
+            WordFieldOrigin::Heading | WordFieldOrigin::SyntheticSeparator
+        ) {
+            None
+        } else {
+            Some(p.origin)
+        }
+    });
+    let first_non_heading = non_heading_origins.next();
+    let all_table_cells = first_non_heading == Some(WordFieldOrigin::TableCell)
+        && non_heading_origins.clone().all(|o| o == WordFieldOrigin::TableCell);
+    let all_textbox = first_non_heading == Some(WordFieldOrigin::TextBox)
+        && non_heading_origins.all(|o| o == WordFieldOrigin::TextBox);
+
+    if all_table_cells && top_level_tables.len() == 1 {
+        let tbl = top_level_tables[0];
+        let row_range = tbl
+            .row_ranges
+            .iter()
+            .map(|(ri, _, _, _)| ri.saturating_add(1))
+            .fold(None, |acc: Option<(u32, u32)>, r| match acc {
+                Some((lo, hi)) => Some((lo.min(r), hi.max(r))),
+                None => Some((r, r)),
+            });
+        return (
+            WordLocationPart::Table,
+            None,
+            tbl.body_table_index,
+            row_range,
+        );
+    }
+
+    if all_textbox {
+        return (WordLocationPart::Textbox, None, None, None);
+    }
+
+    let body_para_range = para_locs
+        .iter()
+        .filter(|pl| pl.doc_span.end > span.start && pl.doc_span.start < span.end)
+        .filter_map(|pl| Some((pl.body_para_start?, pl.body_para_end.or(pl.body_para_start)?)))
+        .fold(None, |acc: Option<(u32, u32)>, (s, e)| match acc {
+            Some((lo, hi)) => Some((lo.min(s), hi.max(e))),
+            None => Some((s, e)),
+        });
+    (WordLocationPart::Body, body_para_range, None, None)
+}
+
+/// Minimum one-based cached page among overlapping paragraphs and tables when the document
+/// contains `<w:lastRenderedPageBreak/>` markers.
+fn resolve_entity_approx_page(
+    para_locs: &[AssembledParaLoc],
+    tables: &[AssembledTableInfo],
+    span: &ByteSpan<usize>,
+) -> Option<u32> {
+    let para_min = para_locs
+        .iter()
+        .filter(|pl| pl.doc_span.end > span.start && pl.doc_span.start < span.end)
+        .filter_map(|pl| pl.cached_page)
+        .min();
+    let table_min = tables
+        .iter()
+        .filter(|t| t.doc_span.end > span.start && t.doc_span.start < span.end)
+        .filter_map(|t| t.cached_page)
+        .min();
+    match (para_min, table_min) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -2107,6 +2254,7 @@ fn rebase_tables(
             .collect();
         out.push(WordTableMeta {
             table_id: t.table_id,
+            body_table_index: t.body_table_index,
             col_count: t.col_count,
             logical_header_rows: t.logical_header_rows,
             parent_cell: t.parent_cell,

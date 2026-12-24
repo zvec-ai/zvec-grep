@@ -371,8 +371,8 @@ pub mod result {
     pub use crate::domain::{
         CodeMetadata, EntityMetadata, LocalPageLocation, MarkdownMetadata, MediaLocation,
         MediaRenderStatus, PageLocateAggregate, WordAttachedMedia, WordDocumentPaginationStatus,
-        WordFieldOrigin, WordMediaKind, WordMetadata, WordPageCompleteness, WordPageLocatorMethod,
-        WordPageUnavailableReason, WordUnitKind,
+        WordFieldOrigin, WordLocationPart, WordMediaKind, WordMetadata, WordPageCompleteness,
+        WordPageLocatorMethod, WordPageUnavailableReason, WordUnitKind,
     };
 
     use std::path::PathBuf;

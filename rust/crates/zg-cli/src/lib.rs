@@ -30,7 +30,8 @@ pub use paths::output_path;
 pub use progress::IndexProgressDisplay;
 pub use render::{
     CompactRenderOverrides, MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry,
-    format_unavailable_reasons, format_word_pages, format_word_section, rg_warnings,
+    format_page_numbers_compact, format_unavailable_reasons, format_word_header_bracket,
+    format_word_pages, format_word_section, has_actionable_page_unavailable_reasons, rg_warnings,
 };
 pub use setup::{
     IndexCancellation, ModelSelection, SetupAuthorizationDecision, prompt_setup_authorization,

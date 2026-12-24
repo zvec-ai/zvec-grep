@@ -182,10 +182,12 @@ fn write_items(
             .container
             .as_ref()
             .map_or(&item.range, |container| &container.range);
-        let suffix = if matches!(range, ContentRange::Pdf { .. } | ContentRange::Word { .. }) {
-            String::new()
-        } else {
-            format!(":{}", range_label(range))
+        let suffix = match range {
+            ContentRange::Pdf { .. } => String::new(),
+            ContentRange::Word { .. } => {
+                format!(" {}", super::compact::format_word_header_bracket(item, range))
+            }
+            _ => format!(":{}", range_label(range)),
         };
         writeln!(
             writer,
@@ -244,39 +246,23 @@ pub(super) fn write_item_preview(
                     .join(",")
             )?;
         }
-        ContentRange::Word {
-            verified_pages,
-            coarse_evidence_pages,
-            completeness,
-            unavailable_reasons,
-            ..
-        } => {
-            writeln!(
-                writer,
-                "{} {}",
-                theme.metadata_label("pages:"),
-                super::compact::format_word_pages(
-                    verified_pages,
-                    coarse_evidence_pages,
-                    *completeness,
-                    unavailable_reasons
-                )
-            )?;
-            if options.preview == PreviewMode::None {
-                let (spans, truncated) = minimal_preview_spans(item);
-                if truncated && let Some(agg) = item.locate_preview_pages(&spans) {
-                    writeln!(
-                        writer,
-                        "{} {}",
-                        theme.metadata_label("preview_pages:"),
-                        super::compact::format_word_pages(
-                            &agg.verified_pages,
-                            &agg.coarse_evidence_pages,
-                            agg.completeness,
-                            &agg.unavailable_reasons,
-                        )
-                    )?;
-                }
+        ContentRange::Word { .. } if options.preview == PreviewMode::None => {
+            let (spans, truncated) = minimal_preview_spans(item);
+            if truncated
+                && let Some(agg) = item.locate_preview_pages(&spans)
+                && (!agg.verified_pages.is_empty() || !agg.coarse_evidence_pages.is_empty())
+            {
+                writeln!(
+                    writer,
+                    "{} {}",
+                    theme.metadata_label("preview_pages:"),
+                    super::compact::format_word_pages(
+                        &agg.verified_pages,
+                        &agg.coarse_evidence_pages,
+                        agg.completeness,
+                        &agg.unavailable_reasons,
+                    )
+                )?;
             }
         }
         _ => {}
@@ -315,15 +301,7 @@ pub(super) fn write_item_preview(
                 writeln!(writer, "{} {scope}", theme.metadata_label("scope:"))?;
             }
         }
-        Some(EntityMetadata::Word(word)) => {
-            if let Some(section) = super::compact::format_word_section(
-                word.scope.as_deref(),
-                word.heading.as_deref(),
-            ) {
-                writeln!(writer, "{} {section}", theme.metadata_label("section:"))?;
-            }
-        }
-        Some(EntityMetadata::Markdown(_)) | None => {}
+        Some(EntityMetadata::Word(_) | EntityMetadata::Markdown(_)) | None => {}
     }
     if item.embedding_truncated {
         writeln!(
@@ -540,14 +518,22 @@ fn write_detail_items(
                     writeln!(
                         writer,
                         "  {} {}",
-                        theme.metadata_label("Pages:"),
-                        super::compact::format_word_pages(
-                            verified_pages,
-                            coarse_evidence_pages,
-                            *completeness,
-                            unavailable_reasons
-                        )
+                        theme.metadata_label("Location:"),
+                        super::compact::format_word_header_bracket(item, &item.range)
                     )?;
+                    if !verified_pages.is_empty() || !coarse_evidence_pages.is_empty() {
+                        writeln!(
+                            writer,
+                            "  {} {}",
+                            theme.metadata_label("Pages:"),
+                            super::compact::format_word_pages(
+                                verified_pages,
+                                coarse_evidence_pages,
+                                *completeness,
+                                unavailable_reasons
+                            )
+                        )?;
+                    }
                     if options.workspace_status != crate::WorkspaceStatus::Hidden {
                         writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
                     }
@@ -721,10 +707,7 @@ fn summary(item: &ContextItem) -> String {
             .heading
             .as_ref()
             .map_or_else(|| "markdown".into(), |heading| format!("heading {heading}")),
-        Some(EntityMetadata::Word(word)) => word
-            .heading
-            .as_ref()
-            .map_or_else(|| "word".into(), |heading| format!("section {heading}")),
+        Some(EntityMetadata::Word(word)) => word.location_label(),
         None => enum_label(item.kind),
     }
 }

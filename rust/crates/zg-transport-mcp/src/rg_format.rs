@@ -120,30 +120,9 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
             }
             continue;
         }
-        if let ContentRange::Word {
-            verified_pages,
-            coarse_evidence_pages,
-            completeness,
-            unavailable_reasons,
-            ..
-        } = &item.range
-        {
-            if let Some(zg_engine::api::context::result::EntityMetadata::Word(word)) =
-                &item.metadata
-                && let Some(section) =
-                    zg_cli::format_word_section(word.scope.as_deref(), word.heading.as_deref())
-            {
-                unnumbered.push(format!("section: {section}"));
-            }
-            unnumbered.push(format!(
-                "pages: {}",
-                zg_cli::format_word_pages(
-                    verified_pages,
-                    coarse_evidence_pages,
-                    *completeness,
-                    unavailable_reasons
-                )
-            ));
+        if matches!(item.range, ContentRange::Word { .. }) {
+            let active_range = item.excerpt_range.as_ref().unwrap_or(&item.range);
+            unnumbered.push(zg_cli::format_word_header_bracket(item, active_range));
             if let Some(ContentRange::Word {
                 verified_pages: matched_pages,
                 coarse_evidence_pages: evidence_pages,
@@ -188,6 +167,7 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
                         unavailable_reasons,
                         ..
                     } = window_range
+                    && (!verified_pages.is_empty() || !coarse_evidence_pages.is_empty())
                 {
                     unnumbered.push(format!(
                         "  [pages: {}]",
@@ -297,7 +277,10 @@ mod tests {
             .cloned();
             let reply = client.call_tool(request).await.expect("rg tool result");
             assert!(!reply.is_error.unwrap_or(false));
-            assert!(reply.structured_content.is_none());
+            let structured = reply
+                .structured_content
+                .expect("rg returns unified location structured_content");
+            assert!(structured["items"].is_array());
             assert_eq!(reply.content.len(), 1);
             let rmcp::model::ContentBlock::Text(content) = &reply.content[0] else {
                 panic!("rg returns text")
@@ -555,8 +538,10 @@ mod tests {
         item.status = zg_engine::api::context::result::ContextItemStatus::Fresh;
         let rendered = format(&result);
         assert!(rendered.contains("deploy.docx"), "{rendered}");
-        assert!(rendered.contains("section: Deploy → Rollback"), "{rendered}");
-        assert!(rendered.contains("pages: 2,9"), "{rendered}");
+        assert!(
+            rendered.contains("[Deploy > Rollback | body | p.2,9]"),
+            "{rendered}"
+        );
         assert!(rendered.contains("matched_pages: 2,9"), "{rendered}");
         assert!(rendered.contains("kind: text/word"), "{rendered}");
         assert!(rendered.contains("[pages: 2]"), "window 1 page label missing: {rendered}");

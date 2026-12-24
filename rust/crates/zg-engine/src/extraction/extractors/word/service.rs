@@ -19,7 +19,7 @@ use crate::domain::{FileDerivedStatus, SourcePath};
 use super::paginator::{LibreOfficePaginatorConfig, LibreOfficePdfPaginator, WordPaginationResult, WordPaginatorPort};
 
 /// Parser/extractor format version stamped into file-level derivation fingerprints.
-pub(crate) const WORD_EXTRACTION_VERSION: &str = "zg-ooxml-docx-v1";
+pub(crate) const WORD_EXTRACTION_VERSION: &str = "zg-ooxml-docx-v2";
 /// Embedded image normalizer version stamped into file-level derivation fingerprints (D20).
 pub(crate) const WORD_IMAGE_NORMALIZER_VERSION: &str = "zg-ooxml-imgnorm-v1";
 
