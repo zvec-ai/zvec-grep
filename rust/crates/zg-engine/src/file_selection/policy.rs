@@ -6,8 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ignore::{
-    Match,
+use ripgrep::ignore::{
+    self, Match,
     gitignore::{Gitignore, GitignoreBuilder},
 };
 use zg_host_native::{HostError, PathPolicy, RootSpec};
@@ -88,7 +88,7 @@ impl ScanPolicy {
         let control_paths = control_paths(root, options.use_default_ignores(), &ignore_files);
         let policy = Self {
             root: root.to_path_buf(),
-            storage: crate::workspace::location::StorageExclusions::new(root)?,
+            storage: crate::workspace::location::storage_exclusions(root)?,
             options: options.clone(),
             ignore_files,
             matcher,
