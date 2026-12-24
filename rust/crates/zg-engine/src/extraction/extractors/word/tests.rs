@@ -32,7 +32,7 @@ fn sample_png_bytes() -> Vec<u8> {
     out.into_inner()
 }
 
-fn build_docx(
+pub(crate) fn build_docx(
     document_xml: &str,
     styles_xml: Option<&str>,
     rels_xml: Option<&str>,

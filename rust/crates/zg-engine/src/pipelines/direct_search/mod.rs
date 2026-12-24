@@ -5,6 +5,7 @@ mod native_pdf;
 #[cfg(test)]
 mod pdf_tests;
 mod structure;
+mod word;
 #[cfg(test)]
 mod word_tests;
 
@@ -194,29 +195,6 @@ impl DirectSearchService {
             &self.writers,
         )
         .await?;
-        for path in &extracted.raw_paths {
-            if crate::domain::is_phase1_supported_docx_path(path) {
-                if !extracted.unavailable.contains(path) {
-                    extracted.unavailable.push(path.clone());
-                }
-                if request.options.matching.text {
-                    extracted.warnings.push(format!(
-                        "Searched unindexed Word document {} as raw bytes (-a/--text): results carry no Word section or page coordinates.",
-                        path.display()
-                    ));
-                } else {
-                    extracted.warnings.push(format!(
-                        "Skipped unindexed Word document {}: index the workspace first, or pass -a/--text to search raw bytes.",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        if !request.options.matching.text {
-            extracted
-                .raw_paths
-                .retain(|path| !crate::domain::is_phase1_supported_docx_path(path));
-        }
         if !extracted.raw_paths.is_empty() {
             let fallback = self
                 .pattern

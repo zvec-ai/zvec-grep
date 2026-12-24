@@ -211,7 +211,7 @@ where
         .map_err(|error| EngineError::internal(format!("embedded grep worker failed: {error}")))?
 }
 
-fn check_cancelled(request: &PatternSearchRequest) -> Result<(), EngineError> {
+pub(super) fn check_cancelled(request: &PatternSearchRequest) -> Result<(), EngineError> {
     if request
         .signal
         .as_ref()

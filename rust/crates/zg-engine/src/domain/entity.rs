@@ -234,7 +234,6 @@ pub(crate) struct EntityFragment {
     pub embedding_truncated: bool,
 }
 
-#[cfg(test)]
 impl EntityFragment {
     pub(crate) const fn simple(id: FragmentId, range: Range) -> Self {
         Self {

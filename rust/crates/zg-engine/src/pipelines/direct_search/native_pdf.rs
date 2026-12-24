@@ -34,13 +34,14 @@ use crate::{
 /// Register indexed text lazily. Ordinary files never incur a workspace lookup.
 pub(crate) fn register_document_source(plan: &mut ripgrep::Plan, args: &[std::ffi::OsString]) {
     let sources = DocumentSources::default();
+    let max_filesize = plan.selection().max_filesize;
     let raw = raw_word_fallback(args);
     plan.set_source(move |path| {
         if path.file_name().is_some_and(is_office_temp_lock_name) {
             return Ok(Some(SourceText::default()));
         }
         if is_phase1_supported_docx_path(path) {
-            return sources.read_word(path, raw);
+            return sources.read_word(path, raw, max_filesize);
         }
         if path
             .extension()
@@ -97,20 +98,32 @@ struct DocumentIndex {
 }
 
 impl DocumentSources {
-    pub(super) fn read_word(&self, path: &Path, raw: bool) -> io::Result<Option<SourceText>> {
+    pub(super) fn read_word(
+        &self,
+        path: &Path,
+        raw: bool,
+        max_filesize: Option<u64>,
+    ) -> io::Result<Option<SourceText>> {
         if let Some(source) = self.read(path)? {
             return Ok(Some(source));
         }
-        let action = if raw {
-            "searching raw bytes"
-        } else {
-            "skipping file (use -a/--text for raw bytes)"
-        };
-        ripgrep::message(format_args!(
-            "Warning: {}: no indexed Word text, {action}. Run `zg --index` to search extracted text.",
-            path.display()
-        ));
-        Ok((!raw).then(SourceText::default))
+        if raw {
+            ripgrep::message(format_args!(
+                "Warning: {}: no indexed Word text, searching raw bytes (-a/--text).",
+                path.display()
+            ));
+            return Ok(None);
+        }
+        Ok(Some(match super::word::read(path, max_filesize) {
+            Ok(entities) => word_document(&entities),
+            Err(error) => {
+                ripgrep::message(format_args!(
+                    "Warning: {}",
+                    super::word::warning(path, &error)
+                ));
+                SourceText::default()
+            }
+        }))
     }
 
     /// None lets rg apply its usual binary detection and raw file handling.
@@ -227,6 +240,7 @@ fn fallback<T>(path: &Path, error: EngineError) -> io::Result<Option<T>> {
 /// Break cells on separate lines and only label text with a verified single page.
 fn word_document(entities: &[IndexedEntity]) -> SourceText {
     let mut source = SourceText::default();
+    let mut offsets = super::word::SearchOffsets::default();
     let mut end = 0usize;
     for entity in entities {
         let (Content::Text(text), Some(map)) = (entity.content(), entity.word_source_map()) else {
@@ -235,11 +249,12 @@ fn word_document(entities: &[IndexedEntity]) -> SourceText {
         if matches!(entity.metadata(), Some(EntityMetadata::Word(word)) if word.retrieval_only) {
             continue;
         }
-        let mut cursor = end.saturating_sub(map.document_start);
+        let start = offsets.next(map, entity.metadata());
+        let mut cursor = end.saturating_sub(start);
         if cursor >= text.len() {
             continue;
         }
-        if map.document_start > end && !source.bytes.is_empty() && !source.bytes.ends_with(b"\n") {
+        if start > end && !source.bytes.is_empty() && !source.bytes.ends_with(b"\n") {
             source.bytes.push(b'\n');
         }
         for part in &map.parts {
@@ -268,7 +283,7 @@ fn word_document(entities: &[IndexedEntity]) -> SourceText {
             cursor = part.range.end;
         }
         source.bytes.extend_from_slice(&text.as_bytes()[cursor..]);
-        end = map.document_start + text.len();
+        end = start + text.len();
     }
     source
 }

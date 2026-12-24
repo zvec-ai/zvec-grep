@@ -1,6 +1,6 @@
 //! Direct search (`--rg`) tests for Word (`.docx`) documents:
 //! - T06: non-contiguous page windows (pages 2 and 9) omit intermediate pages and retain `WordMetadata`.
-//! - T13: unindexed `.docx` files are skipped with warning rather than raw-byte grepped unless `-a`.
+//! - T13: unindexed `.docx` files use live text extraction unless `-a` requests raw bytes.
 //! - Retrieval-only Word proxy entities (`AltText` / `FormulaLinear`) are excluded from `--rg`.
 
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
@@ -23,13 +23,131 @@ use crate::{
     workspace::{CURRENT_INDEX_VERSION, manifest::write_workspace_manifest},
 };
 
+#[tokio::test]
+async fn unindexed_docx_searches_current_text_without_creating_an_index() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let root = dir.path();
+    let path = root.join("课程.DoCx");
+    let bytes = docx_bytes(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>组织</w:t></w:r><w:r><w:t>小组</w:t></w:r></w:p>
+        <w:tbl><w:tr>
+          <w:tc><w:p><w:r><w:t>志愿者</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>第一课时</w:t></w:r></w:p></w:tc>
+        </w:tr></w:tbl>
+      </w:body>
+    </w:document>"#,
+    );
+    fs::write(&path, &bytes).expect("write docx");
+    fs::write(root.join("~$课程.docx"), &bytes).expect("owner lock");
+    let sources = DocumentSources::default();
+    let source = sources
+        .read_word(&path, false, None)
+        .expect("read")
+        .expect("text");
+    let text = String::from_utf8(source.bytes).expect("utf8");
+    assert!(
+        text.contains("组织小组") && text.contains("志愿者\n第一课时"),
+        "{text}"
+    );
+    assert!(!text.contains('|'));
+    assert!(sources.read_word(&path, true, None).expect("raw").is_none());
+    assert!(word::read(&path, Some(16)).is_err());
+
+    let svc = DirectSearchService::default();
+    let search = |query: &str| {
+        svc.context(ContextOptions {
+            root: Some(root.to_path_buf()),
+            query: Some(query.to_owned()),
+            rg: true,
+            ..ContextOptions::default()
+        })
+    };
+    for query in ["组织小组", "第一课时"] {
+        let result = search(query).await.expect("search");
+        assert_eq!(result.items.len(), 1);
+        let item = &result.items[0];
+        assert!(item.content.contains(query));
+        assert!(item.entity_id.is_none() && item.media.is_empty());
+        assert!(matches!(&item.metadata, Some(EntityMetadata::Word(_))));
+        assert!(matches!(&item.range, ContentRange::Word {
+            verified_pages, completeness: WordPageCompleteness::Unavailable, ..
+        } if verified_pages.is_empty()));
+        let diagnostics = result.diagnostics.rg.expect("diagnostics");
+        assert!(diagnostics.unindexed_files.is_empty());
+        assert!(diagnostics.index_warnings.is_empty());
+    }
+    assert!(search(r"\|").await.expect("separator").items.is_empty());
+    let updated = docx_bytes(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body><w:p><w:r><w:t>更新后的内容</w:t></w:r></w:p></w:body>
+        </w:document>"#,
+    );
+    fs::write(&path, updated).expect("update docx");
+    assert!(
+        search("组织小组")
+            .await
+            .expect("previous text")
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        search("更新后的内容")
+            .await
+            .expect("updated text")
+            .items
+            .len(),
+        1
+    );
+    assert!(!root.join(".zvec-grep").exists());
+}
+
+#[tokio::test]
+async fn missing_word_index_entry_uses_live_text_alongside_indexed_and_invalid_files() {
+    let dir = build_indexed_word_workspace();
+    let root = dir.path();
+    let path = root.join("added.docx");
+    fs::write(
+        &path,
+        docx_bytes(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body><w:p><w:r><w:t>canary added</w:t></w:r></w:p></w:body>
+        </w:document>"#,
+        ),
+    )
+    .expect("write new document");
+    let text = DocumentSources::default()
+        .read_word(&path, false, None)
+        .expect("read")
+        .expect("text");
+    assert_eq!(text.bytes, b"canary added");
+    let result = DirectSearchService::default()
+        .context(ContextOptions {
+            root: Some(root.to_path_buf()),
+            query: Some("canary".into()),
+            rg: true,
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("mixed search");
+    assert_eq!(result.items.len(), 2);
+    assert_eq!(result.items[0].content, "canary added");
+    assert!(result.items[0].entity_id.is_none());
+    assert!(result.items[1].entity_id.is_some());
+    let diagnostics = result.diagnostics.rg.expect("diagnostics");
+    assert!(diagnostics.unindexed_files.is_empty());
+    assert_eq!(diagnostics.index_warnings.len(), 1);
+    assert!(diagnostics.index_warnings[0].contains("unindexed.docx"));
+}
+
 #[test]
 fn native_word_search_uses_indexed_text_and_only_falls_back_on_explicit_text() {
     let dir = build_indexed_word_workspace();
     let sources = DocumentSources::default();
     let indexed = dir.path().join("indexed.docx");
     let source = sources
-        .read_word(&indexed, false)
+        .read_word(&indexed, false, None)
         .expect("read")
         .expect("indexed");
     let text = String::from_utf8(source.bytes).expect("utf8");
@@ -39,13 +157,18 @@ fn native_word_search_uses_indexed_text_and_only_falls_back_on_explicit_text() {
     let missing = dir.path().join("unindexed.docx");
     assert!(
         sources
-            .read_word(&missing, false)
+            .read_word(&missing, false, None)
             .expect("read")
             .expect("skip")
             .bytes
             .is_empty()
     );
-    assert!(sources.read_word(&missing, true).expect("raw").is_none());
+    assert!(
+        sources
+            .read_word(&missing, true, None)
+            .expect("raw")
+            .is_none()
+    );
     assert!(native_pdf::raw_word_fallback(&["-na".into()]));
     assert!(!native_pdf::raw_word_fallback(&[
         "-e".into(),
@@ -338,11 +461,11 @@ async fn t06_word_rg_preserves_non_contiguous_page_windows_metadata_and_skips_pr
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn t13_unindexed_docx_is_skipped_by_default_and_only_raw_grepped_with_text_flag() {
+async fn t13_invalid_docx_is_skipped_by_default_and_only_raw_grepped_with_text_flag() {
     let dir = build_indexed_word_workspace();
     let svc = DirectSearchService::default();
 
-    // Default `--rg` MUST NOT raw-grep unindexed.docx and MUST emit unindexed warning!
+    // Invalid DOCX packages must warn without searching their raw bytes.
     let default_res = svc
         .context(ContextOptions {
             root: Some(dir.path().to_path_buf()),
@@ -357,17 +480,15 @@ async fn t13_unindexed_docx_is_skipped_by_default_and_only_raw_grepped_with_text
         "T13: must never raw-grep unindexed .docx without -a/--text"
     );
     let rg_diag = default_res.diagnostics.rg.expect("rg diagnostics");
-    assert!(
-        rg_diag
-            .unindexed_files
-            .iter()
-            .any(|p| p.ends_with("unindexed.docx"))
-    );
+    // Skipped files must not trigger the "searched raw content" summary.
+    assert!(rg_diag.unindexed_files.is_empty());
     assert!(
         rg_diag
             .index_warnings
             .iter()
-            .any(|w| w.contains("unindexed.docx") && w.contains("-a/--text"))
+            .any(|w| w.contains("unindexed.docx")
+                && w.contains("Cannot parse DOCX")
+                && w.contains("-a/--text"))
     );
 
     // Explicit `-a`/`--text` searches raw bytes, labels the raw fallback explicitly, and
@@ -442,12 +563,10 @@ async fn t13_unindexed_docx_is_skipped_by_default_and_only_raw_grepped_with_text
         "T13: corrupt index must still refuse raw-byte grep of .docx without -a"
     );
     let corrupt_diag = corrupt_res.diagnostics.rg.expect("corrupt rg diagnostics");
-    assert!(
-        corrupt_diag
-            .unindexed_files
-            .iter()
-            .any(|p| p.ends_with("broken_index.docx"))
-    );
+    assert!(corrupt_diag.unindexed_files.is_empty());
+    assert!(corrupt_diag.index_warnings.iter().any(|warning| {
+        warning.contains("broken_index.docx") && warning.contains("Cannot parse DOCX")
+    }));
     assert!(
         corrupt_diag
             .index_warnings
@@ -1031,14 +1150,54 @@ async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
     assert!(cross_err.message().contains("[media:unauthorized]"));
 }
 
+fn docx_bytes(doc_xml: &str) -> Vec<u8> {
+    crate::extraction::build_docx(doc_xml, None, None, &[])
+}
+
+#[tokio::test]
+async fn word_notes_do_not_replace_body_matches_at_the_same_offset() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let path = dir.path().join("notes.docx");
+    let bytes = crate::extraction::build_docx(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:r><w:t>needle body</w:t><w:footnoteReference w:id="1"/></w:r></w:p></w:body>
+        </w:document>"#,
+        None,
+        Some(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+        </Relationships>"#),
+        &[("word/footnotes.xml", br#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:footnote w:id="1" w:type="normal"><w:p><w:r><w:t>needle note</w:t></w:r></w:p></w:footnote>
+        </w:footnotes>"#)],
+    );
+    fs::write(&path, bytes).expect("write docx");
+    let source = DocumentSources::default()
+        .read_word(&path, false, None)
+        .expect("read")
+        .expect("text");
+    assert_eq!(source.bytes, b"needle body\nneedle note");
+    let result = DirectSearchService::default()
+        .context(ContextOptions {
+            root: Some(dir.path().to_path_buf()),
+            query: Some("needle".into()),
+            rg: true,
+            ..ContextOptions::default()
+        })
+        .await
+        .expect("search");
+    assert_eq!(result.items.len(), 2);
+    assert_eq!(result.items[0].content, "needle body");
+    assert_eq!(result.items[1].content, "needle note");
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn d04_r3_rg_invert_match_ignores_synthetic_table_separators() {
     use crate::api::context::options::RgOptions;
     use crate::extraction::{ChunkOptions, WordPreparedSource, extract_word};
-    use std::io::Write;
 
-    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    let docx_bytes = docx_bytes(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
     <w:tbl>
@@ -1052,30 +1211,8 @@ async fn d04_r3_rg_invert_match_ignores_synthetic_table_separators() {
       </w:tr>
     </w:tbl>
   </w:body>
-</w:document>"#;
-    let ct = r#"<?xml version="1.0" encoding="UTF-8"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-</Types>"#;
-    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>"#;
-    let mut cur = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut cur);
-        let opts = zip::write::SimpleFileOptions::default();
-        zip.start_file("[Content_Types].xml", opts).expect("ct");
-        zip.write_all(ct.as_bytes()).expect("ct");
-        zip.start_file("_rels/.rels", opts).expect("rels");
-        zip.write_all(root_rels.as_bytes()).expect("rels");
-        zip.start_file("word/document.xml", opts).expect("doc");
-        zip.write_all(doc_xml.as_bytes()).expect("doc");
-        zip.finish().expect("finish");
-    }
-    let docx_bytes = cur.into_inner();
+</w:document>"#,
+    );
     let parsed =
         zg_ooxml::parse_docx(&docx_bytes, &zg_ooxml::OoxmlLimits::default()).expect("parse");
     let prepared = WordPreparedSource {

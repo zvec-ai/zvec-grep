@@ -120,15 +120,55 @@ struct PositionedOccurrence {
 
 type CitingSectionInfo = (Option<String>, Option<usize>, Option<String>);
 
+/// Parse only the text needed by grep. No layout engine, media rendering or embedding inputs.
+pub(crate) fn extract_for_search(
+    bytes: &[u8],
+    limits: &zg_ooxml::OoxmlLimits,
+) -> Result<Vec<ExtractedEntity>, EngineError> {
+    let parsed = zg_ooxml::parse_docx(bytes, limits)
+        .map_err(|err| EngineError::invalid_argument(format!("Cannot parse DOCX: {err}")))?;
+    let source = WordPreparedSource {
+        document: parsed.document,
+        pagination: paginator::WordPaginationResult::unavailable(
+            crate::domain::WordPageUnavailableReason::PaginationDisabled,
+            None,
+            false,
+        ),
+        normalized_images: HashMap::new(),
+        rendered_formulas: HashMap::new(),
+        derivation_fingerprint: String::new(),
+        derived_status: crate::domain::FileDerivedStatus::Complete,
+        warnings: Vec::new(),
+    };
+    Ok(extract_document(&source, None, false)?.fragments)
+}
+
 /// Extract searchable entities, lossless [`WordSourceMap`]s, file-level [`MediaOccurrence`]s,
 /// and content-addressed [`ExtractedBlob`]s from a prepared Word document.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn extract(
     source: &WordPreparedSource,
     options: ChunkOptions,
     multimodal_enabled: bool,
 ) -> Result<ExtractionOutput, EngineError> {
-    let (max_chars, overlap_chars) = resolve_options(options)?;
+    extract_document(source, Some(options), multimodal_enabled)
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_document(
+    source: &WordPreparedSource,
+    chunks: Option<ChunkOptions>,
+    multimodal_enabled: bool,
+) -> Result<ExtractionOutput, EngineError> {
+    let (max_chars, overlap_chars) = resolve_options(chunks.unwrap_or_default())?;
+    let fragments_for =
+        |text: &str, map: &WordSourceMap, tables: &[WordTableMeta], metadata: &EntityMetadata| {
+            if chunks.is_none() {
+                return vec![ExtractedFragment::from_range(Range::Full)];
+            }
+            let (max, overlap) =
+                chunk_options_for_metadata(max_chars, overlap_chars, Some(metadata));
+            word_structure_fragments(text, map, tables, max, overlap)
+        };
     let mut assembled = assemble_document(source);
 
     let mut entities: Vec<ExtractedEntity> = Vec::new();
@@ -319,15 +359,7 @@ pub(crate) fn extract(
                 author: None,
             });
 
-            let (content_max, content_overlap) =
-                chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
-            let fragments = word_structure_fragments(
-                &section_text,
-                &source_map,
-                &section_tables,
-                content_max,
-                content_overlap,
-            );
+            let fragments = fragments_for(&section_text, &source_map, &section_tables, &metadata);
 
             let pages = source_map.locate(0..section_text.len())?.into_aggregate();
             let range = Range::Word(Arc::new(WordRange {
@@ -434,15 +466,7 @@ pub(crate) fn extract(
             approx_page: None,
             author: None,
         });
-        let (content_max, content_overlap) =
-            chunk_options_for_metadata(max_chars, overlap_chars, Some(&metadata));
-        let fragments = word_structure_fragments(
-            &note_text,
-            &source_map,
-            &note_tables,
-            content_max,
-            content_overlap,
-        );
+        let fragments = fragments_for(&note_text, &source_map, &note_tables, &metadata);
         let pages = source_map.locate(0..note_text.len())?.into_aggregate();
         let range = Range::Word(Arc::new(WordRange {
             unit_ordinal,
@@ -456,6 +480,10 @@ pub(crate) fn extract(
             metadata: Some(metadata),
             fragments,
         });
+    }
+
+    if chunks.is_none() {
+        return Ok(ExtractionOutput::simple(entities, None));
     }
 
     // --- Media & Formula Entities (v2.2 §5.2 four-layer representation) ---
@@ -2914,3 +2942,5 @@ pub(crate) fn bind_occurrence_section_ids(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::build_docx;
