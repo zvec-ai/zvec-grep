@@ -375,7 +375,15 @@ impl<Id: Copy + Eq + std::hash::Hash> Replay<'_, '_, Id> {
         if region == Tri::False {
             return Ok(());
         }
-        let target = match (self.resolve)(file_id, directive) {
+        let resolved = (self.resolve)(file_id, directive);
+        if self.track_headers && !matches!(resolved, Some(Include::File(_))) {
+            // An unscanned header can redefine or undefine a condition flag
+            // without mentioning either endpoint of the call.
+            for state in self.macros.values_mut() {
+                state.support = Support::Maybe;
+            }
+        }
+        let target = match resolved {
             Some(Include::File(id)) => id,
             Some(Include::PossibleMacros(names)) => {
                 for name in names {

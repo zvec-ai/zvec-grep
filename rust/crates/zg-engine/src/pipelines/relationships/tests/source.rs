@@ -969,6 +969,33 @@ async fn go_package_binding_does_not_spend_the_budget_on_unrelated_methods() {
 }
 
 #[tokio::test]
+async fn unscanned_includes_can_change_condition_flags() {
+    let engine = ZvecGrep::new();
+    for condition in ["#if FEATURE", "#ifdef FEATURE", "#if defined(FEATURE)"] {
+        let dir = fixture(&[
+            ("config.h", "#undef FEATURE"),
+            (
+                "use.c",
+                &format!(
+                    "#define FEATURE 1\n#include \"config.h\"\nvoid save(void){{}}\nvoid run(void){{\n{condition}\nsave();\n#endif\n#if 1\nsave();\n#endif\n}}"
+                ),
+            ),
+        ]);
+        for result in [
+            engine.callees(request(&dir, "run")).await.expect("callees"),
+            engine
+                .callers(request(&dir, "save"))
+                .await
+                .expect("callers"),
+        ] {
+            assert_site(&result, "use.c", "use.c");
+            assert_eq!(result.matches[0].edges[0].line, Some(9));
+        }
+    }
+    engine.close();
+}
+
+#[tokio::test]
 async fn cpp_this_calls_respect_conditionals() {
     let dir = fixture(&[(
         "use.cpp",
@@ -1022,6 +1049,32 @@ async fn caller_macro_checks_cover_headers_without_the_callee_name() {
         assert_site(&incoming, "use.c", "use.c");
         assert_eq!(incoming.matches[0].edges[0].line, Some(5));
         assert!(!incoming.source_scan.expect("scan").incomplete);
+    }
+    engine.close();
+}
+
+#[tokio::test]
+async fn python_closures_and_conditional_imports_can_shadow_module_aliases() {
+    let engine = ZvecGrep::new();
+    for body in [
+        "def outer():\n    from b import other as write\n    def run():\n        write()\n    run()",
+        "try:\n    import optional_dependency\nexcept ImportError:\n    from b import other as write\ndef run():\n    write()",
+    ] {
+        let dir = fixture(&[
+            ("use.py", &format!("from a import save as write\n{body}")),
+            ("a.py", "def save(): pass"),
+            ("b.py", "def other(): pass"),
+        ]);
+        for result in [
+            engine.callees(request(&dir, "run")).await.expect("callees"),
+            engine
+                .callers(request(&dir, "save"))
+                .await
+                .expect("callers"),
+        ] {
+            assert_eq!(result.matches.len(), 1);
+            assert!(result.matches[0].edges.is_empty(), "{body}: {result:?}");
+        }
     }
     engine.close();
 }

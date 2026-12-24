@@ -373,6 +373,29 @@ fn typed_receiver<'a>(file: &'a File, call: &PendingNameRef, name: &str) -> Opti
 fn module_path(file: &File, lang: Language, call: &PendingNameRef) -> Option<String> {
     let receiver = call.receiver_name.as_deref();
     let local = receiver.unwrap_or(&call.ref_name);
+    let binds_local = |raw: &str| {
+        import_bound_names(lang.as_str(), raw)
+            .iter()
+            .any(|s| s == local)
+    };
+    // Indented imports may rebind a module name or be captured by a closure.
+    // Ignore a conflicting import only when confined to an unrelated scope.
+    if lang == Language::Python
+        && file.imports.iter().any(|import| {
+            import.column != 0
+                && binds_local(import.raw_text.as_deref().unwrap_or_default())
+                && !file.definitions.iter().flatten().any(|def| {
+                    let lines = def.symbol.start_line..=def.symbol.end_line;
+                    matches!(
+                        def.code.symbol_type,
+                        Some(SymbolType::Function | SymbolType::Class)
+                    ) && lines.contains(&import.line)
+                        && !lines.contains(&call.line)
+                })
+        })
+    {
+        return None;
+    }
     let import = exactly_one(file.imports.iter().filter(|import| {
         let raw = import.raw_text.as_deref().unwrap_or_default().trim();
         let namespace = match lang {
@@ -392,10 +415,7 @@ fn module_path(file: &File, lang: Language, call: &PendingNameRef) -> Option<Str
         {
             return false;
         }
-        receiver.is_some() == namespace
-            && import_bound_names(lang.as_str(), raw)
-                .iter()
-                .any(|s| s == local)
+        receiver.is_some() == namespace && binds_local(raw)
     }))?;
     let path = &import.ref_name;
     let parent = file.path.parent()?.to_str()?.replace('\\', "/");
