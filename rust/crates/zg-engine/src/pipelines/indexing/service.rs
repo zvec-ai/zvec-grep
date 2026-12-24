@@ -482,9 +482,9 @@ impl WorkspaceIndexService {
         // whose zvec side has already been published. The sweep honors the
         // pass's signal, so a cancelled pass stops resolving, keeps the
         // remaining references queued, and releases this writer below.
-        let result = result.inspect(|indexed| {
+        let result = result.and_then(|indexed| {
             if !writer.session.storage.graph_enabled() {
-                return;
+                return Ok(indexed);
             }
             let mut needs_sweep = rebuilding
                 || indexed.files_added > 0
@@ -494,12 +494,12 @@ impl WorkspaceIndexService {
             // An incremental pass patches the previous graph: rows it resolved
             // in an earlier pass are invisible to the sweep, so a changed name
             // candidate set or import path would never reach them. Requeue
-            // them first. A rebuild writes a fresh graph and has none, so clear
-            // the stale evidence accumulated during the build instead.
+            // them first. A rebuild writes a fresh staging graph and has none,
+            // so clear the stale evidence accumulated during the build instead;
+            // fail the rebuild if clearing fails so stale evidence is never
+            // published into the active generation.
             if rebuilding {
-                if let Err(error) = writer.session.storage.clear_stale_resolutions() {
-                    tracing::warn!(%error, "could not clear rebuild stale evidence");
-                }
+                writer.session.storage.clear_stale_resolutions()?;
             } else {
                 match writer.session.storage.requeue_stale_resolutions() {
                     Ok(0) => {}
@@ -522,7 +522,7 @@ impl WorkspaceIndexService {
                     Ok(needed) => needed,
                     Err(error) if error.code() == EngineError::CANCELLED => {
                         tracing::debug!(%error, "graph sweep check stopped for cancellation");
-                        return;
+                        return Ok(indexed);
                     }
                     Err(error) => {
                         tracing::warn!(%error, "graph sweep check failed; running full sweep");
@@ -534,7 +534,7 @@ impl WorkspaceIndexService {
                 tracing::debug!(
                     "skipping graph resolution sweep; no workspace or resolver changes"
                 );
-                return;
+                return Ok(indexed);
             }
             #[cfg(test)]
             self.resolution_sweeps
@@ -554,6 +554,7 @@ impl WorkspaceIndexService {
                     tracing::warn!(%error, "graph resolution sweep failed; references stay pending");
                 }
             }
+            Ok(indexed)
         });
         #[cfg(test)]
         let result = result.and_then(|indexed| {

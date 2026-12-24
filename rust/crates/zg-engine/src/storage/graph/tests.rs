@@ -2122,3 +2122,98 @@ fn sweep_completion_marker_clears_on_graph_writes_and_requeues() {
     db.delete_file_graph(2, &["module".into()]).expect("delete");
     assert!(!db.has_completed_sweep().expect("cleared by delete"));
 }
+
+#[test]
+fn sweep_completion_watermark_detects_older_binary_writes_and_zero_requeue_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("graph.sqlite");
+    let mut db = create(&path);
+    db.write_file_graph(
+        1,
+        Some("csharp"),
+        &graph(&["a"], vec![], vec![reference("a", "target")]),
+        &[],
+        false,
+    )
+    .expect("write");
+    db.clear_stale_resolutions().expect("clear stale");
+    db.mark_sweep_complete().expect("mark complete");
+    assert!(db.has_completed_sweep().expect("marked"));
+
+    // Updating a language layout atomically clears `sweep_complete` even when
+    // every reference is still pending (`requeued == 0`).
+    let requeued = db
+        .update_language_layout_state("csharp", "csharp_projects", r#"{"App":"v2"}"#, true)
+        .expect("update layout");
+    assert_eq!(requeued, 0);
+    assert_eq!(
+        db.resolver_state("csharp_projects")
+            .expect("layout persisted")
+            .as_deref(),
+        Some(r#"{"App":"v2"}"#)
+    );
+    assert!(
+        !db.has_completed_sweep().expect("marker invalidated"),
+        "layout update must invalidate sweep_complete even when requeued == 0"
+    );
+
+    // Simulate an older binary writing a new pending edge directly without
+    // touching `zg_resolver_state`: the edge watermark must reject the stale marker.
+    db.mark_sweep_complete().expect("re-mark complete");
+    assert!(db.has_completed_sweep().expect("re-marked"));
+    let raw = Connection::open(&path).expect("raw sqlite");
+    raw.execute(
+        "INSERT INTO edges (file_id, source, reference_name, kind, line, col, language, name_tail, status, metadata)
+         VALUES (2, 'caller', 'target', 'calls', 1, 0, 'rust', 'target', 'pending', '{}')",
+        [],
+    )
+    .expect("legacy insert");
+    assert!(
+        !db.has_completed_sweep().expect("watermark mismatch"),
+        "older-binary pending insert must invalidate cached completion watermark"
+    );
+
+    // Re-marking and then simulating an older binary leaving stale-name rows
+    // that requeue 0 resolved edges must still invalidate `sweep_complete`.
+    db.mark_sweep_complete().expect("mark before stale");
+    raw.execute(
+        "INSERT INTO zg_stale_names (kind, name) VALUES (0, 'brand_new_symbol')",
+        [],
+    )
+    .expect("legacy stale name");
+    assert_eq!(db.requeue_stale_resolutions().expect("requeue"), 0);
+    assert!(
+        !db.has_completed_sweep().expect("cleared on stale consume"),
+        "consuming non-empty stale evidence must invalidate sweep_complete"
+    );
+}
+
+#[test]
+fn clear_stale_resolutions_handles_overflow_sized_rebuild_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("graph.sqlite");
+    let mut db = create(&path);
+    let names: Vec<String> = (0..4_097).map(|index| format!("sym_{index}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    db.write_file_graph(
+        1,
+        Some("rust"),
+        &graph(&refs, vec![], vec![reference("sym_0", "target")]),
+        &[],
+        true,
+    )
+    .expect("write 4097 names");
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("resolve");
+
+    db.clear_stale_resolutions().expect("clear 4097+ stale");
+    assert_eq!(
+        db.requeue_stale_resolutions().expect("post-clear requeue"),
+        0
+    );
+    assert_eq!(
+        db.list_pending_refs(100, 0).expect("pending").refs.len(),
+        0,
+        "resolved edges stay resolved after clearing >4096 rebuild stale names"
+    );
+}

@@ -24,12 +24,12 @@ mod module_config;
 mod rust_types;
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::pipeline::throw_if_cancelled;
@@ -69,9 +69,100 @@ pub(crate) struct ResolutionSweep {
     pub candidates_recorded: usize,
 }
 
+const CONFIG_DEPENDENCIES_KEY: &str = "config_dependencies";
+const MAX_INHERITANCE_PASSES: usize = 8;
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigFingerprint {
+    Missing,
+    Exists,
+    Content(String),
+}
+
+/// Disk-read external configuration files consulted during a resolution sweep
+/// (`tsconfig.json`, inherited bases, `package.json`, `go.mod`, `Cargo.toml`).
+#[derive(Default)]
+pub(super) struct ConfigDependencies {
+    entries: BTreeMap<String, ConfigFingerprint>,
+    had_io_error: bool,
+}
+
+impl ConfigDependencies {
+    pub(super) fn record_missing(&mut self, path: &str) {
+        self.entries
+            .entry(path.to_owned())
+            .or_insert(ConfigFingerprint::Missing);
+    }
+
+    pub(super) fn record_exists(&mut self, path: &str) {
+        self.entries
+            .insert(path.to_owned(), ConfigFingerprint::Exists);
+    }
+
+    pub(super) fn record_content(&mut self, path: &str, contents: &str) {
+        let digest = hex::encode(Sha256::digest(contents.as_bytes()));
+        self.entries
+            .insert(path.to_owned(), ConfigFingerprint::Content(digest));
+    }
+
+    pub(super) fn record_io_error(&mut self) {
+        self.had_io_error = true;
+    }
+
+    fn to_json(&self) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&self.entries).ok()
+    }
+}
+
+fn config_dependencies_changed(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<bool> {
+    let Some(root) = source_root else {
+        return Ok(false);
+    };
+    let Some(raw) = store.resolver_state(CONFIG_DEPENDENCIES_KEY)? else {
+        return Ok(false);
+    };
+    let Ok(recorded) = serde_json::from_str::<BTreeMap<String, ConfigFingerprint>>(&raw) else {
+        return Ok(true);
+    };
+    for (relative, expected) in recorded {
+        throw_if_cancelled(signal)?;
+        let full_path = root.join(&relative);
+        let changed = match expected {
+            ConfigFingerprint::Missing => match std::fs::metadata(&full_path) {
+                Ok(metadata) => metadata.is_file(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            },
+            ConfigFingerprint::Exists => match std::fs::metadata(&full_path) {
+                Ok(metadata) => !metadata.is_file(),
+                Err(_) => true,
+            },
+            ConfigFingerprint::Content(expected_digest) => {
+                match std::fs::read_to_string(&full_path) {
+                    Ok(source) => hex::encode(Sha256::digest(source.as_bytes())) != expected_digest,
+                    Err(_) => true,
+                }
+            }
+        };
+        if changed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Returns whether an incremental pass with no file mutations or requeued
 /// stale references still needs a resolution sweep (either because an earlier
-/// sweep did not finish, or because out-of-band `.csproj` ownership changed).
+/// sweep did not finish, the graph watermark changed, or out-of-band build/
+/// module configuration files changed on disk).
 ///
 /// # Errors
 /// Propagates storage errors or [`EngineError::CANCELLED`].
@@ -87,7 +178,10 @@ pub(crate) fn needs_resolution_sweep(
     if !store.has_completed_sweep()? {
         return Ok(true);
     }
-    csharp::project_layout_changed_for_unchanged_index(store, source_root, signal)
+    if csharp::project_layout_changed_for_unchanged_index(store, source_root, signal)? {
+        return Ok(true);
+    }
+    config_dependencies_changed(store, source_root, signal)
 }
 
 /// Resolves pending references each sweep: relative import specifiers onto
@@ -140,16 +234,90 @@ pub(crate) fn resolve_pending(
     // cancellation during either step ends here instead of growing an index the
     // pass will discard.
     throw_if_cancelled(signal)?;
-    let snapshot = store.resolution_snapshot(signal)?;
+    let mut snapshot = store.resolution_snapshot(signal)?;
     let mut sweep = ResolutionSweep::default();
     let mut caches = RuleCaches {
         source_root: source_root.map(Path::to_path_buf),
         ..RuleCaches::default()
     };
+    // Clear any prior completion marker before sweeping so cancellation or
+    // failure mid-sweep always leaves the next pass aware it must resume.
+    store.clear_sweep_complete()?;
     csharp::sync_project_layout(store, &snapshot, &mut caches, signal)?;
+
+    // Phase 1: settle imports first and refresh import scopes so both
+    // inheritance edges and calls (such as Java static imports) observe newly
+    // resolved import targets in the same sweep.
+    let imports_resolved_before = sweep.resolved;
+    sweep_pending_pages(
+        store,
+        &snapshot,
+        &mut caches,
+        &mut sweep,
+        signal,
+        |cursor| {
+            store.list_pending_refs_by_kind(GraphEdgeKind::Imports, PENDING_PAGE, cursor, &snapshot)
+        },
+    )?;
+    if sweep.resolved > imports_resolved_before {
+        store.refresh_snapshot_imports(&mut snapshot)?;
+        caches.importing_files.clear();
+    }
+
+    // Phase 2: settle extends/implements edges to a fixed point so receiver
+    // calls (including same-page and multi-level hierarchies) observe complete
+    // inheritance evidence regardless of row order or page boundaries.
+    for _ in 0..MAX_INHERITANCE_PASSES {
+        let resolved_before = sweep.resolved;
+        for kind in [GraphEdgeKind::Extends, GraphEdgeKind::Implements] {
+            sweep_pending_pages(
+                store,
+                &snapshot,
+                &mut caches,
+                &mut sweep,
+                signal,
+                |cursor| store.list_pending_refs_by_kind(kind, PENDING_PAGE, cursor, &snapshot),
+            )?;
+        }
+        if sweep.resolved == resolved_before {
+            break;
+        }
+    }
+
+    // Phase 3: scan remaining pending references (calls and declarations) once
+    // with converged import and inheritance state.
+    sweep_pending_pages(
+        store,
+        &snapshot,
+        &mut caches,
+        &mut sweep,
+        signal,
+        |cursor| {
+            store.list_pending_refs_excluding_dependency_kinds(PENDING_PAGE, cursor, &snapshot)
+        },
+    )?;
+
+    if !caches.config_deps.had_io_error {
+        let config_json = caches.config_deps.to_json();
+        store.mark_sweep_complete_with_state(Some((
+            CONFIG_DEPENDENCIES_KEY,
+            config_json.as_deref(),
+        )))?;
+    }
+    Ok(sweep)
+}
+
+fn sweep_pending_pages(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    sweep: &mut ResolutionSweep,
+    signal: Option<&CancellationToken>,
+    mut next_page: impl FnMut(i64) -> crate::EngineResult<crate::storage::graph::PendingRefPage>,
+) -> crate::EngineResult<()> {
     let mut cursor = 0;
     loop {
-        let page = store.list_pending_refs(PENDING_PAGE, cursor, &snapshot)?;
+        let page = next_page(cursor)?;
         sweep.scanned += page.refs.len();
         let mut batch = QueuedBatch::default();
         for stored in &page.refs {
@@ -157,7 +325,7 @@ pub(crate) fn resolve_pending(
             // a full page is not a short step; check between references rather
             // than only at the page boundary.
             throw_if_cancelled(signal)?;
-            match classify(store, &snapshot, stored, &mut caches)? {
+            match classify(store, snapshot, stored, caches)? {
                 // Declares edges stay pending as receiver-typed evidence, and
                 // refs no rule reaches wait for a later sweep.
                 Outcome::Deferred => {}
@@ -178,15 +346,14 @@ pub(crate) fn resolve_pending(
         // Write back at the page boundary: everything decided so far is
         // durable, so a cancelled or failing later page leaves its references
         // pending without discarding the work already done.
-        batch.write_back(store, &snapshot, &mut sweep)?;
+        batch.write_back(store, snapshot, sweep)?;
         let Some(next) = page.next_cursor else {
             break;
         };
         throw_if_cancelled(signal)?;
         cursor = next;
     }
-    store.mark_sweep_complete()?;
-    Ok(sweep)
+    Ok(())
 }
 
 /// References per queue page: large enough to amortize the cursor query and
@@ -268,6 +435,7 @@ enum Rule {
 #[derive(Default)]
 struct RuleCaches {
     source_root: Option<std::path::PathBuf>,
+    config_deps: ConfigDependencies,
     module_configs: HashMap<String, Result<Option<Arc<serde_json::Value>>, ()>>,
     tsconfigs: HashMap<String, Result<Option<Arc<module_config::TsConfig>>, ()>>,
     go_modules: HashMap<String, Option<String>>,

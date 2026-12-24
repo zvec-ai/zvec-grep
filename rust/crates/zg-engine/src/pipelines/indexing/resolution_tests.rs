@@ -2307,3 +2307,272 @@ fn needs_resolution_sweep_skips_completed_sweeps_and_recovers_after_cancel_or_cs
     );
     assert_eq!(call_target_files(&store, &owner).len(), 1);
 }
+
+#[test]
+fn single_sweep_converges_java_static_import_and_same_page_ts_inheritance() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    // 1. Java static import must disambiguate the bare call in a single sweep.
+    let java_home = tempfile::tempdir().expect("java workspace");
+    let java_store = open(java_home.path());
+    let util = index_source(
+        &java_store,
+        "com/acme/Util.java",
+        "package com.acme;\n\npublic class Util {\n  public static void work() {}\n}\n",
+    );
+    index_source(
+        &java_store,
+        "com/acme/Helper.java",
+        "package com.acme;\n\npublic class Helper {\n  public static void work() {}\n}\n",
+    );
+    let app = index_source(
+        &java_store,
+        "com/acme/App.java",
+        "package com.acme;\n\nimport static com.acme.Util.work;\n\nclass App {\n  void run() {\n    work();\n  }\n}\n",
+    );
+    let java_owner = pending_call_owner(&java_store, app, "work");
+    resolve_pending(&java_store, None, None).expect("single java sweep");
+    assert_eq!(
+        call_target_files(&java_store, &java_owner),
+        vec![util],
+        "Java static import call must converge in one sweep before sweep_complete is set"
+    );
+    assert!(!needs_resolution_sweep(&java_store, None, None).expect("java settled"));
+
+    // 2. TypeScript import + extends + super call on the SAME page (0 padding) must converge in one sweep.
+    let ts_home = tempfile::tempdir().expect("ts workspace");
+    let ts_store = open(ts_home.path());
+    let base = index_source(&ts_store, "base.ts", "export class Part { layout() {} }\n");
+    index_source(&ts_store, "other.ts", "export class Part {}\n");
+    let child = index_source(
+        &ts_store,
+        "child.ts",
+        "import { Part } from './base';\nexport class Child extends Part {\n  run() { super.layout(); }\n}\n",
+    );
+    let ts_owner = pending_call_owner(&ts_store, child, "layout");
+    resolve_pending(&ts_store, None, None).expect("single ts sweep");
+    assert_eq!(
+        call_target_files(&ts_store, &ts_owner),
+        vec![base],
+        "same-page TS inheritance must converge in one sweep without declaration padding"
+    );
+    assert!(!needs_resolution_sweep(&ts_store, None, None).expect("ts settled"));
+}
+
+#[test]
+fn single_sweep_converges_multilevel_inheritance_in_python_and_cpp() {
+    // Python multi-level cross-file inheritance in one sweep.
+    let py_home = tempfile::tempdir().expect("py workspace");
+    let py_store = open(py_home.path());
+    let py_base = index_source(
+        &py_store,
+        "base.py",
+        "class Base:\n    def render(self):\n        pass\n",
+    );
+    index_source(
+        &py_store,
+        "mid.py",
+        "from base import Base\n\nclass Mid(Base):\n    pass\n",
+    );
+    let py_child = index_source(
+        &py_store,
+        "child.py",
+        "from mid import Mid\n\nclass Child(Mid):\n    def run(self):\n        self.render()\n",
+    );
+    let py_owner = pending_call_owner(&py_store, py_child, "render");
+    resolve_pending(&py_store, None, None).expect("single py sweep");
+    assert_eq!(call_target_files(&py_store, &py_owner), vec![py_base]);
+
+    // C++ multi-level cross-file inheritance in one sweep.
+    let cpp_home = tempfile::tempdir().expect("cpp workspace");
+    let cpp_store = open(cpp_home.path());
+    let cpp_base = index_source(
+        &cpp_store,
+        "base.hpp",
+        "class Base { public: void render() {} };\n",
+    );
+    index_source(
+        &cpp_store,
+        "mid.hpp",
+        "#include \"base.hpp\"\nclass Mid : public Base {};\n",
+    );
+    let cpp_child = index_source(
+        &cpp_store,
+        "child.cpp",
+        "#include \"mid.hpp\"\nclass Child : public Mid { void run() { this->render(); } };\n",
+    );
+    let cpp_owner = pending_call_owner(&cpp_store, cpp_child, "render");
+    resolve_pending(&cpp_store, None, None).expect("single cpp sweep");
+    assert_eq!(call_target_files(&cpp_store, &cpp_owner), vec![cpp_base]);
+}
+
+#[test]
+fn csharp_layout_change_recovers_after_mid_sweep_cancellation_with_zero_requeue() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let home = tempfile::tempdir().expect("workspace");
+    for project in ["App", "Lib"] {
+        std::fs::create_dir(home.path().join(project)).expect("project directory");
+    }
+    let app_csproj = home.path().join("App/App.csproj");
+    std::fs::write(&app_csproj, "<Project/>").expect("app project");
+    std::fs::write(home.path().join("Lib/Lib.csproj"), "<Project/>").expect("lib project");
+    let store = open(&home.path().join("index"));
+    let lib = index_source(
+        &store,
+        "Lib/Worker.cs",
+        "class Worker { public static void Run() {} }",
+    );
+    let caller = index_source(
+        &store,
+        "App/Caller.cs",
+        "class Caller { void Go() { Worker.Run(); } }",
+    );
+    let owner = pending_call_owner(&store, caller, "Run");
+    store.clear_stale_resolutions().expect("clear stale");
+
+    // Complete first sweep while Worker.Run() stays pending (`sweep_complete` set).
+    resolve_pending(&store, Some(home.path()), None).expect("initial sweep");
+    assert!(!needs_resolution_sweep(&store, Some(home.path()), None).expect("settled"));
+    assert!(call_target_files(&store, &owner).is_empty());
+
+    // Add ProjectReference out of band and simulate committing the updated
+    // project fingerprint right before cancellation (requeued == 0 because all
+    // C# refs are still pending).
+    std::fs::write(
+        &app_csproj,
+        r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj"/></ItemGroup></Project>"#,
+    )
+    .expect("add project reference");
+    let updated_fp = serde_json::json!({
+        "App": {"project": "single:App/App.csproj", "references": ["Lib/Lib.csproj"]},
+        "Lib": {"project": "single:Lib/Lib.csproj", "references": []}
+    })
+    .to_string();
+    let requeued = store
+        .update_language_layout_state("csharp", "csharp_projects", &updated_fp, true)
+        .expect("atomic layout update");
+    assert_eq!(requeued, 0);
+
+    // Next 0-change pass MUST still require a sweep despite matching fingerprint.
+    assert!(
+        needs_resolution_sweep(&store, Some(home.path()), None).expect("post-cancel check"),
+        "cancelled C# layout sweep must recover even when requeued == 0"
+    );
+    resolve_pending(&store, Some(home.path()), None).expect("recovery sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![lib]);
+    assert!(!needs_resolution_sweep(&store, Some(home.path()), None).expect("settled"));
+}
+
+#[test]
+fn needs_resolution_sweep_detects_out_of_band_ts_go_and_rust_config_changes() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    // 1. TypeScript inherited tsconfig (`../configs/base.json`) edited out of band.
+    let ts_root = tempfile::tempdir().expect("ts root");
+    std::fs::create_dir_all(ts_root.path().join("app/src")).expect("app/src");
+    std::fs::create_dir_all(ts_root.path().join("configs")).expect("configs");
+    std::fs::write(
+        ts_root.path().join("app/tsconfig.json"),
+        r#"{"extends":"../configs/base.json"}"#,
+    )
+    .expect("tsconfig");
+    let ts_base = ts_root.path().join("configs/base.json");
+    std::fs::write(&ts_base, r#"{"compilerOptions":{}}"#).expect("broken base");
+    let ts_store = open(&ts_root.path().join("index"));
+    let foo = index_source(
+        &ts_store,
+        "app/src/foo.ts",
+        "export class Foo { run() {} }\n",
+    );
+    index_source(
+        &ts_store,
+        "app/src/decoy.ts",
+        "export class Decoy { run() {} }\n",
+    );
+    let user = index_source(
+        &ts_store,
+        "app/src/u.ts",
+        "import { Foo } from '@/foo';\nexport function u(x: Foo) { x.run(); }\n",
+    );
+    let ts_owner = pending_call_owner(&ts_store, user, "run");
+    resolve_pending(&ts_store, Some(ts_root.path()), None).expect("ts sweep 1");
+    assert!(call_target_files(&ts_store, &ts_owner).is_empty());
+    assert!(!needs_resolution_sweep(&ts_store, Some(ts_root.path()), None).expect("ts settled"));
+
+    // Fix inherited base.json with 0 source file changes.
+    std::fs::write(
+        &ts_base,
+        r#"{"compilerOptions":{"baseUrl":"../app","paths":{"@/*":["src/*"]}}}"#,
+    )
+    .expect("fix base");
+    assert!(
+        needs_resolution_sweep(&ts_store, Some(ts_root.path()), None).expect("ts config changed")
+    );
+    resolve_pending(&ts_store, Some(ts_root.path()), None).expect("ts sweep 2");
+    assert_eq!(call_target_files(&ts_store, &ts_owner), vec![foo]);
+    assert!(!needs_resolution_sweep(&ts_store, Some(ts_root.path()), None).expect("ts resettled"));
+
+    // 2. Go `go.mod` edited out of band.
+    let go_root = tempfile::tempdir().expect("go root");
+    let go_mod = go_root.path().join("go.mod");
+    std::fs::write(&go_mod, "module example.com/wrong\n").expect("wrong go.mod");
+    let go_store = open(&go_root.path().join("index"));
+    let lib = index_source(&go_store, "lib/lib.go", "package lib\nfunc Work() {}\n");
+    index_source(
+        &go_store,
+        "other/other.go",
+        "package other\nfunc Work() {}\n",
+    );
+    let main_go = index_source(
+        &go_store,
+        "cmd/main.go",
+        "package main\nimport \"example.com/app/lib\"\nfunc run() { lib.Work() }\n",
+    );
+    let go_owner = pending_call_owner(&go_store, main_go, "Work");
+    resolve_pending(&go_store, Some(go_root.path()), None).expect("go sweep 1");
+    assert!(call_target_files(&go_store, &go_owner).is_empty());
+    assert!(!needs_resolution_sweep(&go_store, Some(go_root.path()), None).expect("go settled"));
+
+    std::fs::write(&go_mod, "module example.com/app\n").expect("fix go.mod");
+    assert!(needs_resolution_sweep(&go_store, Some(go_root.path()), None).expect("go.mod changed"));
+    resolve_pending(&go_store, Some(go_root.path()), None).expect("go sweep 2");
+    assert_eq!(call_target_files(&go_store, &go_owner), vec![lib]);
+
+    // 3. Rust nested `Cargo.toml` added out of band inside an existing workspace.
+    let rs_root = tempfile::tempdir().expect("rs root");
+    std::fs::write(rs_root.path().join("Cargo.toml"), "[workspace]\n").expect("root cargo");
+    std::fs::create_dir_all(rs_root.path().join("crates/sub/src")).expect("sub crate");
+    let rs_store = open(&rs_root.path().join("index"));
+    let sub_helper = index_source(
+        &rs_store,
+        "crates/sub/src/helper.rs",
+        "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+    );
+    index_source(
+        &rs_store,
+        "other/helper.rs",
+        "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+    );
+    let sub_main = index_source(
+        &rs_store,
+        "crates/sub/src/extra.rs",
+        "use crate::helper::Worker;\nimpl Worker { pub fn go(&self) { self.run(); } }\n",
+    );
+    let rs_owner = pending_call_owner(&rs_store, sub_main, "run");
+    resolve_pending(&rs_store, Some(rs_root.path()), None).expect("rs sweep 1");
+    assert!(call_target_files(&rs_store, &rs_owner).is_empty());
+    assert!(!needs_resolution_sweep(&rs_store, Some(rs_root.path()), None).expect("rs settled"));
+
+    std::fs::write(
+        rs_root.path().join("crates/sub/Cargo.toml"),
+        "[package]\nname = \"sub\"\n",
+    )
+    .expect("nested cargo");
+    assert!(
+        needs_resolution_sweep(&rs_store, Some(rs_root.path()), None).expect("Cargo.toml added")
+    );
+    resolve_pending(&rs_store, Some(rs_root.path()), None).expect("rs sweep 2");
+    assert_eq!(call_target_files(&rs_store, &rs_owner), vec![sub_helper]);
+    assert!(!needs_resolution_sweep(&rs_store, Some(rs_root.path()), None).expect("rs resettled"));
+}

@@ -2,7 +2,7 @@ use super::{
     Error, PendingRefPage, Resolution, ResolutionStats, Result, SqliteGraphStorage,
     StoredPendingRef, decode_enum, decode_metadata, nonempty,
 };
-use crate::domain::{EdgeProvenance, PendingRef, PendingRefStatus};
+use crate::domain::{EdgeProvenance, GraphEdgeKind, PendingRef, PendingRefStatus};
 use rusqlite::{Row, TransactionBehavior, params, params_from_iter};
 
 /// Maximum references per page, excluding the one-row pagination lookahead.
@@ -37,6 +37,7 @@ impl SqliteGraphStorage {
     /// Limit must be positive and at most [`MAX_PENDING_PAGE_SIZE`].
     /// # Errors
     /// Rejects invalid limits/cursors and malformed stored rows or SQLite errors.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn list_pending_refs(&self, limit: usize, cursor: i64) -> Result<PendingRefPage> {
         if !(1..=MAX_PENDING_PAGE_SIZE).contains(&limit) || cursor < 0 {
             return Err(Error::InvalidInput(
@@ -45,6 +46,70 @@ impl SqliteGraphStorage {
         }
         let mut statement = self.connection.prepare(&format!(
             "{SELECT_REF} WHERE status = 'pending' AND id > ? ORDER BY id LIMIT ?"
+        ))?;
+        let mut refs: Vec<_> = statement
+            .query_map(params![cursor, limit + 1], ref_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let more = refs.len() > limit;
+        refs.truncate(limit);
+        let next_cursor = if more {
+            refs.last().map(|reference| reference.id)
+        } else {
+            None
+        };
+        Ok(PendingRefPage { refs, next_cursor })
+    }
+
+    /// Lists pending refs of one edge kind using keyset pagination over
+    /// `edges_pending_kind_id`, letting phased resolution settle imports and
+    /// inheritance without scanning pending calls.
+    ///
+    /// # Errors
+    /// Rejects invalid limits/cursors and malformed stored rows or SQLite errors.
+    pub(crate) fn list_pending_refs_by_kind(
+        &self,
+        kind: GraphEdgeKind,
+        limit: usize,
+        cursor: i64,
+    ) -> Result<PendingRefPage> {
+        if !(1..=MAX_PENDING_PAGE_SIZE).contains(&limit) || cursor < 0 {
+            return Err(Error::InvalidInput(
+                "pending query requires limit 1..1024 and nonnegative cursor",
+            ));
+        }
+        let mut statement = self.connection.prepare(&format!(
+            "{SELECT_REF} WHERE status = 'pending' AND kind = ?1 AND id > ?2 ORDER BY id LIMIT ?3"
+        ))?;
+        let mut refs: Vec<_> = statement
+            .query_map(params![kind.as_str(), cursor, limit + 1], ref_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let more = refs.len() > limit;
+        refs.truncate(limit);
+        let next_cursor = if more {
+            refs.last().map(|reference| reference.id)
+        } else {
+            None
+        };
+        Ok(PendingRefPage { refs, next_cursor })
+    }
+
+    /// Lists remaining pending refs outside the dependency phases (`imports`,
+    /// `extends`, `implements`) using keyset pagination over `edges_pending_id`.
+    ///
+    /// # Errors
+    /// Rejects invalid limits/cursors and malformed stored rows or SQLite errors.
+    pub(crate) fn list_pending_refs_excluding_dependency_kinds(
+        &self,
+        limit: usize,
+        cursor: i64,
+    ) -> Result<PendingRefPage> {
+        if !(1..=MAX_PENDING_PAGE_SIZE).contains(&limit) || cursor < 0 {
+            return Err(Error::InvalidInput(
+                "pending query requires limit 1..1024 and nonnegative cursor",
+            ));
+        }
+        let mut statement = self.connection.prepare(&format!(
+            "{SELECT_REF} WHERE status = 'pending' AND kind NOT IN ('imports', 'extends', 'implements') AND id > ?1 ORDER BY id LIMIT ?2"
         ))?;
         let mut refs: Vec<_> = statement
             .query_map(params![cursor, limit + 1], ref_from_row)?

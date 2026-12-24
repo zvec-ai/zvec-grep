@@ -179,6 +179,8 @@ CREATE INDEX IF NOT EXISTS edges_source_kind ON edges(source, kind);
 CREATE INDEX IF NOT EXISTS edges_target_kind ON edges(target, kind) WHERE target IS NOT NULL;
 -- Index only the pending queue so resolved queries use the endpoint indexes.
 CREATE INDEX IF NOT EXISTS edges_pending_id ON edges(id) WHERE status = 'pending';
+-- Support phased sweeps (imports, then inheritance) without scanning pending calls.
+CREATE INDEX IF NOT EXISTS edges_pending_kind_id ON edges(kind, id) WHERE status = 'pending';
 -- Only completed references are requeued by name. Pending rows already await
 -- resolution, and declares rows only carry binding evidence. Do not index
 -- either until a reference resolves or fails. The predicate matches requeue.

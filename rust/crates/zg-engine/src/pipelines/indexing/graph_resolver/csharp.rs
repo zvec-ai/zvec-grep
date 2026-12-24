@@ -117,13 +117,18 @@ pub(super) fn sync_project_layout(
     let previous = store.resolver_state(PROJECT_LAYOUT_KEY)?;
     let fingerprint = Value::Object(layout.clone()).to_string();
     if previous.as_deref() != Some(fingerprint.as_str()) {
-        if previous
+        let requeue_language = previous
             .as_deref()
-            .is_some_and(|old| project_ownership_changed(old, &layout))
-        {
-            store.requeue_language_resolutions("csharp")?;
-        }
-        store.set_resolver_state(PROJECT_LAYOUT_KEY, &fingerprint)?;
+            .is_some_and(|old| project_ownership_changed(old, &layout));
+        // Atomically invalidate `sweep_complete` alongside the layout update so
+        // cancelling before resolution finishes still recovers on the next pass,
+        // even when all C# references were already pending (`requeued == 0`).
+        store.update_language_layout_state(
+            "csharp",
+            PROJECT_LAYOUT_KEY,
+            &fingerprint,
+            requeue_language,
+        )?;
     }
     Ok(())
 }

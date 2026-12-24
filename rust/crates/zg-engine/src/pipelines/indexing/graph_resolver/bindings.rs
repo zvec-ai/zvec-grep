@@ -1675,8 +1675,7 @@ fn exported_value_name(
 }
 
 /// The workspace module prefix anchors Go imports; external packages stay external.
-fn go_module(root: &std::path::Path) -> Option<String> {
-    let source = std::fs::read_to_string(root.join("go.mod")).ok()?;
+fn parse_go_module(source: &str) -> Option<String> {
     source.lines().find_map(|line| {
         let mut words = line.split_whitespace();
         (words.next()? == "module")
@@ -1737,15 +1736,38 @@ fn enclosing_go_module(
     caches: &mut RuleCaches,
     file: u32,
 ) -> Option<(String, String)> {
-    let root = caches.source_root.as_ref()?;
+    let root = caches.source_root.clone()?;
     let mut directory = importing_dir(snapshot.file_path(file)?);
     loop {
-        let module = caches
-            .go_modules
-            .entry(directory.to_owned())
-            .or_insert_with(|| go_module(&root.join(directory)));
+        let module = if let Some(cached) = caches.go_modules.get(directory) {
+            cached.clone()
+        } else {
+            let relative = if directory.is_empty() {
+                "go.mod".to_owned()
+            } else {
+                format!("{directory}/go.mod")
+            };
+            let loaded = match std::fs::read_to_string(root.join(&relative)) {
+                Ok(source) => {
+                    caches.config_deps.record_content(&relative, &source);
+                    parse_go_module(&source)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    caches.config_deps.record_missing(&relative);
+                    None
+                }
+                Err(_) => {
+                    caches.config_deps.record_io_error();
+                    None
+                }
+            };
+            caches
+                .go_modules
+                .insert(directory.to_owned(), loaded.clone());
+            loaded
+        };
         if let Some(module) = module {
-            return Some((directory.to_owned(), module.clone()));
+            return Some((directory.to_owned(), module));
         }
         if directory.is_empty() {
             return None;

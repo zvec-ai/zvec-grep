@@ -22,7 +22,33 @@ const STRUCTURE_HIERARCHY: &str = "hierarchy";
 /// Resolver-state key recording that a full resolution sweep finished after
 /// the most recent graph mutation or requeue.
 pub(super) const SWEEP_COMPLETE_KEY: &str = "sweep_complete";
-const SWEEP_COMPLETE_VALUE: &str = "1";
+const SWEEP_WATERMARK_VERSION: u32 = 1;
+
+#[derive(Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+struct SweepWatermark {
+    v: u32,
+    max_edge_id: i64,
+    pending_count: i64,
+    max_pending_id: i64,
+}
+
+fn current_sweep_watermark(connection: &rusqlite::Connection) -> rusqlite::Result<SweepWatermark> {
+    let max_edge_id: i64 =
+        connection.query_row("SELECT COALESCE(MAX(id), 0) FROM edges", [], |row| {
+            row.get(0)
+        })?;
+    let (pending_count, max_pending_id): (i64, i64) = connection.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM edges WHERE status = 'pending'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(SweepWatermark {
+        v: SWEEP_WATERMARK_VERSION,
+        max_edge_id,
+        pending_count,
+        max_pending_id,
+    })
+}
 
 /// Name budget for one pass's requeue. A larger recorded set falls back to the
 /// blanket requeue, which needs no name list and is the cheaper of the two
@@ -158,12 +184,13 @@ impl SqliteGraphStorage {
             requeued += requeue_csharp_declared_type_dependents(&tx)?;
             requeued += requeue_kotlin_dependents(&tx)?;
         }
-        if requeued > 0 {
-            tx.execute(
-                "DELETE FROM zg_resolver_state WHERE key = ?1",
-                [SWEEP_COMPLETE_KEY],
-            )?;
-        }
+        // Any non-empty stale evidence means at least one graph write occurred
+        // (possibly by an older binary that does not clear `sweep_complete`).
+        // Always invalidate the completion marker inside the same transaction.
+        tx.execute(
+            "DELETE FROM zg_resolver_state WHERE key = ?1",
+            [SWEEP_COMPLETE_KEY],
+        )?;
         tx.execute("DELETE FROM zg_stale_names", [])?;
         tx.commit()?;
         Ok(requeued)
@@ -182,13 +209,57 @@ impl SqliteGraphStorage {
         Ok(())
     }
 
-    /// Returns whether a complete resolution sweep succeeded after the most
-    /// recent graph write or requeue.
+    /// Returns whether a complete resolution sweep succeeded for the current
+    /// graph edge watermark (guarding against older binaries that write pending
+    /// edges without clearing `sweep_complete`).
     ///
     /// # Errors
     /// Propagates SQLite errors.
     pub(crate) fn has_completed_sweep(&self) -> Result<bool> {
-        Ok(self.resolver_state(SWEEP_COMPLETE_KEY)?.as_deref() == Some(SWEEP_COMPLETE_VALUE))
+        let Some(raw) = self.resolver_state(SWEEP_COMPLETE_KEY)? else {
+            return Ok(false);
+        };
+        let Ok(stored) = serde_json::from_str::<SweepWatermark>(&raw) else {
+            return Ok(false);
+        };
+        if stored.v != SWEEP_WATERMARK_VERSION {
+            return Ok(false);
+        }
+        Ok(stored == current_sweep_watermark(&self.connection)?)
+    }
+
+    /// Records that a full resolution sweep finished for the current graph
+    /// state, optionally updating or clearing one companion resolver-state
+    /// entry (such as external config dependencies) in the same transaction.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn mark_sweep_complete_with_state(
+        &mut self,
+        companion: Option<(&str, Option<&str>)>,
+    ) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let watermark = serde_json::to_string(&current_sweep_watermark(&tx)?)?;
+        tx.execute(
+            "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SWEEP_COMPLETE_KEY, watermark],
+        )?;
+        if let Some((key, value)) = companion {
+            if let Some(value) = value {
+                tx.execute(
+                    "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )?;
+            } else {
+                tx.execute("DELETE FROM zg_resolver_state WHERE key = ?1", [key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Records that a full resolution sweep finished for the current graph
@@ -197,22 +268,56 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn mark_sweep_complete(&mut self) -> Result<()> {
-        self.set_resolver_state(SWEEP_COMPLETE_KEY, SWEEP_COMPLETE_VALUE)
+        self.mark_sweep_complete_with_state(None)
     }
 
-    /// Persists one resolver-owned state value (such as the C# `.csproj`
-    /// project layout fingerprint) across incremental passes.
+    /// Removes the sweep-completion marker so an interrupted sweep always
+    /// resumes on the next pass.
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn set_resolver_state(&mut self, key: &str, value: &str) -> Result<()> {
-        self.connection.execute(
+    pub(crate) fn clear_sweep_complete(&mut self) -> Result<()> {
+        self.delete_resolver_state(SWEEP_COMPLETE_KEY)
+    }
+
+    /// Atomically updates a language layout fingerprint, invalidates
+    /// `sweep_complete` (even if all references are already pending), and
+    /// optionally requeues previously resolved/failed references for `language`.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn update_language_layout_state(
+        &mut self,
+        language: &str,
+        key: &str,
+        value: &str,
+        requeue_language: bool,
+    ) -> Result<usize> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let requeued = if requeue_language {
+            tx.execute(
+                "UPDATE edges SET status = 'pending', target = NULL, provenance = NULL, candidates = NULL
+                 WHERE language = ?1 AND status IN ('resolved', 'failed') AND reference_name IS NOT NULL",
+                [language],
+            )?
+        } else {
+            0
+        };
+        tx.execute(
+            "DELETE FROM zg_resolver_state WHERE key = ?1",
+            [SWEEP_COMPLETE_KEY],
+        )?;
+        tx.execute(
             "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(requeued)
     }
 
     /// Removes one resolver-owned state value.
@@ -231,6 +336,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn requeue_language_resolutions(&mut self, language: &str) -> Result<usize> {
         let tx = self
             .connection
@@ -240,12 +346,10 @@ impl SqliteGraphStorage {
              WHERE language = ?1 AND status IN ('resolved', 'failed') AND reference_name IS NOT NULL",
             [language],
         )?;
-        if requeued > 0 {
-            tx.execute(
-                "DELETE FROM zg_resolver_state WHERE key = ?1",
-                [SWEEP_COMPLETE_KEY],
-            )?;
-        }
+        tx.execute(
+            "DELETE FROM zg_resolver_state WHERE key = ?1",
+            [SWEEP_COMPLETE_KEY],
+        )?;
         tx.commit()?;
         Ok(requeued)
     }
