@@ -4,20 +4,41 @@ use std::{collections::HashMap, path::Path, sync::Arc, sync::atomic::Ordering};
 
 use futures::FutureExt;
 use uuid::Uuid;
+use zg_engine::api::context::result::ContextWorkspaceIndex;
 
 use super::{
-    ContextResult, IndexOptions, RuntimeActivity, ScanRules, ScanRulesUpdate, WatcherHandle,
-    WorkspaceRuntime, WorkspaceWatch, lock,
+    ContextResult, IndexOptions, RuntimeActivity, ScanRules, WatcherHandle, WorkspaceRuntime,
+    WorkspaceWatch, lock,
 };
 use crate::job_scheduler::{
     IndexJobCompletion, IndexJobScheduler, JobReason, JobState, SchedulerError,
-    SubmitIndexJobResult,
+    SubmitIndexJobResult, has_selection_update,
 };
+
+/// The native watcher filters paths using both scan rules and image coverage.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct WatchSelection {
+    pub(super) scan: Arc<ScanRules>,
+    pub(super) images_enabled: bool,
+}
+
+impl WatchSelection {
+    pub(super) fn from_read(index: &ContextWorkspaceIndex) -> Option<Self> {
+        Some(Self {
+            scan: index.scan.clone()?,
+            images_enabled: index.images_enabled,
+        })
+    }
+
+    fn matches(&self, watch: &WorkspaceWatch) -> bool {
+        self.images_enabled == watch.images_enabled && *self.scan == watch.scan
+    }
+}
 
 pub(super) struct Freshness {
     pub(super) watch: Option<WorkspaceWatch>,
     // Registration consumes earlier observations and checks new ones at installation.
-    pub(super) pending_scan: Option<Arc<ScanRules>>,
+    pub(super) pending_scan: Option<WatchSelection>,
     pub(super) background_scan_repair: bool,
     required_epoch: u64,
     reconciled_epoch: u64,
@@ -51,12 +72,13 @@ impl<'a> SearchFreshness<'a> {
         };
         let state = lock(&runtime.freshness);
         let mut after = runtime.search_freshness_snapshot(&state);
-        if !state
-            .watch
+        if !reply
+            .workspace_index
             .as_ref()
-            .zip(reply.workspace_index.as_ref())
-            .is_some_and(|(watch, index)| {
-                watch.session.registration_intact() && index.scan.as_deref() == Some(&watch.scan)
+            .and_then(WatchSelection::from_read)
+            .zip(state.watch.as_ref())
+            .is_some_and(|(selection, watch)| {
+                watch.session.registration_intact() && selection.matches(watch)
             })
         {
             after.reconciliation = None;
@@ -150,7 +172,11 @@ impl WorkspaceRuntime {
             previous.cancellation.cancel();
         }
         // A later refresh can observe another direct write while registration is in flight.
-        if state.pending_scan.as_deref() == Some(&watch.scan) {
+        if state
+            .pending_scan
+            .as_ref()
+            .is_some_and(|pending| pending.matches(&watch))
+        {
             state.pending_scan = None;
         }
         state.watch = Some(watch);
@@ -164,18 +190,15 @@ impl WorkspaceRuntime {
         self.invalidate_status();
     }
 
-    pub(super) fn observe_scan_for_refresh(&self, scan: Arc<ScanRules>) {
+    pub(super) fn observe_scan_for_refresh(&self, selection: WatchSelection) {
         let mut state = lock(&self.freshness);
-        let current = state.pending_scan.as_deref().or_else(|| {
-            // A recovered session cannot prove continuous coverage after a gap.
-            state
-                .watch
-                .as_ref()
-                .filter(|watch| watch.session.registration_intact())
-                .map(|watch| &watch.scan)
-        });
-        if current != Some(scan.as_ref()) {
-            state.pending_scan = Some(scan);
+        // Once a gap has been observed, even a switch back needs reconciliation.
+        if state.pending_scan.is_some()
+            || !state.watch.as_ref().is_some_and(|watch| {
+                watch.session.registration_intact() && selection.matches(watch)
+            })
+        {
+            state.pending_scan = Some(selection);
         }
     }
 
@@ -254,8 +277,7 @@ impl WorkspaceRuntime {
         let mut state = lock(&self.freshness);
         let full = options.changes.is_empty()
             || options.changes.contains(&super::IndexChange::Rescan)
-            || options.reset_paths
-            || options.scan != ScanRulesUpdate::default();
+            || has_selection_update(&options);
         let revision = self.dirty_revision.load(Ordering::Acquire);
         let full_epoch = (reason == JobReason::Watch && full).then_some(state.required_epoch);
         let submitted = match scheduler.submit(self.canonical_root.clone(), options, reason) {

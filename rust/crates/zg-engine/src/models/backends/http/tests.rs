@@ -308,32 +308,27 @@ async fn bearer_credentials_are_validated_and_redacted() {
     config.auth = HttpAuth::Bearer;
     config.api_key_env = Some(KEY.into());
 
-    // Explicit api_key takes precedence over apiKeyEnv, and falls back when absent.
-    for (explicit, expected_header) in [
-        (
+    // Destination checks and environment lookup belong to the caller.
+    let mut server = MockServer::start(Reply::Complete(200, vec![], success())).await;
+    let model = HttpEmbeddingModel::new(
+        "http/alias",
+        options_with_key(
+            &server.endpoint,
+            config.clone(),
             Some("explicit-fixture-secret"),
-            "Bearer explicit-fixture-secret",
         ),
-        (None, "Bearer named-fixture-secret"),
-    ] {
-        let mut server = MockServer::start(Reply::Complete(200, vec![], success())).await;
-        let model = HttpEmbeddingModel::new(
-            "http/alias",
-            options_with_key(&server.endpoint, config.clone(), explicit),
-        )
-        .expect("bearer credentials");
-        assert!(!format!("{model:?}").contains("explicit-fixture-secret"));
-        assert!(!format!("{model:?}").contains("named-fixture-secret"));
-        model
-            .embed(&inputs(), EmbeddingOptions::default())
-            .await
-            .expect("embedding");
-        let request = server.request().await;
-        assert_eq!(
-            request.headers.get("authorization").map(String::as_str),
-            Some(expected_header)
-        );
-    }
+    )
+    .expect("bearer credentials");
+    assert!(!format!("{model:?}").contains("explicit-fixture-secret"));
+    model
+        .embed(&inputs(), EmbeddingOptions::default())
+        .await
+        .expect("embedding");
+    let request = server.request().await;
+    assert_eq!(
+        request.headers.get("authorization").map(String::as_str),
+        Some("Bearer explicit-fixture-secret")
+    );
 
     let endpoint = "http://localhost/v1/embeddings";
     // Invalid explicit keys fail without falling back to a valid apiKeyEnv.
@@ -349,8 +344,9 @@ async fn bearer_credentials_are_validated_and_redacted() {
         assert!(!format!("{error:?}").contains("invalid\nheader"));
     }
 
-    // Without an explicit key, missing/empty/invalid apiKeyEnv and omitted apiKeyEnv fail.
+    // Even a valid environment variable must never be read by the backend.
     for env in [
+        Some(KEY),
         Some("ZG_HTTP_BACKEND_AUTH_TEST_EMPTY"),
         Some("ZG_HTTP_BACKEND_AUTH_TEST_INVALID"),
         Some("ZG_HTTP_BACKEND_AUTH_TEST_MISSING"),

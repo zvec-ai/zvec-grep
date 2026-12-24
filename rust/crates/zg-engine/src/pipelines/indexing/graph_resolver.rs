@@ -19,6 +19,7 @@
 mod bindings;
 mod cpp_types;
 mod csharp;
+mod kotlin;
 mod module_config;
 mod rust_types;
 
@@ -282,7 +283,9 @@ struct RuleCaches {
     rust_types: rust_types::TypeCache,
     cpp_types: cpp_types::TypeCache,
     javascript_imports: HashMap<u32, Arc<[bindings::JavascriptImport]>>,
-    /// Per-sweep C# project, containment, and `using` alias caches.
+    /// Parent entities shared by lexical scope lookups.
+    contains_parent: HashMap<String, Option<String>>,
+    /// Per-sweep C# project and `using` alias caches.
     csharp: csharp::CSharpCaches,
     /// One class scope's placement. The name index and the path snapshot stay
     /// fixed while a sweep runs, so every reference naming the same scope in
@@ -369,6 +372,9 @@ fn classify(
         // bound variable name must never reach the name-index lookup below.
         // Declares edges stay pending in the table for every later sweep.
         return Ok(Outcome::Deferred);
+    }
+    if stored.language == "kotlin" {
+        return kotlin::resolve(store, snapshot, stored, caches);
     }
     if expands_as_macro(store, snapshot, stored, caches)? {
         // The name is a macro at this line, so the call never happens: the
@@ -2462,6 +2468,31 @@ fn member_resolution(stored: &StoredPendingRef, hit: &NameIndexEntry) -> Resolut
         ref_id: stored.id,
         target_id: hit.entity_id.clone(),
         provenance: EdgeProvenance::FileScoped,
+    }
+}
+
+fn entry_by_id<'s>(
+    snapshot: &'s ResolutionSnapshot,
+    entity_id: &str,
+) -> Option<&'s NameIndexEntry> {
+    let record = snapshot.entity_record(entity_id)?;
+    snapshot
+        .lookup_candidates(&record.name)?
+        .iter()
+        .find(|entry| entry.entity_id == entity_id)
+}
+
+fn containing_entity(
+    store: &IndexStore,
+    entity_id: &str,
+    caches: &mut RuleCaches,
+) -> crate::EngineResult<Option<String>> {
+    match caches.contains_parent.entry(entity_id.to_owned()) {
+        Entry::Occupied(entry) => Ok(entry.get().clone()),
+        Entry::Vacant(entry) => {
+            let parent = store.containing_entity(entity_id)?;
+            Ok(entry.insert(parent).clone())
+        }
     }
 }
 

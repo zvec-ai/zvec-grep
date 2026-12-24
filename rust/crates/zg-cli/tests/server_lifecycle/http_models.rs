@@ -141,8 +141,6 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "embedding",
         "--scope",
         "workspace",
-        "--embedding",
-        "http/fixture",
     ])?);
     assert_command_success(&run(&[
         "--index",
@@ -184,6 +182,12 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
     assert_command_success(&run(&["--index", "--mode", "direct"])?);
     assert_command_success(&run(&["--auth", "revoke"])?);
     let previous = embedding.request_count();
+    assert_command_success(&run(&["--index", "--mode", "direct"])?);
+    assert_eq!(embedding.request_count(), previous);
+    std::fs::write(
+        workspace.path().join("pending.md"),
+        "pending authentication update",
+    )?;
     let denied = run(&["--index", "--mode", "direct"])?;
     assert!(!denied.status.success());
     let error = String::from_utf8_lossy(&denied.stderr);
@@ -192,7 +196,7 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "{error}"
     );
     assert_eq!(embedding.request_count(), previous);
-    // The saved definition must remain sufficient to grant permission after global removal.
+    // Workspace approval does not need a model in the global configuration.
     assert_command_success(&run(&[
         "--auth",
         "grant",
@@ -201,7 +205,12 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "--scope",
         "workspace",
     ])?);
-    for mode in ["direct", "server", "server"] {
+    assert_command_success(&run(&["--index", "--mode", "direct"])?);
+    assert!(embedding.request_count() > previous);
+    for (mode, configured) in [("direct", false), ("server", false), ("server", true)] {
+        if configured {
+            std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
+        }
         let mut daemon = if mode == "server" {
             Some(start_server(&binary, &home, "full", None, configure)?.0)
         } else {
@@ -246,9 +255,18 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
                     "root": workspace.path(), "query": "authentication", "autoUpdate": false
                 }}
             }))?;
-            assert_eq!(result["result"]["isError"], false, "{result}");
-            assert!(result.to_string().contains("sample.md"), "{result}");
-            assert!(embedding.request_count() > before_mcp);
+            if configured {
+                assert_eq!(result["result"]["isError"], false, "{result}");
+                assert!(result.to_string().contains("sample.md"), "{result}");
+                assert!(embedding.request_count() > before_mcp);
+            } else {
+                assert_eq!(result["result"]["isError"], true, "{result}");
+                assert!(
+                    result.to_string().contains("unconfigured endpoint"),
+                    "{result}"
+                );
+                assert_eq!(embedding.request_count(), before_mcp);
+            }
             bridge.close()?;
             assert_command_success(&guard.stop()?);
         }

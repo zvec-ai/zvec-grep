@@ -128,6 +128,7 @@ impl Fixture {
         for name in [
             "CODEX_HOME",
             "GROK_HOME",
+            "KIRO_HOME",
             "CLAUDE_CONFIG_DIR",
             "QWEN_HOME",
             "QODER_CONFIG_DIR",

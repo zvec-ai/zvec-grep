@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{Outcome, Rule, RuleCaches, compatible_candidates, importing_dir, member_resolution};
+use super::{containing_entity, entry_by_id};
 use crate::domain::resolution::{NameIndexEntry, ResolutionSnapshot};
 use crate::domain::{FileFormat, GraphEdgeKind, SymbolType, formats_for_path};
 use crate::storage::IndexStore;
@@ -57,7 +58,6 @@ struct UsingAlias {
 #[derive(Default)]
 pub(super) struct CSharpCaches {
     projects: HashMap<String, CSharpProject>,
-    contains_parent: HashMap<String, Option<String>>,
     using_aliases: HashMap<u32, Vec<UsingAlias>>,
     type_identities: HashMap<String, Vec<(String, u32)>>,
     project_references: HashMap<String, BTreeSet<String>>,
@@ -1658,31 +1658,6 @@ fn same_type_entity_ids(
 
 fn is_type_candidate(hit: &NameIndexEntry) -> bool {
     hit.declares_type || hit.symbol_type == Some(SymbolType::Alias)
-}
-
-fn entry_by_id<'s>(
-    snapshot: &'s ResolutionSnapshot,
-    entity_id: &str,
-) -> Option<&'s NameIndexEntry> {
-    let record = snapshot.entity_record(entity_id)?;
-    snapshot
-        .lookup_candidates(&record.name)?
-        .iter()
-        .find(|entry| entry.entity_id == entity_id)
-}
-
-fn containing_entity(
-    store: &IndexStore,
-    entity_id: &str,
-    caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<String>> {
-    match caches.csharp.contains_parent.entry(entity_id.to_owned()) {
-        Entry::Occupied(entry) => Ok(entry.get().clone()),
-        Entry::Vacant(entry) => {
-            let parent = store.containing_entity(entity_id)?;
-            Ok(entry.insert(parent).clone())
-        }
-    }
 }
 
 fn project_for_file(

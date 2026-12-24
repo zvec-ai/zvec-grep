@@ -1,6 +1,6 @@
 use super::types::{
-    BekkoConfig, EmbeddingCatalogEntry, LlamaCppConfig, Model2VecConfig, QwenConfig,
-    TransformersConfig,
+    BekkoConfig, EmbeddingCatalogEntry, LlamaCppConfig, LlamaProjector, Model2VecConfig,
+    QwenConfig, TransformersConfig,
 };
 use crate::domain::model::EmbeddingMetric;
 use crate::models::artifacts::{ArtifactConfig, ArtifactDownloadConfig, ArtifactSourceConfig};
@@ -230,6 +230,7 @@ const NOMIC_ARTIFACTS: &[ArtifactConfig] = &[
 
 const CATALOG: [EmbeddingCatalogEntry; 17] = [
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
+        projector: None,
         reference: "local/embeddinggemma-300m",
         provider: "local",
         model: "embeddinggemma-300m",
@@ -253,6 +254,14 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         max_batch_size: 16,
     }),
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
+        projector: Some(&LlamaProjector {
+            artifact: ArtifactConfig {
+                path: "mmproj-embeddinggemma-2-Q8_0.gguf",
+                size: 554_821_056,
+                sha256: "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8",
+            },
+            cache_file: "hf_ggml-org_mmproj-embeddinggemma-2-Q8_0.gguf",
+        }),
         reference: "local/embeddinggemma-2",
         provider: "local",
         model: "embeddinggemma-2",
@@ -276,6 +285,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         max_batch_size: 16,
     }),
     EmbeddingCatalogEntry::LlamaCpp(LlamaCppConfig {
+        projector: None,
         reference: "local/qwen3-embedding-0.6b",
         provider: "local",
         model: "qwen3-embedding-0.6b",
@@ -646,7 +656,14 @@ mod tests {
     #[test]
     fn catalog_metadata_preserves_content_kinds_and_limits() {
         for (reference, batch_size, tokens, images, image_bytes) in [
-            ("local/embeddinggemma-2", 16, 8_192, false, None),
+            (
+                "local/embeddinggemma-2",
+                16,
+                8_192,
+                true,
+                Some(10 * 1_024 * 1_024),
+            ),
+            ("local/embeddinggemma-300m", 16, 2_048, false, None),
             (
                 "qwen/qwen3.7-text-embedding-flash",
                 20,
@@ -735,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn embeddinggemma2_uses_pinned_text_weights_and_supported_context() {
+    fn embeddinggemma2_pins_vision_separately_from_text_weights() {
         let entry = get_embedding_model_catalog_entry("local/embeddinggemma-2")
             .expect("EmbeddingGemma 2 must be selectable");
         let config = entry.llama_cpp_config().expect("GGUF backend");
@@ -743,6 +760,14 @@ mod tests {
         assert_eq!(config.context_size, 8_192);
         assert_eq!(config.max_batch_size, 16);
         assert_eq!(config.format, "embeddinggemma");
+        let vision = config.projector.expect("separate vision weights");
+        assert_eq!(vision.artifact.path, "mmproj-embeddinggemma-2-Q8_0.gguf");
+        assert_eq!(vision.artifact.size, 554_821_056);
+        assert_eq!(
+            vision.artifact.sha256,
+            "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8"
+        );
+        assert_ne!(vision.cache_file, config.cache_file);
         assert_eq!(config.download.artifacts.len(), 1);
         let artifact = &config.download.artifacts[0];
         assert_eq!(artifact.path, "embeddinggemma-2-Q8_0.gguf");

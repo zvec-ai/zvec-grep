@@ -282,14 +282,9 @@ async fn fts_queries_borrow_writer_without_credentials_but_wait_does_not() -> Te
 async fn mismatched_models_and_rebuilds_wait_instead_of_borrowing() -> TestResult {
     let fixture = Fixture::new().await;
     let update = fixture.start_update(false).await;
-    for (api_key, endpoint, model_cache) in [
-        (Some("different-key".into()), None, None),
-        (None, Some("http://127.0.0.1:9/embeddings".into()), None),
-        (
-            None,
-            None,
-            Some(fixture.root.path().join("different-cache")),
-        ),
+    for (api_key, endpoint) in [
+        (Some("different-key".into()), None),
+        (None, Some("http://127.0.0.1:9/embeddings".into())),
     ] {
         let mut query = fixture.query(RefreshPolicy::Off);
         query.routes[0].mode = ContextRouteMode::Vector;
@@ -297,7 +292,6 @@ async fn mismatched_models_and_rebuilds_wait_instead_of_borrowing() -> TestResul
             query.api_key = api_key;
         }
         query.endpoint = endpoint;
-        query.model_cache = model_cache;
         query.lock_timeout_ms = Some(20);
         let error = fixture
             .engine
@@ -307,6 +301,13 @@ async fn mismatched_models_and_rebuilds_wait_instead_of_borrowing() -> TestResul
         assert_eq!(error.code(), EngineError::RESOURCE_BUSY);
         assert!(error.to_string().contains("timed out"));
     }
+    // Changing a local artifact directory does not change a remote client.
+    let mut query = fixture.query(RefreshPolicy::Off);
+    query.routes[0].mode = ContextRouteMode::Vector;
+    query.model_cache = Some(fixture.root.path().join("different-cache"));
+    query.lock_timeout_ms = Some(100);
+    assert!(!fixture.engine.context(query).await?.items.is_empty());
+    assert!(!update.is_finished());
     fixture.index_gate.release.add_permits(1);
     update.await??;
     let update = fixture.start_update(true).await;
@@ -323,6 +324,58 @@ async fn mismatched_models_and_rebuilds_wait_instead_of_borrowing() -> TestResul
     );
     fixture.index_gate.release.add_permits(1);
     update.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn waiting_image_search_checks_the_published_index_after_writer_admission() -> TestResult {
+    use zg_engine::{api::context::options::CollectionKind, authorization::preflight_query};
+
+    let fixture = Fixture::new().await;
+    let update = fixture.start_update(true).await;
+    let mut query = fixture.query(RefreshPolicy::Wait);
+    query.routes[0].mode = ContextRouteMode::Vector;
+    query.target_kinds = vec![CollectionKind::Image];
+    query.allow_remote = false;
+    query.lock_timeout_ms = Some(0);
+    assert_eq!(
+        preflight_query(query.clone())
+            .await
+            .expect_err("consent waits for rebuild")
+            .code(),
+        EngineError::RESOURCE_BUSY
+    );
+    assert_eq!(
+        fixture
+            .engine
+            .context(query.clone())
+            .await
+            .expect_err("search waits for rebuild")
+            .code(),
+        EngineError::RESOURCE_BUSY
+    );
+    fixture.index_gate.release.add_permits(1);
+    update.await??;
+    // This rebuild kept the text-only model. Do not upload pending changes
+    // on behalf of an unsupported search.
+    std::fs::write(fixture.root.path().join("new.txt"), "fresh text")?;
+    query.lock_timeout_ms = None;
+    assert_eq!(
+        preflight_query(query.clone())
+            .await
+            .expect_err("no image target")
+            .code(),
+        EngineError::UNSUPPORTED
+    );
+    assert_eq!(
+        fixture
+            .engine
+            .context(query)
+            .await
+            .expect_err("invalid before refresh")
+            .code(),
+        EngineError::UNSUPPORTED
+    );
     Ok(())
 }
 
