@@ -19,6 +19,11 @@ const STRUCTURE_PATHS: &str = "";
 /// receiver call resolves to without changing any name it spells.
 const STRUCTURE_HIERARCHY: &str = "hierarchy";
 
+/// Resolver-state key recording that a full resolution sweep finished after
+/// the most recent graph mutation or requeue.
+pub(super) const SWEEP_COMPLETE_KEY: &str = "sweep_complete";
+const SWEEP_COMPLETE_VALUE: &str = "1";
+
 /// Name budget for one pass's requeue. A larger recorded set falls back to the
 /// blanket requeue, which needs no name list and is the cheaper of the two
 /// then.
@@ -153,9 +158,47 @@ impl SqliteGraphStorage {
             requeued += requeue_csharp_declared_type_dependents(&tx)?;
             requeued += requeue_kotlin_dependents(&tx)?;
         }
+        if requeued > 0 {
+            tx.execute(
+                "DELETE FROM zg_resolver_state WHERE key = ?1",
+                [SWEEP_COMPLETE_KEY],
+            )?;
+        }
         tx.execute("DELETE FROM zg_stale_names", [])?;
         tx.commit()?;
         Ok(requeued)
+    }
+
+    /// Discards accumulated stale-evidence rows without requeuing edges.
+    ///
+    /// Used after a full build or rebuild whose edges are already freshly
+    /// queued as `pending`, so the first subsequent incremental pass does not
+    /// replay the rebuild's entire symbol set as stale.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn clear_stale_resolutions(&mut self) -> Result<()> {
+        self.connection.execute("DELETE FROM zg_stale_names", [])?;
+        Ok(())
+    }
+
+    /// Returns whether a complete resolution sweep succeeded after the most
+    /// recent graph write or requeue.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn has_completed_sweep(&self) -> Result<bool> {
+        Ok(self.resolver_state(SWEEP_COMPLETE_KEY)?.as_deref() == Some(SWEEP_COMPLETE_VALUE))
+    }
+
+    /// Records that a full resolution sweep finished for the current graph
+    /// state. Any subsequent graph write or requeue clears this marker in the
+    /// same transaction.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn mark_sweep_complete(&mut self) -> Result<()> {
+        self.set_resolver_state(SWEEP_COMPLETE_KEY, SWEEP_COMPLETE_VALUE)
     }
 
     /// Persists one resolver-owned state value (such as the C# `.csproj`
@@ -197,6 +240,12 @@ impl SqliteGraphStorage {
              WHERE language = ?1 AND status IN ('resolved', 'failed') AND reference_name IS NOT NULL",
             [language],
         )?;
+        if requeued > 0 {
+            tx.execute(
+                "DELETE FROM zg_resolver_state WHERE key = ?1",
+                [SWEEP_COMPLETE_KEY],
+            )?;
+        }
         tx.commit()?;
         Ok(requeued)
     }

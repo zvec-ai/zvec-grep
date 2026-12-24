@@ -2030,3 +2030,95 @@ fn pending_call_names_lists_only_bare_pending_calls() {
         vec!["TRACE".to_owned()]
     );
 }
+
+#[test]
+fn clear_stale_resolutions_empties_table_without_requeuing_resolved_edges() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("graph.sqlite");
+    let mut db = create(&path);
+    db.write_file_graph(
+        1,
+        None,
+        &graph(&["foo", "bar"], vec![], vec![reference("foo", "target")]),
+        &[],
+        true,
+    )
+    .expect("write");
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("resolve");
+
+    let raw = Connection::open(&path).expect("inspect");
+    let stale_before: i64 = raw
+        .query_row("SELECT count(*) FROM zg_stale_names", [], |row| row.get(0))
+        .expect("count before clear");
+    assert!(stale_before > 0, "writes record stale names before clear");
+
+    db.clear_stale_resolutions().expect("clear stale names");
+    let stale_after: i64 = raw
+        .query_row("SELECT count(*) FROM zg_stale_names", [], |row| row.get(0))
+        .expect("count after clear");
+    assert_eq!(stale_after, 0);
+    assert_eq!(
+        db.requeue_stale_resolutions().expect("requeue after clear"),
+        0
+    );
+    assert_eq!(
+        db.list_pending_refs(100, 0).expect("pending").refs.len(),
+        0,
+        "resolved edge stays resolved"
+    );
+}
+
+#[test]
+fn sweep_completion_marker_clears_on_graph_writes_and_requeues() {
+    let mut db = SqliteGraphStorage::in_memory().expect("open");
+    assert!(!db.has_completed_sweep().expect("initial"));
+
+    db.write_file_graph(
+        1,
+        Some("csharp"),
+        &graph(&["a"], vec![], vec![reference("a", "target")]),
+        &[],
+        false,
+    )
+    .expect("write");
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("resolve");
+    db.clear_stale_resolutions().expect("clear stale");
+    db.mark_sweep_complete().expect("mark complete");
+    assert!(db.has_completed_sweep().expect("marked complete"));
+
+    // An empty requeue keeps the completed marker intact.
+    assert_eq!(db.requeue_stale_resolutions().expect("empty requeue"), 0);
+    assert!(db.has_completed_sweep().expect("still complete"));
+
+    // Writing any file invalidates the marker atomically.
+    db.write_file_graph(2, None, &graph(&["module"], vec![], vec![]), &[], false)
+        .expect("second write");
+    assert!(!db.has_completed_sweep().expect("cleared by write"));
+
+    // Requeuing edges also clears a previously marked sweep.
+    db.mark_sweep_complete().expect("mark before requeue");
+    assert_eq!(db.requeue_stale_resolutions().expect("requeue"), 1);
+    assert!(!db.has_completed_sweep().expect("cleared by requeue"));
+
+    // Re-resolve and verify language-wide requeue clears the marker too.
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("re-resolve");
+    db.mark_sweep_complete()
+        .expect("mark before language requeue");
+    assert_eq!(
+        db.requeue_language_resolutions("csharp")
+            .expect("language requeue"),
+        1
+    );
+    assert!(
+        !db.has_completed_sweep()
+            .expect("cleared by language requeue")
+    );
+
+    // Deleting a file clears the marker too.
+    db.mark_sweep_complete().expect("mark before delete");
+    db.delete_file_graph(2, &["module".into()]).expect("delete");
+    assert!(!db.has_completed_sweep().expect("cleared by delete"));
+}

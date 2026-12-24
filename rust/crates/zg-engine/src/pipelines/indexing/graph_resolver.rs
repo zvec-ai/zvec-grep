@@ -69,6 +69,27 @@ pub(crate) struct ResolutionSweep {
     pub candidates_recorded: usize,
 }
 
+/// Returns whether an incremental pass with no file mutations or requeued
+/// stale references still needs a resolution sweep (either because an earlier
+/// sweep did not finish, or because out-of-band `.csproj` ownership changed).
+///
+/// # Errors
+/// Propagates storage errors or [`EngineError::CANCELLED`].
+pub(crate) fn needs_resolution_sweep(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<bool> {
+    if !store.graph_enabled() {
+        return Ok(false);
+    }
+    throw_if_cancelled(signal)?;
+    if !store.has_completed_sweep()? {
+        return Ok(true);
+    }
+    csharp::project_layout_changed_for_unchanged_index(store, source_root, signal)
+}
+
 /// Resolves pending references each sweep: relative import specifiers onto
 /// file endpoints, workspace-unique names onto their single definition,
 /// ambiguous bare names onto the one module their file imports,
@@ -164,6 +185,7 @@ pub(crate) fn resolve_pending(
         throw_if_cancelled(signal)?;
         cursor = next;
     }
+    store.mark_sweep_complete()?;
     Ok(sweep)
 }
 

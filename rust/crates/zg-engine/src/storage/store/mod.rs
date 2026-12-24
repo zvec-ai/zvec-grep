@@ -643,6 +643,19 @@ impl IndexStore {
         })
     }
 
+    /// Clears recorded stale-resolution evidence without requeuing edges.
+    ///
+    /// Used after a full build or rebuild where every graph edge is already
+    /// freshly queued as `pending`.
+    pub(crate) fn clear_stale_resolutions(&self) -> EngineResult<()> {
+        self.write(|state| {
+            let Ok(graph) = state.graph.as_mut() else {
+                return Ok(());
+            };
+            graph.clear_stale_resolutions().map_err(graph_error)
+        })
+    }
+
     /// Build indexes and compact accepted writes when needed.
     pub(crate) fn finalize_writes(&self) -> EngineResult<()> {
         self.finalize_writes_with(|state| {

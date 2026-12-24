@@ -1283,6 +1283,28 @@ impl IndexStore {
         self.read(|state| graph(state)?.resolver_state(key).map_err(graph_error))
     }
 
+    /// Returns whether a full resolution sweep has completed since the most
+    /// recent graph mutation or requeue.
+    pub(crate) fn has_completed_sweep(&self) -> EngineResult<bool> {
+        self.read(|state| {
+            let Ok(graph) = state.graph.as_ref() else {
+                return Ok(true);
+            };
+            graph.has_completed_sweep().map_err(graph_error)
+        })
+    }
+
+    /// Persists that a full resolution sweep finished for the current graph
+    /// state.
+    pub(crate) fn mark_sweep_complete(&self) -> EngineResult<()> {
+        self.write(|state| {
+            let Ok(graph) = state.graph.as_mut() else {
+                return Ok(());
+            };
+            graph.mark_sweep_complete().map_err(graph_error)
+        })
+    }
+
     /// Persists one resolver-owned state entry across sweeps.
     pub(crate) fn set_resolver_state(&self, key: &str, value: &str) -> EngineResult<()> {
         self.write(|state| {

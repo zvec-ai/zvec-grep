@@ -128,6 +128,45 @@ pub(super) fn sync_project_layout(
     Ok(())
 }
 
+/// Checks whether the `.csproj` project layout for already-indexed C#
+/// directories changed on disk, without projecting a full `ResolutionSnapshot`.
+pub(super) fn project_layout_changed_for_unchanged_index(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<bool> {
+    let Some(root) = source_root else {
+        return Ok(false);
+    };
+    let Some(previous) = store.resolver_state(PROJECT_LAYOUT_KEY)? else {
+        return Ok(false);
+    };
+    let Ok(previous_map) = serde_json::from_str::<serde_json::Map<String, Value>>(&previous) else {
+        return Ok(true);
+    };
+    if previous_map.is_empty() {
+        return Ok(false);
+    }
+    let mut caches = RuleCaches {
+        source_root: Some(root.to_path_buf()),
+        ..RuleCaches::default()
+    };
+    let mut layout = serde_json::Map::new();
+    for dir in previous_map.keys() {
+        super::throw_if_cancelled(signal)?;
+        let project = nearest_project(dir, Some(root), &mut caches.csharp.projects);
+        let references = match &project {
+            CSharpProject::Single(path) => project_references(path, &mut caches).clone(),
+            _ => BTreeSet::new(),
+        };
+        layout.insert(
+            dir.clone(),
+            serde_json::json!({"project": project.fingerprint(), "references": references}),
+        );
+    }
+    Ok(layout != previous_map)
+}
+
 fn project_ownership_changed(previous: &str, layout: &serde_json::Map<String, Value>) -> bool {
     let Ok(previous) = serde_json::from_str::<serde_json::Map<String, Value>>(previous) else {
         return true;

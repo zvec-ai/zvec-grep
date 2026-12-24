@@ -2237,3 +2237,73 @@ fn csharp_global_qualifiers_wait_for_hidden_parent_types() {
     resolve_pending(&store, Some(home.path()), None).expect("recovered sweep");
     assert_eq!(call_target_files(&store, &owner), vec![library, library]);
 }
+
+#[test]
+fn needs_resolution_sweep_skips_completed_sweeps_and_recovers_after_cancel_or_csproj_change() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let home = tempfile::tempdir().expect("workspace");
+    for project in ["App", "Lib"] {
+        std::fs::create_dir(home.path().join(project)).expect("project directory");
+    }
+    let app_csproj = home.path().join("App/App.csproj");
+    std::fs::write(&app_csproj, "<Project/>").expect("app project");
+    std::fs::write(home.path().join("Lib/Lib.csproj"), "<Project/>").expect("lib project");
+    let store = open(&home.path().join("index"));
+    index_source(
+        &store,
+        "Lib/Worker.cs",
+        "class Worker { public static void Run() {} }",
+    );
+    let caller = index_source(
+        &store,
+        "App/Caller.cs",
+        "class Caller { void Go() { Worker.Run(); } }",
+    );
+    let owner = pending_call_owner(&store, caller, "Run");
+    store.clear_stale_resolutions().expect("clear build stale");
+
+    assert!(
+        needs_resolution_sweep(&store, Some(home.path()), None).expect("initial check"),
+        "fresh index requires an initial resolution sweep"
+    );
+
+    // A cancelled sweep must not mark completion so the next 0-change pass finishes it.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let error =
+        resolve_pending(&store, Some(home.path()), Some(&cancelled)).expect_err("cancelled sweep");
+    assert_eq!(error.code(), crate::EngineError::CANCELLED);
+    assert!(
+        needs_resolution_sweep(&store, Some(home.path()), None).expect("post-cancel check"),
+        "cancelled sweep must leave sweep pending"
+    );
+
+    // A completed sweep clears the requirement when nothing changes on disk.
+    resolve_pending(&store, Some(home.path()), None).expect("complete sweep");
+    assert!(
+        !needs_resolution_sweep(&store, Some(home.path()), None).expect("post-sweep check"),
+        "unchanged workspace skips redundant sweeps"
+    );
+    assert!(
+        call_target_files(&store, &owner).is_empty(),
+        "without ProjectReference, cross-project call stays unresolved"
+    );
+
+    // Updating .csproj out of band (with 0 source edits) must trigger a new sweep.
+    std::fs::write(
+        &app_csproj,
+        r#"<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj"/></ItemGroup></Project>"#,
+    )
+    .expect("add project reference");
+    assert!(
+        needs_resolution_sweep(&store, Some(home.path()), None).expect("csproj change check"),
+        "out-of-band .csproj edit must request a sweep"
+    );
+    resolve_pending(&store, Some(home.path()), None).expect("csproj recovery sweep");
+    assert!(
+        !needs_resolution_sweep(&store, Some(home.path()), None).expect("settled after csproj"),
+        "settled again after updating project fingerprint"
+    );
+    assert_eq!(call_target_files(&store, &owner).len(), 1);
+}
