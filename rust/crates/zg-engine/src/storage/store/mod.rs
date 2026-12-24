@@ -40,7 +40,7 @@ use crate::domain::{CollectionKind, ContentIndex, FileGraphResult, WorkspaceLayo
 mod read_view;
 mod resolution;
 pub(crate) use read_view::ReadView;
-pub(crate) use resolution::ResolutionSnapshot;
+pub(crate) use resolution::{ResolutionSnapshot, files_watermark_digest};
 
 type StoreRegistry = Mutex<HashMap<PathBuf, Weak<SharedStore>>>;
 static STORES: OnceLock<StoreRegistry> = OnceLock::new();

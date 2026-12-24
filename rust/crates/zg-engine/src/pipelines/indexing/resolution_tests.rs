@@ -2626,41 +2626,157 @@ fn entity_imports_do_not_expose_unrelated_file_siblings_in_java_or_rust() {
         vec![mod_a],
         "importing unrelated crate::b::Foo must not hijack bare perform() to b::perform(i32)"
     );
+
+    // 3. Java varargs static import: `work(String... xs)` called with 2 args
+    // must still bind through `import static p.A.work` without being rejected
+    // by strict arity equality.
+    let varargs_home = tempfile::tempdir().expect("java varargs workspace");
+    let varargs_store = open(varargs_home.path());
+    let varargs_a = index_source(
+        &varargs_store,
+        "p/A.java",
+        "package p;\npublic class A {\n  public static void work(String... xs) {}\n}\n",
+    );
+    index_source(
+        &varargs_store,
+        "p/B.java",
+        "package p;\npublic class B {\n  public static void work(int i) {}\n}\n",
+    );
+    let varargs_app = index_source(
+        &varargs_store,
+        "p/App.java",
+        "package p;\nimport static p.A.work;\nclass App {\n  void run() { work(\"a\", \"b\"); }\n}\n",
+    );
+    let varargs_owner = pending_call_owner(&varargs_store, varargs_app, "work");
+    resolve_pending(&varargs_store, None, None).expect("java varargs sweep");
+    assert_eq!(
+        call_target_files(&varargs_store, &varargs_owner),
+        vec![varargs_a],
+        "varargs static import must resolve regardless of argument count"
+    );
 }
 
 #[test]
-fn rust_deep_reexport_chain_does_not_poison_cache_for_direct_reexports() {
-    let home = tempfile::tempdir().expect("rust chain workspace");
+fn rust_deep_reexport_chain_resolves_in_both_orders_without_poisoning_cache() {
+    for a_first in [true, false] {
+        let home = tempfile::tempdir().expect("rust chain workspace");
+        let store = open(home.path());
+        let helper = index_source(
+            &store,
+            "src/helper.rs",
+            "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+        );
+        // Every intermediate module declares an indexable function so the code
+        // extractor preserves its file graph and `pub use` import records.
+        let intermediates = [
+            ("src/d.rs", "pub use crate::e::Worker;\npub fn keep() {}\n"),
+            ("src/e.rs", "pub use crate::f::Worker;\npub fn keep() {}\n"),
+            ("src/f.rs", "pub use crate::g::Worker;\npub fn keep() {}\n"),
+            ("src/g.rs", "pub use crate::h::Worker;\npub fn keep() {}\n"),
+            ("src/h.rs", "pub use crate::i::Worker;\npub fn keep() {}\n"),
+            ("src/i.rs", "pub use crate::j::Worker;\npub fn keep() {}\n"),
+            ("src/j.rs", "pub use crate::z::Worker;\npub fn keep() {}\n"),
+        ];
+        let mut intermediate_ids = Vec::new();
+        for (path, source) in intermediates {
+            intermediate_ids.push(index_source(&store, path, source));
+        }
+        for id in &intermediate_ids {
+            assert!(
+                !store
+                    .import_references(id.get())
+                    .expect("import refs")
+                    .is_empty(),
+                "intermediate module {id:?} must retain its pub use import record"
+            );
+        }
+        let a_src =
+            "pub use crate::d::Worker;\nimpl Worker { pub fn start(&self) { self.local(); } }\n";
+        let z_src = "pub use crate::helper::Worker;\nimpl Worker { pub fn local(&self) {} pub fn call(&self) { self.run(); } }\n";
+        let (a_file, z_file) = if a_first {
+            let a = index_source(&store, "src/a.rs", a_src);
+            let z = index_source(&store, "src/z.rs", z_src);
+            (a, z)
+        } else {
+            let z = index_source(&store, "src/z.rs", z_src);
+            let a = index_source(&store, "src/a.rs", a_src);
+            (a, z)
+        };
+        let a_owner = pending_call_owner(&store, a_file, "local");
+        let z_owner = pending_call_owner(&store, z_file, "run");
+        resolve_pending(&store, None, None).expect("single sweep");
+        assert_eq!(
+            call_target_files(&store, &a_owner),
+            vec![z_file],
+            "9-hop named re-export chain must resolve a::start -> z::local (a_first={a_first})"
+        );
+        assert_eq!(
+            call_target_files(&store, &z_owner),
+            vec![helper],
+            "direct re-export z::call -> helper::run must resolve cleanly (a_first={a_first})"
+        );
+    }
+}
+
+#[test]
+fn legacy_in_place_file_emptying_invalidates_sweep_watermark() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let home = tempfile::tempdir().expect("legacy empty workspace");
     let store = open(home.path());
-    // Index `a` BEFORE `z` so `a`'s call row has a smaller edge id and runs
-    // first in Phase 3, hitting `z` with remaining == 0.
-    index_source(
-        &store,
-        "src/a.rs",
-        "pub use crate::d::Worker;\nimpl Worker { pub fn local(&self) {} pub fn start(&self) { self.local(); } }\n",
+    let file_a = index_source(&store, "a.ts", "export function work() {}\n");
+    index_source(&store, "b.ts", "export function work() {}\n");
+    let caller = index_source(&store, "main.ts", "function run() { work(); }\n");
+    let owner = pending_call_owner(&store, caller, "work");
+
+    // Initial sweep leaves `work()` pending/ambiguous between a.ts and b.ts.
+    store
+        .clear_stale_resolutions()
+        .expect("clear initial build stale names");
+    resolve_pending(&store, None, None).expect("initial sweep");
+    assert!(call_target_files(&store, &owner).is_empty());
+    assert!(!needs_resolution_sweep(&store, None, None).expect("settled"));
+
+    // Snapshot the persisted `sweep_complete` watermark, replace `b.ts` in place
+    // with an empty comment-only file (0 entities, 0 graph nodes/edges, 0 stale
+    // inserts, still Indexed), then restore the old `sweep_complete` value to
+    // simulate a legacy binary that wrote zvec/SQLite and cancelled before sweep.
+    let old_marker = store
+        .resolver_state("sweep_complete")
+        .expect("read marker")
+        .expect("sweep_complete present");
+    index_source(&store, "b.ts", "// reserve module\n");
+    let graph_path = crate::domain::IndexLayout::new(home.path()).graph_db_path();
+    let raw = rusqlite::Connection::open(&graph_path).expect("raw sqlite");
+    let stale_rows: i64 = raw
+        .query_row("SELECT COUNT(*) FROM zg_stale_names", [], |row| row.get(0))
+        .expect("count stale names");
+    assert_eq!(
+        stale_rows, 0,
+        "in-place file emptying emits no stale-name rows"
     );
-    index_source(&store, "src/d.rs", "pub use crate::e::Worker;\n");
-    index_source(&store, "src/e.rs", "pub use crate::f::Worker;\n");
-    index_source(&store, "src/f.rs", "pub use crate::g::Worker;\n");
-    index_source(&store, "src/g.rs", "pub use crate::h::Worker;\n");
-    index_source(&store, "src/h.rs", "pub use crate::i::Worker;\n");
-    index_source(&store, "src/i.rs", "pub use crate::j::Worker;\n");
-    index_source(&store, "src/j.rs", "pub use crate::z::Worker;\n");
-    let helper = index_source(
-        &store,
-        "src/helper.rs",
-        "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+    raw.execute(
+        "INSERT INTO zg_resolver_state (key, value) VALUES ('sweep_complete', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [&old_marker],
+    )
+    .expect("restore legacy marker");
+    drop(raw);
+
+    assert_eq!(
+        store.requeue_stale_resolutions().expect("requeue"),
+        0,
+        "stale table is empty as left by legacy binary"
     );
-    let direct = index_source(
-        &store,
-        "src/z.rs",
-        "pub use crate::helper::Worker;\nimpl Worker { pub fn call(&self) { self.run(); } }\n",
+    assert!(
+        needs_resolution_sweep(&store, None, None).expect("check sweep needed"),
+        "canonical file-store digest must detect in-place emptied b.ts"
     );
-    let owner = pending_call_owner(&store, direct, "run");
-    resolve_pending(&store, None, None).expect("single sweep");
+    resolve_pending(&store, None, None).expect("recovery sweep");
     assert_eq!(
         call_target_files(&store, &owner),
-        vec![helper],
-        "depth-truncated walk from `a` must not cache incomplete identity for `z`"
+        vec![file_a],
+        "recovery sweep must resolve work() to the lone remaining definition in a.ts"
     );
+    assert!(!needs_resolution_sweep(&store, None, None).expect("resettled"));
 }

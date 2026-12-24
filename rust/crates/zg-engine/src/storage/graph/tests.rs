@@ -2201,6 +2201,20 @@ fn sweep_completion_watermark_detects_older_binary_writes_and_zero_requeue_updat
             .expect("cleared by trigger on csproj update"),
         "older-binary csharp_projects update must invalidate sweep_complete"
     );
+
+    // Changing the canonical file-store digest must also invalidate the watermark
+    // even when SQLite edges and `zg_stale_names` did not change at all.
+    db.mark_sweep_complete_with_state("digest-v1", None)
+        .expect("mark with digest");
+    assert!(
+        db.has_completed_sweep_with_files_digest("digest-v1")
+            .expect("matching digest")
+    );
+    assert!(
+        !db.has_completed_sweep_with_files_digest("digest-v2")
+            .expect("mismatched digest"),
+        "canonical file-store change must invalidate sweep_complete watermark"
+    );
 }
 
 #[test]

@@ -161,21 +161,31 @@ fn config_dependencies_changed(
 
 /// Returns whether an incremental pass with no file mutations or requeued
 /// stale references still needs a resolution sweep (either because an earlier
-/// sweep did not finish, the graph watermark changed, or out-of-band build/
-/// module configuration files changed on disk).
+/// sweep did not finish, the graph/file watermark changed, or out-of-band
+/// build/module configuration files changed on disk).
 ///
 /// # Errors
 /// Propagates storage errors or [`EngineError::CANCELLED`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn needs_resolution_sweep(
     store: &IndexStore,
     source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<bool> {
+    needs_resolution_sweep_with_files_digest(store, source_root, None, signal)
+}
+
+pub(crate) fn needs_resolution_sweep_with_files_digest(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    files_digest: Option<&str>,
     signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<bool> {
     if !store.graph_enabled() {
         return Ok(false);
     }
     throw_if_cancelled(signal)?;
-    if !store.has_completed_sweep()? {
+    if !store.has_completed_sweep(files_digest)? {
         return Ok(true);
     }
     if csharp::project_layout_changed_for_unchanged_index(store, source_root, signal)? {
@@ -1650,18 +1660,13 @@ fn resolve_import_bound(
             .clone(),
     };
     let imported_entities = snapshot.imported_entity_ids(stored.file_id);
-    let call_arity = (reference.ref_kind == GraphEdgeKind::Calls
-        && matches!(stored.language.as_str(), "java" | "rust"))
-    .then(|| reference.arity.and_then(|arity| u32::try_from(arity).ok()))
-    .flatten();
     let scoped: Vec<&NameIndexEntry> = hits
         .iter()
         .filter(|hit| {
-            (modules.contains(&hit.file_id)
+            modules.contains(&hit.file_id)
                 || imported_entities
                     .iter()
-                    .any(|entity| entity == &hit.entity_id))
-                && compatible_arity(call_arity, hit.arity)
+                    .any(|entity| entity == &hit.entity_id)
         })
         .copied()
         .collect();
@@ -2986,13 +2991,18 @@ fn resolve_rust_self(
     enclosing: &str,
     caches: &mut RuleCaches,
 ) -> crate::EngineResult<Option<Resolution>> {
-    let identity = rust_types::identity(store, snapshot, stored.file_id, enclosing, caches)?;
+    let Some(identity) = rust_types::identity(store, snapshot, stored.file_id, enclosing, caches)?
+    else {
+        return Ok(None);
+    };
     let mut matched = None;
     for hit in hits {
         let Some((scope, _)) = hit.qualified_name.rsplit_once("::") else {
             continue;
         };
-        if rust_types::identity(store, snapshot, hit.file_id, scope, caches)? == identity {
+        if rust_types::identity(store, snapshot, hit.file_id, scope, caches)?.as_ref()
+            == Some(&identity)
+        {
             if matched.is_some() {
                 return Ok(None);
             }

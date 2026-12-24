@@ -30,9 +30,13 @@ struct SweepWatermark {
     max_edge_id: i64,
     pending_count: i64,
     max_pending_id: i64,
+    files_digest: String,
 }
 
-fn current_sweep_watermark(connection: &rusqlite::Connection) -> rusqlite::Result<SweepWatermark> {
+fn current_sweep_watermark(
+    connection: &rusqlite::Connection,
+    files_digest: &str,
+) -> rusqlite::Result<SweepWatermark> {
     let max_edge_id: i64 =
         connection.query_row("SELECT COALESCE(MAX(id), 0) FROM edges", [], |row| {
             row.get(0)
@@ -47,6 +51,7 @@ fn current_sweep_watermark(connection: &rusqlite::Connection) -> rusqlite::Resul
         max_edge_id,
         pending_count,
         max_pending_id,
+        files_digest: files_digest.to_owned(),
     })
 }
 
@@ -210,12 +215,12 @@ impl SqliteGraphStorage {
     }
 
     /// Returns whether a complete resolution sweep succeeded for the current
-    /// graph edge watermark (guarding against older binaries that write pending
-    /// edges without clearing `sweep_complete`).
+    /// graph edge and canonical file-store watermark (guarding against older
+    /// binaries that mutate files or edges without clearing `sweep_complete`).
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn has_completed_sweep(&self) -> Result<bool> {
+    pub(crate) fn has_completed_sweep_with_files_digest(&self, files_digest: &str) -> Result<bool> {
         let Some(raw) = self.resolver_state(SWEEP_COMPLETE_KEY)? else {
             return Ok(false);
         };
@@ -225,23 +230,30 @@ impl SqliteGraphStorage {
         if stored.v != SWEEP_WATERMARK_VERSION {
             return Ok(false);
         }
-        Ok(stored == current_sweep_watermark(&self.connection)?)
+        Ok(stored == current_sweep_watermark(&self.connection, files_digest)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_completed_sweep(&self) -> Result<bool> {
+        self.has_completed_sweep_with_files_digest("")
     }
 
     /// Records that a full resolution sweep finished for the current graph
-    /// state, optionally updating or clearing one companion resolver-state
-    /// entry (such as external config dependencies) in the same transaction.
+    /// and canonical file-store state, optionally updating or clearing one
+    /// companion resolver-state entry (such as external config dependencies)
+    /// in the same transaction.
     ///
     /// # Errors
     /// Propagates SQLite errors.
     pub(crate) fn mark_sweep_complete_with_state(
         &mut self,
+        files_digest: &str,
         companion: Option<(&str, Option<&str>)>,
     ) -> Result<()> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let watermark = serde_json::to_string(&current_sweep_watermark(&tx)?)?;
+        let watermark = serde_json::to_string(&current_sweep_watermark(&tx, files_digest)?)?;
         tx.execute(
             "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -268,9 +280,9 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn mark_sweep_complete(&mut self) -> Result<()> {
-        self.mark_sweep_complete_with_state(None)
+        self.mark_sweep_complete_with_state("", None)
     }
 
     /// Removes the sweep-completion marker so an interrupted sweep always

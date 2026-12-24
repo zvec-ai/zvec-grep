@@ -31,69 +31,97 @@ struct Module {
     directory: String,
 }
 
+const MAX_GLOB_DEPTH: usize = 8;
+
+enum IdentityStep {
+    Next((u32, String)),
+    Done((u32, String), bool),
+}
+
 pub(super) fn identity(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     file: u32,
     scope: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<(u32, String)> {
+) -> crate::EngineResult<Option<(u32, String)>> {
     let mut visiting = HashSet::new();
-    let (resolved, _) = identity_inner(store, snapshot, file, scope, caches, 8, &mut visiting)?;
-    Ok(resolved)
+    let (resolved, complete) = identity_inner(
+        store,
+        snapshot,
+        file,
+        scope,
+        caches,
+        MAX_GLOB_DEPTH,
+        &mut visiting,
+    )?;
+    Ok(complete.then_some(resolved))
 }
 
 /// Resolves a Rust type identity along reexport chains, returning `(identity,
-/// complete)`. Only complete resolutions (neither truncated by `remaining == 0`
-/// nor interrupted by an active cycle) are persisted in `identities` so a deep
-/// caller cannot poison the cache for shallower direct references.
+/// complete)`. Single-path named reexports are walked iteratively with cycle
+/// detection (no arbitrary hop cutoff), while glob reexports bound recursive
+/// fan-out via `glob_depth`. Only complete resolutions are cached and allowed
+/// to participate in type-identity equality.
 fn identity_inner(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     file: u32,
     scope: &str,
     caches: &mut RuleCaches,
-    remaining: usize,
+    glob_depth: usize,
     visiting: &mut HashSet<(u32, String)>,
 ) -> crate::EngineResult<((u32, String), bool)> {
-    let key = (file, scope.to_owned());
-    if let Some(identity) = caches.rust_types.identities.get(&key) {
-        return Ok((identity.clone(), true));
+    let mut current = (file, scope.to_owned());
+    let mut chain = Vec::new();
+    let outcome = loop {
+        if let Some(identity) = caches.rust_types.identities.get(&current) {
+            break Ok((identity.clone(), true));
+        }
+        if !visiting.insert(current.clone()) {
+            break Ok((current, false));
+        }
+        chain.push(current.clone());
+        match step_identity(store, snapshot, &current, caches, glob_depth, visiting) {
+            Ok(IdentityStep::Next(next)) => current = next,
+            Ok(IdentityStep::Done(result, complete)) => break Ok((result, complete)),
+            Err(error) => break Err(error),
+        }
+    };
+    for node in &chain {
+        visiting.remove(node);
     }
-    if remaining == 0 || !visiting.insert(key.clone()) {
-        return Ok((key, false));
-    }
-    let resolved = resolve_identity_body(store, snapshot, &key, caches, remaining, visiting);
-    visiting.remove(&key);
-    let (result, complete) = resolved?;
+    let (result, complete) = outcome?;
     if complete {
-        caches.rust_types.identities.insert(key, result.clone());
+        for node in chain {
+            caches.rust_types.identities.insert(node, result.clone());
+        }
     }
     Ok((result, complete))
 }
 
-fn resolve_identity_body(
+fn step_identity(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     key: &(u32, String),
     caches: &mut RuleCaches,
-    remaining: usize,
+    glob_depth: usize,
     visiting: &mut HashSet<(u32, String)>,
-) -> crate::EngineResult<((u32, String), bool)> {
+) -> crate::EngineResult<IdentityStep> {
     let file = key.0;
     let scope = key.1.as_str();
     let (name, arguments) = scope.find('<').map_or((scope, ""), |at| scope.split_at(at));
     let imports = imports(store, file, caches)?;
     let path = match imports.named.get(name) {
         Some(Some(path)) => Some(path.as_str()),
-        Some(None) => return Ok((key.clone(), true)),
+        Some(None) => return Ok(IdentityStep::Done(key.clone(), true)),
         None if imports.globs.is_empty() || declares_type(store, snapshot, file, name)? => {
-            return Ok((key.clone(), true));
+            return Ok(IdentityStep::Done(key.clone(), true));
         }
         None => None,
     };
     let Some(source) = snapshot.file_path(file) else {
-        return Ok((key.clone(), true));
+        return Ok(IdentityStep::Done(key.clone(), true));
     };
     let context = caches
         .rust_types
@@ -109,6 +137,9 @@ fn resolve_identity_body(
         })
         .clone();
     let Some(path) = path else {
+        if glob_depth == 0 {
+            return Ok(IdentityStep::Done(key.clone(), false));
+        }
         let (target, complete) = glob_identity(
             store,
             snapshot,
@@ -116,13 +147,16 @@ fn resolve_identity_body(
             &context,
             &imports.globs,
             caches,
-            remaining,
+            glob_depth,
             visiting,
         )?;
-        return Ok((target.unwrap_or_else(|| key.clone()), complete));
+        return Ok(IdentityStep::Done(
+            target.unwrap_or_else(|| key.clone()),
+            complete,
+        ));
     };
     let Some((module, original)) = path.rsplit_once("::") else {
-        return Ok((key.clone(), true));
+        return Ok(IdentityStep::Done(key.clone(), true));
     };
     let mut targets = context.files(snapshot, file, module);
     if targets.len() > 1 {
@@ -141,17 +175,12 @@ fn resolve_identity_body(
         });
     }
     if targets.len() == 1 {
-        identity_inner(
-            store,
-            snapshot,
+        Ok(IdentityStep::Next((
             *targets.iter().next().expect("one module"),
-            &format!("{original}{arguments}"),
-            caches,
-            remaining - 1,
-            visiting,
-        )
+            format!("{original}{arguments}"),
+        )))
     } else {
-        Ok((key.clone(), true))
+        Ok(IdentityStep::Done(key.clone(), true))
     }
 }
 

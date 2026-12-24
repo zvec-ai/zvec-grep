@@ -61,7 +61,7 @@ use super::{
     input_budget::embedding_input_budget,
     pipeline::{
         IndexEmbeddingRuntime, IndexingContext, TimedScan, get_workspace_index_status,
-        index_workspace_with_snapshot, workspace_index_status_from_files,
+        index_workspace_with_snapshot_and_files_digest, workspace_index_status_from_files,
     },
 };
 
@@ -460,7 +460,7 @@ impl WorkspaceIndexService {
             })
         });
         // Keep the indexing future out of the stack frame of queries that refresh.
-        let result = Box::pin(index_workspace_with_snapshot(
+        let result = Box::pin(index_workspace_with_snapshot_and_files_digest(
             &IndexingContext {
                 workspace,
                 storage: &writer.session.storage,
@@ -482,7 +482,7 @@ impl WorkspaceIndexService {
         // whose zvec side has already been published. The sweep honors the
         // pass's signal, so a cancelled pass stops resolving, keeps the
         // remaining references queued, and releases this writer below.
-        let result = result.and_then(|indexed| {
+        let result = result.and_then(|(indexed, unchanged_files_digest)| {
             if !writer.session.storage.graph_enabled() {
                 return Ok(indexed);
             }
@@ -514,9 +514,10 @@ impl WorkspaceIndexService {
                 }
             }
             if !needs_sweep {
-                needs_sweep = match super::graph_resolver::needs_resolution_sweep(
+                needs_sweep = match super::graph_resolver::needs_resolution_sweep_with_files_digest(
                     &writer.session.storage,
                     Some(workspace.source_root()),
+                    unchanged_files_digest.as_deref(),
                     options.signal.as_ref(),
                 ) {
                     Ok(needed) => needed,
