@@ -67,6 +67,7 @@ pub(super) fn chunk_text(text: &str, max_chars: usize, overlap_chars: usize) -> 
     let line_offsets = line_byte_offsets(text);
     let mut chunks = Vec::new();
     let mut start_index = 0;
+    let mut covered_lines = 0;
 
     while start_index < lines.len() {
         if utf16_len(lines[start_index]) + 1 > max_chars {
@@ -78,6 +79,7 @@ pub(super) fn chunk_text(text: &str, max_chars: usize, overlap_chars: usize) -> 
                 &mut chunks,
             );
             start_index += 1;
+            covered_lines = start_index;
             continue;
         }
 
@@ -94,6 +96,12 @@ pub(super) fn chunk_text(text: &str, max_chars: usize, overlap_chars: usize) -> 
 
         let end_line_index = end_index - 1;
         let end = line_offsets[end_line_index] + lines[end_line_index].len();
+        if start_index < covered_lines && text[line_offsets[covered_lines]..end].trim().is_empty() {
+            // Drop the overlap so the whitespace can fit alongside the next nonblank line.
+            start_index = covered_lines;
+            continue;
+        }
+        covered_lines = end_index;
         let chunk = &text[line_offsets[start_index]..end];
         if !chunk.trim().is_empty() {
             chunks.push(TextChunk {
@@ -350,6 +358,21 @@ mod tests {
                 .expect("blank extraction")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn retries_without_overlap_when_only_whitespace_is_new() {
+        let text = format!("{}\nb\n", "a".repeat(3_597));
+        let chunks = extract(&text, ChunkOptions::default()).expect("text extraction");
+        assert_eq!(chunks.len(), 1);
+
+        let chunks = chunk_text("aaaa\nb\n \ncccc", 7, 3);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].text, "aaaa\nb");
+        assert_eq!(chunks[1].text, " \ncccc");
+
+        let chunks = chunk_text("aaaa\nb\n \ncc", 7, 3);
+        assert_eq!(chunks[1].text, "b\n \ncc");
     }
 
     #[test]
