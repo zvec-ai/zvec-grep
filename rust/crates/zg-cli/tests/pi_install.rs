@@ -20,6 +20,7 @@ fn base_command(action: &str, root: &Path) -> Command {
         .current_dir(root)
         .env("HOME", root)
         .env("USERPROFILE", root)
+        .env_remove("KIRO_HOME")
         .env("PI_CODING_AGENT_DIR", root.join("pi"))
         .env("ZVEC_GREP_HOME", root.join("runtime"))
         .env("ZVEC_GREP_INSTALL_SKIP_SERVER", "1")
