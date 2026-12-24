@@ -31,16 +31,10 @@ Usage queries disable definition bonuses. Queries asking for implementations
 do not boost the interface/trait declaration itself. Static name/definition/path
 bonuses are capped at 1.25 in the normalized RRF scale.
 
-Path roles use workspace-relative components and explicit filename patterns
-(including test directories such as `testcases/`, `unittests/`, `e2e/`, `jest/`,
-`testutil/`, `testdata/`, and `*.tests/`, plus language-aware filenames like
-`*Test`/`*Tests`/`Test*`, `*.t.sol`, JS/TS `*-test.*`/`*-spec.*`, Ruby `*_spec.rb`,
-and Scala/Groovy `*Spec`). Test files carry a 0.55 prior unless test intent
-(including integration and end-to-end/e2e tests) or narrowly targeted include
-globs waive it. Example/dependency intent and narrowly targeted include globs
-can also waive their role penalties. A common dependency penalty is neutralized
-when all code candidates are dependency code. Neither `dist/` nor `.d.ts` alone
-implies generated code.
+Path roles use workspace-relative components and explicit filename patterns.
+Test/example/dependency intent and narrowly targeted include globs can waive a
+role penalty. A common dependency penalty is neutralized when all code candidates
+are dependency code. Neither `dist/` nor `.d.ts` alone implies generated code.
 
 Code selection is greedy. The default same-file divisor starts at 1, increases
 by 0.20 for each of the first two selections and by 0.45 for each subsequent

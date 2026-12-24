@@ -1036,67 +1036,64 @@ fn explicit_test_intent_and_narrow_filters_restore_path_prior() {
 #[test]
 fn expanded_test_paths_and_integration_test_override() {
     let none = Roles::default();
-    for test_path in [
+    for test_dir_path in [
         "src/testcases/Foo.java",
+        "src/test_cases/Foo.java",
+        "src/test-cases/Foo.java",
         "pkg/unittest/bar.py",
         "pkg/unittests/bar.py",
         "pkg/unit_tests/bar.py",
+        "pkg/unit-tests/bar.py",
+        "integration_test/app.dart",
+        "integration_tests/api.py",
+        "integration-tests/api.ts",
+        "e2e-tests/checkout.ts",
+        "smoke_tests/health.py",
+        "regression_tests/parser.rs",
+        "functional_tests/login.py",
+        "acceptance_tests/order.rb",
+        "contract_tests/schema.ts",
+        "browser_tests/tab.cc",
+        "api-tests/users.go",
+        "MyAppTests/Login.swift",
+        "MyAppUITests/Flow.swift",
+        "UnitTests/Router.cs",
+        "IntegrationTests/Order.java",
+        "FunctionalTests/Checkout.cpp",
         "pkg/Foo.Test/Bar.cs",
         "pkg/Foo.Tests/Bar.cs",
+        "pkg/Foo.UnitTests/Bar.cs",
+        "pkg/Foo.IntegrationTests/Bar.cs",
+        "pkg/Foo.FunctionalTests/Bar.cs",
         "e2e/checkout.ts",
+        "__e2e__/checkout.ts",
+        "__snapshots__/button.snap",
         "jest/setup.js",
+        "vitest/setup.ts",
+        "cypress/support/commands.ts",
+        "playwright/global-setup.ts",
+        "fuzz/parser.rs",
+        "fuzz/fuzz_targets/decode.rs",
         "pkg/testutil/mock.go",
+        "pkg/testutils/mock.go",
+        "pkg/test_util/mock.go",
+        "pkg/test_utils/mock.go",
+        "pkg/test-util/mock.go",
+        "pkg/test-utils/mock.go",
+        "pkg/testhelper/helper.go",
+        "pkg/testhelpers/helper.go",
+        "pkg/test_helper/helper.go",
+        "pkg/test_helpers/helper.go",
+        "pkg/test-helper/helper.go",
+        "pkg/test-helpers/helper.go",
         "pkg/testdata/sample.go",
-        "src/Vault.t.sol",
-        "src/router_tests.py",
-        "src/RouterTest.java",
-        "src/TestRouter.java",
-        "src/RouterTests.cs",
-        "src/Activity-test.js",
-        "src/Activity-test.internal.js",
-        "src/Activity-spec.ts",
-        "src/Activity-spec.internal.tsx",
-        "src/widget-test.jsx",
-        "src/widget-test.mjs",
-        "src/widget-spec.cjs",
-        "src/widget-test.mts",
-        "src/widget-spec.cts",
-        "app/models/router_spec.rb",
-        "src/RouterSpec.scala",
-        "src/OrderSpec.groovy",
+        "pkg/test_data/sample.go",
+        "pkg/test-data/sample.go",
     ] {
         assert_eq!(
-            Roles::from_path(test_path).factor(none),
+            Roles::from_path(test_dir_path).factor(none),
             0.55,
-            "{test_path}"
-        );
-    }
-    // Lowercase "test" prefixes and extension-scoped `*Spec`/`-spec` names outside
-    // their target languages must not be penalized as tests.
-    for production_path in [
-        "src/Testify.java",
-        "src/contest.rs",
-        "src/testdata.rs",
-        "pkg/PodSpec.go",
-        "src/KeySpec.java",
-        "src/ToolSpec.ts",
-        "src/ToolSpec.js",
-        "src/RouterSpec.cs",
-        "src/router_spec.py",
-        "src/router_spec.rs",
-        "docs/openapi-spec.yaml",
-        "config/schema-spec.json",
-        "docs/api-spec.md",
-        "src/Spec.scala",
-        "src/Spec.groovy",
-        "src/routerspec.scala",
-        "lib/spec.rb",
-        "src/my-test-utils.js",
-    ] {
-        assert_eq!(
-            Roles::from_path(production_path).factor(none),
-            1.0,
-            "{production_path}"
+            "{test_dir_path}"
         );
     }
 
@@ -1114,6 +1111,133 @@ fn expanded_test_paths_and_integration_test_override() {
             roles.factor(Roles::overrides(&intent, &QueryFilter::default())),
             1.0,
             "{query}"
+        );
+    }
+}
+
+#[test]
+fn language_scoped_test_filenames() {
+    let none = Roles::default();
+    for test_file in [
+        "src/Vault.t.sol",
+        "src/router_tests.py",
+        "src/RouterTest.java",
+        "src/TestRouter.java",
+        "src/RouterTests.cs",
+        "src/RouterTestSuite.java",
+        "src/CoreTestSuite.cpp",
+        "src/Activity-test.js",
+        "src/Activity-test.internal.js",
+        "src/Activity-spec.ts",
+        "src/Activity-spec.internal.tsx",
+        "src/widget.spec.ts",
+        "src/widget.spec.internal.js",
+        "src/widget-test.jsx",
+        "src/widget-test.mjs",
+        "src/widget-spec.cjs",
+        "src/widget-test.mts",
+        "src/widget-spec.cts",
+        "src/login.cy.ts",
+        "src/checkout.cy.jsx",
+        "src/app.e2e.ts",
+        "src/app.e2e.mjs",
+        "src/parser_unittest.cc",
+        "src/parser_unittests.cpp",
+        "src/tab_browsertest.mm",
+        "src/ext_apitest.cc",
+        "src/ui_pixeltest.cc",
+        "src/allocator-test.cpp",
+        "src/allocator-test.internal.hpp",
+        "src/gtest_main.cc",
+        "src/lexer_unittest.c",
+        "src/view_unittest.m",
+        "src/node_unittest.cxx",
+        "src/node_unittest.h",
+        "src/OrderServiceIT.java",
+        "src/OrderServiceIT.kt",
+        "src/OrderServiceIT.groovy",
+        "src/OrderITCase.java",
+        "src/OrderITCase.kt",
+        "src/OrderITCase.groovy",
+        "src/RouterTestCase.java",
+        "src/RouterTestCase.kt",
+        "src/RouterTestCase.groovy",
+        "conftest.py",
+        "pkg/conftest.py",
+        "pkg/parser_unittest.py",
+        "pkg/parser_pytest.py",
+        "pkg/pytest_plugin.py",
+        "src/LoginCest.php",
+        "ext/standard/array_map.phpt",
+        "src/router_SUITE.erl",
+        "scripts/cli.bats",
+        "app/models/router_spec.rb",
+        "src/RouterSpec.scala",
+        "src/OrderSpec.groovy",
+    ] {
+        assert_eq!(
+            Roles::from_path(test_file).factor(none),
+            0.55,
+            "{test_file}"
+        );
+    }
+}
+
+#[test]
+fn non_test_paths_are_not_penalized() {
+    let none = Roles::default();
+    // Lowercase "test" prefixes, non-test categories (stories, benches, deploy scripts),
+    // and extension-scoped conventions outside their target languages must not be penalized.
+    for production_path in [
+        "src/Testify.java",
+        "src/contest.rs",
+        "src/contests/entry.rs",
+        "src/protests/entry.rs",
+        "src/testdata.rs",
+        "src/testing/runner.ts",
+        "benchmarks/sort.rs",
+        "benches/parse.rs",
+        "src/Button.stories.tsx",
+        "src/Button.stories.js",
+        "script/Deploy.s.sol",
+        "src/CipherSuite.java",
+        "src/TlsSuite.go",
+        "src/UNIT.java",
+        "src/WAIT.java",
+        "src/BIT.java",
+        "src/IT.java",
+        "src/INIT.kt",
+        "src/Cest.php",
+        "src/router_suite.erl",
+        "src/_SUITE.erl",
+        "pkg/PodSpec.go",
+        "src/KeySpec.java",
+        "src/RouterSpec.kt",
+        "src/ToolSpec.ts",
+        "src/ToolSpec.js",
+        "src/RouterSpec.cs",
+        "src/router_spec.py",
+        "src/router_spec.rs",
+        "docs/openapi-spec.yaml",
+        "docs/openapi.spec.yaml",
+        "config/schema-spec.json",
+        "config/schema.spec.json",
+        "docs/api-spec.md",
+        "docs/api.spec.md",
+        "packaging/app.spec.in",
+        "src/Spec.scala",
+        "src/Spec.groovy",
+        "src/routerspec.scala",
+        "lib/spec.rb",
+        "src/my-test-utils.js",
+        "src/legacy.ts",
+        "src/cy.ts",
+        "src/e2e.ts",
+    ] {
+        assert_eq!(
+            Roles::from_path(production_path).factor(none),
+            1.0,
+            "{production_path}"
         );
     }
 }

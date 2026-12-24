@@ -23,6 +23,9 @@ impl Roles {
         let orig_stem = orig_file
             .rsplit_once('.')
             .map_or(orig_file, |(stem, _)| stem);
+        let orig_directories = orig_parts
+            .get(..orig_parts.len().saturating_sub(1))
+            .unwrap_or_default();
         let lower = normalized.to_lowercase();
         let parts = lower
             .split('/')
@@ -35,53 +38,25 @@ impl Roles {
         let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
         let camel_test_file = orig_stem.ends_with("Test")
             || orig_stem.ends_with("Tests")
+            || orig_stem.ends_with("TestSuite")
             || (orig_stem.starts_with("Test")
                 && orig_stem
                     .as_bytes()
                     .get(4)
                     .is_some_and(u8::is_ascii_uppercase));
-        // Scope `-test`/`-spec`/`_spec`/`*Spec` conventions by extension to avoid
-        // penalizing production types or docs such as PodSpec.go or openapi-spec.yaml.
-        let language_scoped_test_file = match ext {
-            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => {
-                stem.ends_with("-test")
-                    || file.contains("-test.")
-                    || stem.ends_with("-spec")
-                    || file.contains("-spec.")
-            }
-            "rb" => stem.ends_with("_spec"),
-            "scala" | "groovy" => orig_stem.len() > 4 && orig_stem.ends_with("Spec"),
-            _ => false,
-        };
         Self {
-            tests: directories.iter().any(|s| {
-                matches!(
-                    *s,
-                    "test"
-                        | "tests"
-                        | "__tests__"
-                        | "spec"
-                        | "specs"
-                        | "testcases"
-                        | "unittest"
-                        | "unittests"
-                        | "unit_tests"
-                        | "e2e"
-                        | "jest"
-                        | "testutil"
-                        | "testdata"
-                ) || s
-                    .rsplit_once('.')
-                    .is_some_and(|(_, ext)| matches!(ext, "test" | "tests"))
-            }) || file.contains(".test.")
-                || file.contains(".spec.")
+            tests: directories.iter().any(|s| is_test_directory(s))
+                || orig_directories
+                    .iter()
+                    .any(|s| s.len() > 5 && s.ends_with("Tests"))
+                || file.contains(".test.")
                 || file.ends_with(".t.sol")
                 || stem.ends_with("_test")
                 || stem.ends_with("_tests")
                 || file.starts_with("test_")
                 || stem == "test"
                 || camel_test_file
-                || language_scoped_test_file,
+                || is_language_scoped_test_file(file, stem, orig_stem, ext),
             dependency: directories.iter().any(|s| {
                 matches!(
                     *s,
@@ -153,5 +128,106 @@ impl Roles {
         .filter(|(active, _)| *active)
         .map(|(_, name)| name.to_owned())
         .collect()
+    }
+}
+
+fn is_test_directory(dir: &str) -> bool {
+    matches!(
+        dir,
+        "test"
+            | "tests"
+            | "__tests__"
+            | "spec"
+            | "specs"
+            | "testcases"
+            | "test_cases"
+            | "test-cases"
+            | "unittest"
+            | "unittests"
+            | "e2e"
+            | "__e2e__"
+            | "__snapshots__"
+            | "jest"
+            | "vitest"
+            | "cypress"
+            | "playwright"
+            | "fuzz"
+            | "fuzz_targets"
+            | "testutil"
+            | "testutils"
+            | "test_util"
+            | "test_utils"
+            | "test-util"
+            | "test-utils"
+            | "testhelper"
+            | "testhelpers"
+            | "test_helper"
+            | "test_helpers"
+            | "test-helper"
+            | "test-helpers"
+            | "testdata"
+            | "test_data"
+            | "test-data"
+    ) || dir.ends_with("_test")
+        || dir.ends_with("_tests")
+        || dir.ends_with("-test")
+        || dir.ends_with("-tests")
+        || dir.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(
+                ext,
+                "test" | "tests" | "unittests" | "integrationtests" | "functionaltests"
+            )
+        })
+}
+
+fn is_jvm_test_stem(orig_stem: &str) -> bool {
+    orig_stem
+        .strip_suffix("IT")
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_some_and(char::is_lowercase)
+        || orig_stem.ends_with("ITCase")
+        || orig_stem.ends_with("TestCase")
+}
+
+// Scope language-specific conventions (including `.spec.`/`-spec.`/`*Spec`) by
+// extension to avoid penalizing production types or docs such as PodSpec.go,
+// openapi.spec.yaml, or openapi-spec.yaml.
+fn is_language_scoped_test_file(file: &str, stem: &str, orig_stem: &str, ext: &str) -> bool {
+    match ext {
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => {
+            stem.ends_with("-test")
+                || file.contains("-test.")
+                || stem.ends_with("-spec")
+                || file.contains("-spec.")
+                || file.contains(".spec.")
+                || file.contains(".cy.")
+                || file.contains(".e2e.")
+        }
+        "c" | "cc" | "cpp" | "cxx" | "m" | "mm" | "h" | "hpp" => {
+            stem.ends_with("_unittest")
+                || stem.ends_with("_unittests")
+                || stem.ends_with("_browsertest")
+                || stem.ends_with("_apitest")
+                || stem.ends_with("_pixeltest")
+                || stem.ends_with("-test")
+                || file.contains("-test.")
+                || file.starts_with("gtest_")
+        }
+        "java" | "kt" => is_jvm_test_stem(orig_stem),
+        "groovy" => {
+            (orig_stem.len() > 4 && orig_stem.ends_with("Spec")) || is_jvm_test_stem(orig_stem)
+        }
+        "scala" => orig_stem.len() > 4 && orig_stem.ends_with("Spec"),
+        "rb" => stem.ends_with("_spec"),
+        "py" => {
+            file == "conftest.py"
+                || stem.ends_with("_unittest")
+                || stem.ends_with("_pytest")
+                || file.starts_with("pytest_")
+        }
+        "php" => orig_stem.len() > 4 && orig_stem.ends_with("Cest"),
+        "phpt" | "bats" => true,
+        "erl" => orig_stem.len() > 6 && orig_stem.ends_with("_SUITE"),
+        _ => false,
     }
 }
