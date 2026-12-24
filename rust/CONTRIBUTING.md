@@ -36,11 +36,12 @@ transport executor to connect an in-process method to its implementation.
 `zg_engine::authorization` is an explicit exception for remote-consent preflight
 and workspace grant-file management. CLI, daemon and MCP callers must be able to
 resolve destinations and inspect, grant or revoke consent before starting an
-engine operation. These functions use workspace metadata and authorization files;
-they do not require a `ZvecGrep` instance, acquire model runtimes, open index
-storage or send remote requests. Keep their implementation helpers private and
-return typed data for new callers. Keep terminal interaction in `zg-cli` and
-result formatting shared by the CLI and MCP in `zg-app`.
+engine operation. Consent preflight may read the published index and scan for
+pending changes to identify which destinations need approval. It must work
+without a `ZvecGrep` instance, model runtimes or remote requests. Keep helper
+functions private and return typed data for new callers. Keep terminal
+interaction in `zg-cli` and result formatting shared by the CLI and MCP in
+`zg-app`.
 The existing string-returning helpers remain for compatibility. This exception
 does not extend to indexing, search or other engine operations, which continue
 to use typed `ZvecGrep` methods backed by private services.

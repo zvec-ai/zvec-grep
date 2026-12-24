@@ -107,7 +107,7 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             "ZVEC_GREP_WORKSPACE_REGISTRY",
             home.path().join("workspaces.json"),
         )
-        .env("ZVEC_GREP_API_KEY", "local-test-key")
+        .envs(qwen_env(&home, &embedding))
         .args([
             "--index",
             "--graph",
@@ -116,9 +116,7 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             "--allow-remote",
             "--embedding",
             "qwen/text-embedding-v4",
-            "--endpoint",
         ])
-        .arg(format!("http://{}/embeddings", embedding.address))
         .output()?;
     assert_command_success(&indexed);
     // Relationship reads must work with the embedding service shut down.

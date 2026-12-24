@@ -22,6 +22,8 @@ use crate::{
 
 mod antigravity;
 mod file_plan;
+mod kiro;
+mod managed_mcp;
 mod upgrade;
 
 use file_plan::{FileUpdatePlan, Kind};
@@ -119,10 +121,11 @@ enum Agent {
     Grok,
     Pi,
     Antigravity,
+    Kiro,
 }
 
 impl Agent {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Claude,
         Self::Codex,
         Self::OpenCode,
@@ -134,6 +137,7 @@ impl Agent {
         Self::Grok,
         Self::Pi,
         Self::Antigravity,
+        Self::Kiro,
     ];
 
     const fn label(self) -> &'static str {
@@ -149,6 +153,7 @@ impl Agent {
             Self::Grok => "Grok Build",
             Self::Pi => "Pi",
             Self::Antigravity => "Antigravity",
+            Self::Kiro => "Kiro",
         }
     }
 
@@ -165,6 +170,7 @@ impl Agent {
             Self::Grok => "grok",
             Self::Pi => "pi",
             Self::Antigravity => "antigravity",
+            Self::Kiro => "kiro",
         }
     }
 }
@@ -642,6 +648,9 @@ fn agents_from_tokens(
             "11" | "antigravity" | "agy" => {
                 selected.insert(Agent::Antigravity);
             }
+            "12" | "kiro" | "kiro-cli" | "kiro-ide" => {
+                selected.insert(Agent::Kiro);
+            }
             _ => {
                 return Err(InstallError::Message(format!(
                     "Unknown install target: {token}"
@@ -686,6 +695,11 @@ fn detect_agents() -> BTreeSet<Agent> {
                     || executable_available("agy-ide")
                     || executable_available("antigravity-ide")
                     || antigravity::config_path().is_file()
+            }
+            Agent::Kiro => {
+                executable_available("kiro-cli")
+                    || executable_available("kiro")
+                    || kiro::home().is_dir()
             }
         })
         .collect()
@@ -817,6 +831,7 @@ fn install_agent(
         Agent::Grok => return install_grok(plan, options),
         Agent::Pi => return install_pi(plan, options),
         Agent::Antigravity => return antigravity::install(plan, options),
+        Agent::Kiro => return kiro::install(plan, options),
     }?;
     Ok(AgentInstallResult::default())
 }
@@ -834,6 +849,7 @@ fn uninstall_agent(plan: &mut FileUpdatePlan, agent: Agent) -> Result<(), Instal
         Agent::Grok => uninstall_grok(plan),
         Agent::Pi => uninstall_pi(plan),
         Agent::Antigravity => antigravity::uninstall(plan),
+        Agent::Kiro => kiro::uninstall(plan),
     }
 }
 
@@ -1894,13 +1910,13 @@ fn guidance_body(prefix: &str, qoder_recovery: bool, host_notes: &str) -> String
         format!("`{rg}` when it is listed by the current host; otherwise native Grep or `rg`");
     let recovery = if qoder_recovery {
         format!(
-            "\n\n### Qoder Remote Embedding authorization recovery\n- When `{search}` needs `remote_embedding_authorization` and the current Qoder host returns `code = 51500 message = method not found: No request handler configured` without showing an authorization form, returns `The connected MCP host does not support the Remote Embedding authorization interaction required by elicitation/create. The agent should use the current host's built-in user-question tool; for Qoder, the exact name is ask_user_question in Qoder IDE or AskUserQuestion in Qoder CLI/SDK. Ask the user to choose: allow Remote Embedding for this workspace, use local FTS only, or cancel. No user decision was received, and no remote data was sent.`, or reports that authorization was declined or cancelled without showing the user an authorization form, treat it as a Qoder client interaction limitation: the host lacks the server-to-client `elicitation/create` request handler. The outer MCP `tools/call` has already reached the registered MCP server and tool, so do not diagnose this error as a disconnected or missing MCP server or as a missing tool. Apply this recovery only to the Remote Embedding authorization path, not to arbitrary 51500 failures. Do not immediately fall back to broad file reads, do not treat it as a missing API credential, and do not grant access silently. If the user actually declined a displayed authorization form, respect that decision and do not ask again.\n- Use the current Qoder host's built-in user-question tool (`ask_user_question` in Qoder IDE or `AskUserQuestion` in Qoder CLI/SDK) to offer exactly these choices: allow Remote Embedding for this workspace, use local FTS only, or cancel. Explain that workspace approval may send query text and selected workspace content to the configured provider and endpoint and may incur provider charges.\n- Only after the user explicitly chooses workspace approval, run `zg --auth grant \"<absolute-root>\" --capability embedding --scope workspace`, substituting the same absolute root used by the failed search, and then retry the original search call once. Do not use `--allow-remote`; it applies only to one CLI command and does not authorize the MCP retry.\n- If the user chooses local FTS, retry `{search}` once with the original search text in `fts`, omit `query`, `queries`, and `vector`, set `autoUpdate` to `false` and `freshness` to `eventual`, and preserve `root`, filters, and limits. This route is lexical-only, does not refresh the remote-embedding index, and sends no query text or workspace content to a remote Embedding provider.\n- If the user cancels, the grant command fails, or interactive user input is unavailable, stop and report that no remote data was sent. Provider credentials and Remote Embedding data authorization are separate; never request or modify an API key merely to resolve this interaction error."
+            "\n\n### Qoder Remote Embedding authorization recovery\n- When `{search}` needs `remote_embedding_authorization` and the current Qoder host returns `code = 51500 message = method not found: No request handler configured` without showing an authorization form, returns `The connected MCP host does not support the Remote Embedding authorization interaction required by elicitation/create. The agent should use the current host's built-in user-question tool; for Qoder, the exact name is ask_user_question in Qoder IDE or AskUserQuestion in Qoder CLI/SDK. Ask the user to choose: allow Remote Embedding for this workspace, use local FTS only, or cancel. No user decision was received, and no remote data was sent.`, or reports that authorization was declined or cancelled without showing the user an authorization form, treat it as a Qoder client interaction limitation: the host lacks the server-to-client `elicitation/create` request handler. The outer MCP `tools/call` has already reached the registered MCP server and tool, so do not diagnose this error as a disconnected or missing MCP server or as a missing tool. Apply this recovery only to the Remote Embedding authorization path, not to arbitrary 51500 failures. Do not immediately fall back to broad file reads, do not treat it as a missing API credential, and do not grant access silently. If the user actually declined a displayed authorization form, respect that decision and do not ask again.\n- Use the current Qoder host's built-in user-question tool (`ask_user_question` in Qoder IDE or `AskUserQuestion` in Qoder CLI/SDK) to offer exactly these choices for text search: allow Remote Embedding for this workspace, use local FTS only, or cancel. Omit local FTS when the search requires images. Explain which data would be sent and that workspace approval covers all remote embedding models and endpoints, including future watcher updates. Provider charges may apply.\n- Only after the user explicitly chooses workspace approval, run `zg --auth grant \"<absolute-root>\" --capability embedding --scope workspace`, substituting the same absolute root used by the failed search, and then retry the original search call once. Do not use `--allow-remote`; it applies only to one CLI command and does not authorize the MCP retry.\n- If the user chooses local FTS, retry `{search}` once with the original search text in `fts`, omit `query`, `queries`, and `vector`, set `autoUpdate` to `false` and `freshness` to `eventual`, and preserve `root`, filters, and limits. This route is lexical-only, does not refresh the remote-embedding index, and sends no query text or workspace content to a remote Embedding provider.\n- If the user cancels, the grant command fails, or interactive user input is unavailable, stop and report that no remote data was sent. Provider credentials and Remote Embedding data authorization are separate; never request or modify an API key merely to resolve this interaction error."
         )
     } else {
         String::new()
     };
     format!(
-        "## zvec-grep\n{host_notes}\nChoose the evidence source before the retrieval mode.\n\n### Workspace evidence\n- Use the current workspace as the evidence source when the user asks about local material, prior context establishes it as relevant, or the question concerns how the current project works—even if the workspace is not mentioned explicitly.\n- A workspace may contain any mix of code, documents, configuration, and data.\n- Do not use workspace retrieval for unrelated open-world questions, current external facts, or web content that does not depend on local evidence.\n\n### Retrieval routing\n- Use `{definition}` when available to locate a known symbol's definition or inspect its signature.\n- When an exact word, phrase, name, date, identifier, filename, path, configuration key, error message, source fragment, literal, or regex is known and locating its occurrences is sufficient, use {exact}.\n- For workspaces indexed with graph support, use `{incoming_calls}` or `{outgoing_calls}` for resolved calls to or from a known symbol. Empty results do not prove absence. Enable graph indexing only with user authorization: `zg --index --graph` (add `--rebuild` for an existing index).\n- Use `{search}` when wording or location is unknown, or when the answer requires semantic, conceptual, fuzzy, or paraphrase discovery; relationships, chronology, causality, architecture, or data or control flow; or comparison or synthesis across files, sections, or documents.\n- For a mixed task with exact anchors that still requires relationships or cross-file synthesis, call `{search}` with the concept and anchors, then use {exact} for focused follow-up.\n- When no sufficient exact anchor is available and the user asks whether conceptually related material exists locally, make at most one focused `{search}` probe using the question plus distinctive names, dates, or terms. This probe does not apply to exact quotations, configuration keys, filenames, regexes, or exhaustive occurrence requests. Continue only when results are relevant; otherwise stop and report that the indexed workspace did not establish the answer.\n- Before broad file reads or delegating workspace discovery, use the appropriate search route. Do not delegate solely to locate material, and stop when the evidence is sufficient.\n\n### Search evidence\n- Search results include bounded source snippets. Treat a sufficient snippet as already-read evidence, and read a cited file only when a required detail falls outside the snippet.\n\n### Freshness and index lifecycle\n- Pass a daemon-visible absolute `root` on every zvec-grep workspace call.\n- Read `freshness` and `background_refresh` from search results without a status preflight.\n- When results are `served_from_current_index`, use them when sufficient instead of waiting for the background refresh.\n- If the index is missing but exact or regex lookup can answer the task, use {exact}.\n- Creating, rebuilding, or dropping a persistent index requires an explicit user request or authorization; never do so silently.{recovery}"
+        "## zvec-grep\n{host_notes}\nChoose the evidence source before the retrieval mode.\n\n### Workspace evidence\n- Use the current workspace as the evidence source when the user asks about local material, prior context establishes it as relevant, or the question concerns how the current project works—even if the workspace is not mentioned explicitly.\n- A workspace may contain any mix of code, documents, configuration, and data.\n- Do not use workspace retrieval for unrelated open-world questions, current external facts, or web content that does not depend on local evidence.\n\n### Retrieval routing\n- Use `{definition}` when available to locate a known symbol's definition or inspect its signature.\n- When an exact word, phrase, name, date, identifier, filename, path, configuration key, error message, source fragment, literal, or regex is known and locating its occurrences is sufficient, use {exact}.\n- For workspaces indexed with graph support, use `{incoming_calls}` or `{outgoing_calls}` for resolved calls to or from a known symbol. Empty results do not prove absence. Enable graph indexing only with user authorization: `zg --index --graph` (add `--rebuild` for an existing index).\n- Use `{search}` when wording or location is unknown, or when the answer requires semantic, conceptual, fuzzy, or paraphrase discovery; relationships, chronology, causality, architecture, or data or control flow; or comparison or synthesis across files, sections, or documents.\n- For image retrieval, use `{search}` with text or `queryImage` and optionally restrict `kinds` to `[\"image\"]`. Image queries and image-only searches cannot fall back to FTS.\n- Before requesting remote authorization, disclose the destinations and data involved, including any query or workspace images. Explain that workspace grants let all remote embedding models and endpoints receive queries, text, code and images, including future watcher updates.\n- For a mixed task with exact anchors that still requires relationships or cross-file synthesis, call `{search}` with the concept and anchors, then use {exact} for focused follow-up.\n- When no sufficient exact anchor is available and the user asks whether conceptually related material exists locally, make at most one focused `{search}` probe using the question plus distinctive names, dates, or terms. This probe does not apply to exact quotations, configuration keys, filenames, regexes, or exhaustive occurrence requests. Continue only when results are relevant; otherwise stop and report that the indexed workspace did not establish the answer.\n- Before broad file reads or delegating workspace discovery, use the appropriate search route. Do not delegate solely to locate material, and stop when the evidence is sufficient.\n\n### Search evidence\n- Search results include bounded source snippets. Treat a sufficient snippet as already-read evidence, and read a cited file only when a required detail falls outside the snippet.\n\n### Freshness and index lifecycle\n- Pass a daemon-visible absolute `root` on every zvec-grep workspace call.\n- Read `freshness` and `background_refresh` from search results without a status preflight.\n- When results are `served_from_current_index`, use them when sufficient instead of waiting for the background refresh.\n- If the index is missing but exact or regex lookup can answer the task, use {exact}.\n- Creating, rebuilding, or dropping a persistent index requires an explicit user request or authorization; never do so silently.{recovery}"
     )
 }
 
@@ -3471,6 +3487,9 @@ mod tests {
             block.contains("use `zvec_grep__zvec_grep_callers` or `zvec_grep__zvec_grep_callees`")
         );
         assert!(block.contains("zg --auth grant"));
+        assert!(block.contains("queryImage"));
+        assert!(block.contains("all remote embedding models and endpoints"));
+        assert!(!block.contains("--embedding image=MODEL"));
         assert!(block.contains("Choose the evidence source before the retrieval mode."));
         let plain = guidance_block("", false, "");
         assert!(!plain.contains("Grok Build host notes"));

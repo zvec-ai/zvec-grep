@@ -6799,6 +6799,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-width",
+ "url",
  "zg-engine",
 ]
 
@@ -6824,6 +6825,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
+ "url",
  "uuid",
  "winapi-util",
  "windows-sys 0.61.2",
@@ -6893,6 +6895,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "image",
  "jsonc-parser",
  "liteparse",
  "llama-cpp-2",
@@ -6933,7 +6936,9 @@ dependencies = [
  "tree-sitter-ruby",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-segmentation",
  "uuid",
+ "windows-sys 0.61.2",
  "zg-engine-macros",
  "zg-host-native",
  "zg-llama-native",
@@ -6979,8 +6984,14 @@ dependencies = [
 name = "zg-llama-native"
 version = "0.3.1"
 dependencies = [
+ "cc",
+ "flate2",
  "libloading 0.8.9",
+ "llama-cpp-2",
  "llama-cpp-sys-2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
 ]
 

@@ -35,8 +35,10 @@ dimensions by page without exposing internal block identifiers.
 
 PP-S loading or inference failures and page-rendering failures warn and fall
 back to native text. Invalid predictions are discarded before text filtering.
-PDFium is still required for native parsing. A file commits its complete
-extraction or fails; other files continue indexing.
+PDFium is still required for native parsing. If it reports a required password
+or an unsupported security handler, indexing skips the PDF and reports its
+path and reason. The skip does not block index readiness. Other parsing errors
+still fail the file, and indexing continues with the remaining files.
 
 See [native builds](../../../../../../docs/development/building.md#native-runtime-downloads-and-overrides)
 for PDFium preparation and [validation](../../../../../../docs/development/validation.md)

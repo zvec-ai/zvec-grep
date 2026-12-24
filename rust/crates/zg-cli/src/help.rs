@@ -54,10 +54,12 @@ fn main_help() -> String {
 
 const MAIN_HELP_BODY: &str = r#"Usage:
   zg <query> [options]
+  zg --input <path> [options]
   zg --<management-command> [options]
 
 Search:
   <query>        Search indexed context (no command prefix)
+  --input        Search with an image file
   --rg           Run embedded ripgrep on working files or a Git revision
 
 Relationships:
@@ -97,7 +99,7 @@ Examples:
 Environment:
   ZVEC_GREP_HOME        Runtime and daemon state directory; Workspace indexes default to <root>/.zvec-grep unless --index-dir is set
   ZVEC_GREP_MODE        Default client mode: direct, server, or auto
-  ZVEC_GREP_EMBEDDING   Default model for new indexes and auth grant
+  ZVEC_GREP_EMBEDDING   Default model for new indexes
   ZVEC_GREP_API_KEY     Embedding provider credential fallback
   ZVEC_GREP_SERVER_URL  MCP server URL used by CLI clients
 
@@ -146,6 +148,7 @@ A query does not refresh or build the index.";
 const SEARCH_HELP: &str = r#"Usage:
   zg <query> [options]
   zg --hybrid <query> --fts <query> --vector <query> [--fuse]
+  zg --input <path> [--kind image]
   zg --rg [rg-options] <pattern> [path...]
   zg --rg --rev <rev> [rg-options] <pattern> [path...]
   zg --rg --files [discovery-options] [path...]
@@ -155,6 +158,7 @@ Search routes:
   --hybrid <query>                  Add an explicit hybrid query
   --fts <query>                     Add an exact/lexical query
   --vector <query>                  Add a semantic/vector query
+  --input <path>                    Use a PNG, JPEG or static WebP image as the vector query
   --fuse                            Fuse all query groups into one ranked list
   --rg                              Run embedded ripgrep locally
 
@@ -167,6 +171,13 @@ Positional arguments are joined with spaces, even if separately quoted:
 The warning is written to stderr when multiple nonempty positional arguments
 include one with internal whitespace. Shell quote characters are not available.
 --hybrid, --fts, and --vector remain separate, repeatable queries.
+For example, zg --vector "a red bicycle" --kind image searches indexed images
+by description. zg --input bicycle.jpg --kind image searches by visual similarity.
+Use --input on its own with optional result filters. A bare bicycle.jpg keeps
+the usual path lookup behavior.
+Without --kind, searches target every enabled collection that accepts the input.
+Images use vector search only. Results from the same model share a ranking.
+Different models have separate rankings and each gets its own --limit.
 The --rg route keeps its pattern and path arguments separate.
 An ordinary single path-shaped query such as auth.ts first matches current file
 names without reading contents. If no name matches, current source is searched
@@ -192,7 +203,9 @@ Result options:
 
 Preview modes: none keeps one source line; short uses compact bounded source;
 full shows each complete indexed entity; detail adds metadata, outlines, and file grouping.
-Full previews do not expand beyond the matched entity. TTY affects only color.
+Full previews do not expand beyond the matched entity.
+Image hits show one ranked path per line by default. Supported terminals make
+the path clickable. Use --preview detail for image format and byte count.
 Multi-query results start each nonempty group with its original query and position.
 Plain output uses -- query i/n: text --; colored output adds a dim separator rule.
 Auto colors terminal output and leaves pipes plain; NO_COLOR disables auto color.
@@ -215,6 +228,7 @@ File filters:
   --iglob <glob>                    Case-insensitive path glob; repeatable
   -t, --type <format>               Include an engine format, e.g. rust or markdown
   -T, --type-not <format>           Exclude an engine format; repeatable
+  --kind <text|image>               Select a collection. Text includes code. Repeatable
   --category <category>             Include an engine category, e.g. code or document
   --category-not <category>         Exclude a file category; repeatable
   --modified-after <time>           Only files modified after a date or epoch milliseconds
@@ -296,7 +310,10 @@ are expanded before direct/server dispatch. Editing mappings does not change
 saved analysis; use --rebuild --fts-lang <name> to apply an updated preset.
 
 Embedding options:
-  --embedding <model>               Single text embedding model for this workspace
+  --embedding <model>               Default model for all supported collections
+  --embedding text=<model|default>  Override the shared text and code model
+  --embedding image=<model|default> Override the image model
+  --image[=auto|true|false]         Save the image indexing policy (bare --image means true)
   --api-key <key>                   Embedding provider API key
   --endpoint <url>                  Embedding provider endpoint
   --model-cache <path>              Local model cache directory
@@ -357,12 +374,25 @@ Scan rules:
 Type filters use the same file-name rules as indexed queries and intersect
 with path globs. Scan rules are saved; omitted options keep their saved values.
 
-Interactive remote indexing asks to allow once, allow for this workspace, or
-cancel. Non-interactive indexing requires --allow-remote or a workspace grant.
+When indexing needs to send data, choose to allow once, allow for this workspace,
+or cancel. Non-interactive uploads require --allow-remote or a workspace grant.
 
 Workspaces are identified by their root paths; different roots may share a directory name.
 
-This version indexes text only with one embedding model per workspace.
+Text and code share the text collection. Repeat --embedding to override
+either collection. Use text=default or image=default to resume inheritance.
+If you omit an override or --image, zg keeps the saved setting.
+
+New indexes use --image=auto. Images get a separate collection when the default
+model supports images (e.g. local/embeddinggemma-2 or qwen/qwen3-vl-embedding)
+or you specify an image model with --embedding image=<model>.
+Use --image to require an image-capable model. Use --image=false to skip
+workspace images and clear any saved image model override. You can still use
+--input to search text and code with a multimodal text model. To set an image
+model after disabling indexing, pass --image=auto or --image with the model.
+Adding or removing a collection requires --rebuild.
+Remote image embedding sends the image file to the provider. Configure credentials
+and endpoints per model when using two different remote models.
 For a new index, zg --index uses --embedding, then ZVEC_GREP_EMBEDDING, then
 the configured default, then a workspace recommendation: local/potion-code-16m-v2
 for code or local/bekko-256-int8 for text. Analysis uses index scan rules and
@@ -384,7 +414,7 @@ for omitted settings.
 
 Environment:
   ZVEC_GREP_MODE         Default client mode: direct, server, or auto
-  ZVEC_GREP_EMBEDDING    Default model for new indexes and auth grant
+  ZVEC_GREP_EMBEDDING    Default model for new indexes
   ZVEC_GREP_API_KEY      Embedding provider credential fallback
   ZVEC_GREP_ENDPOINT     Remote Embedding endpoint fallback
   ZVEC_GREP_MODEL_CACHE  Local embedding model cache directory
@@ -402,9 +432,12 @@ See zg --help environment for precedence and Server-mode scope.";
 const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
-Shows Coverage, Embedding, FTS, and Index dir for the nearest workspace.
-Coverage includes the file counts and any non-ready state; unavailable
-statistics are shown as Unavailable with the current state.
+Shows Coverage and Index dir for the nearest workspace.
+Text lists the embedding model and FTS settings shared by documents and code.
+Image lists its embedding model when image indexing is enabled.
+Image also shows the saved policy for --image=true or --image=false.
+Coverage includes file counts and any non-ready state. Missing statistics
+appear as Unavailable with the current state.
 
 --check-ready preserves the normal output and exits non-zero unless the
 Workspace index is ready.
@@ -428,8 +461,10 @@ Model options:
 
 Remote models support --endpoint; local models support --device. At least one
 model option is required. --default may be used alone or with a runtime option.
-Each workspace uses one model for text content. Existing indexes continue to
-use their stored model.
+The default model applies to text and code, and to images if supported
+unless you disable image indexing with zg --index --image=false.
+Override individual collections with zg --index --embedding text=<model>
+or --embedding image=<model>. Use default as the value to resume inheritance.
 
 FTS options:
   --fts-lang <name>                  Built-in language or user-defined preset; list with fts langs
@@ -455,39 +490,25 @@ effect on the next explicit --fts-lang selection; saved defaults stay unchanged.
 Other global settings are stored in ~/.zvec-grep/config.json.";
 
 const AUTH_HELP: &str = r"Usage:
-  zg --auth grant [root] --capability embedding --scope workspace [--embedding <model>]
+  zg --auth grant [root] --capability embedding --scope workspace
   zg --auth status [root]
   zg --auth revoke [root]
 
-Manage the Remote Embedding grant stored in the Workspace index directory
-(authorization.json, under .zvec-grep by default). Workspace grants are shared
-by zg CLI and zg MCP.
+A workspace grant lets all remote embedding models and endpoints receive
+queries, text, code and images, including future watcher updates. This
+also applies after changing models or endpoints. Granting sends no data.
+Use zg --auth revoke to withdraw permission.
 
---embedding selects the Remote Embedding model to authorize; it does not run
-embedding. If omitted, auth grant uses the existing Workspace index model, then
-ZVEC_GREP_EMBEDDING.
+CLI, Server and MCP share authorization.json in the workspace index directory
+(.zvec-grep by default). A grant applies to the current username and canonical
+workspace root, including on other machines with a matching path and username.
+Moving the workspace or changing users requires a new grant.
 
---endpoint selects the exact provider URL to authorize; otherwise the stored
-index endpoint, ZVEC_GREP_ENDPOINT, or provider default is used. Grants bind the
-canonical source root, username, model, and endpoint. Moving the source or changing
-the username requires authorization again. A matching path and username can reuse
-the grant on another machine. Granting sends no remote data.
+Use --allow-remote on zg <query> or zg --index to authorize only that command.
+API credentials configure a provider but do not grant permission.
 
 Output:
-  --color <auto|always|never>       Color output (default: auto)
-
-Scopes used during operations:
-  once                              Current CLI command or Agent tool call only
-  workspace                         Persisted in this Workspace
-
-Use --allow-remote on zg <query> or zg --index to authorize Remote Embedding for
-that command only. This authorization is not persisted. API credentials
-configure a provider but do not grant permission.
-
-Environment used by auth grant:
-  ZVEC_GREP_EMBEDDING               Default model for new indexes and auth grant
-  ZVEC_GREP_API_KEY                 Embedding provider credential fallback
-  ZVEC_GREP_ENDPOINT                Remote Embedding endpoint fallback";
+  --color <auto|always|never>       Color output (default: auto)";
 
 const SERVER_HELP: &str = r"Usage:
   zg --server --stdio [--token-file <path>] [--mcp-toolset <agent|full>]
@@ -518,11 +539,11 @@ Environment:
 See zg --help environment for daemon startup scope.";
 
 const INSTALL_HELP: &str = r"Usage:
-  zg --install [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|all|auto] [--mcp-transport stdio|http] [--mcp-toolset agent|full] [--yes] [--force]
+  zg --install [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|kiro|all|auto] [--mcp-transport stdio|http] [--mcp-toolset agent|full] [--yes] [--force]
   zg --install --upgrade-installed [--dry-run]
 
 Options:
-  --target <agent>                  codex, claude, qwen, qoder, opencode, cursor, copilot, vscode, grok, pi, antigravity, auto, or all; repeatable
+  --target <agent>                  codex, claude, qwen, qoder, opencode, cursor, copilot, vscode, grok, pi, antigravity, kiro, auto, or all; repeatable
   --mcp-transport <stdio|http>      MCP connection mode (default: stdio)
   --mcp-toolset <agent|full>        Daemon MCP toolset (default: agent)
   --mcp-tool-timeout <seconds>      MCP tool timeout where supported (default: 600)
@@ -557,13 +578,17 @@ The antigravity target (alias: agy) configures CLI and IDE integrations in
 ~/.gemini/config/mcp_config.json. Check the result with agy mcp list.
 For authenticated HTTP, configure the header in Antigravity. Its global MCP
 config does not expand --mcp-token-env from the process environment.
+The kiro target (also kiro-cli or kiro-ide) configures Kiro CLI and IDE in
+~/.kiro/settings/mcp.json and ~/.kiro/steering/zvec-grep.md. Set KIRO_HOME
+to an absolute profile directory for a separate CLI profile. Use HTTPS for
+remote servers. The IDE may ask you to approve the token environment variable.
 
 Interactive setup detects supported agents, configures stdio by default, and
 starts the shared daemon. In stdio mode an agent reconnect also starts the
 daemon automatically after a reboot. HTTP users manage later daemon restarts.
 Codex, Claude Code, Qwen Code, Qoder CLI, OpenCode, Copilot, VS Code,
-Grok Build, Pi, and Antigravity receive managed guidance. Qoder IDE has no supported global Rules
-file, so only its MCP configuration is managed.
+Grok Build, Pi, Antigravity, and Kiro receive managed guidance. Qoder IDE has
+no supported global Rules file, so only its MCP configuration is managed.
 Codex and Claude Code receive local tool pre-approval. Grok Build receives
 pre-approval through its permission rules unless the configuration already
 defines a [permission] table. Remote Embedding
@@ -572,9 +597,11 @@ use. Restart the agent or open a new session after installation. This does not
 install the npm package.";
 
 const UNINSTALL_HELP: &str = r"Usage:
-  zg --uninstall [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|all|auto] [--yes]
+  zg --uninstall [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|kiro|all|auto] [--yes]
 
 Use --target agy as a shorthand for --target antigravity.
+Use --target kiro to remove the managed MCP entry and steering block from
+the same KIRO_HOME profile used for installation (default ~/.kiro).
 
 Removes zvec-grep-managed MCP configuration, agent-specific approval, and
 guidance. The qoder target removes the managed Qoder CLI and IDE integration
@@ -605,32 +632,36 @@ const VERSION_HELP: &str = r"Usage:
 const MODELS_HELP: &str = r"Usage:
   zg --help models
 
-Supported text embedding models (one per workspace):
+Supported embedding models:
   MODEL                               RUNTIME  INPUT       DIMS  TOKENS  BACKEND
   ----------------------------------  -------  ----------  ----  ------  ---------------
   local/all-minilm-l6-v2              local    text         384     256  transformers
   local/bekko-256-int8                local    text         256   32768  bekko
   local/bge-small-en-v1.5             local    text         384     512  transformers
-  local/embeddinggemma-2              local    text         768    8192  llama-cpp
+  local/embeddinggemma-2              local    text,image   768    8192  llama-cpp
   local/embeddinggemma-300m           local    text         768    2048  llama-cpp
   local/gte-modernbert-base           local    text         768    8192  transformers
-  local/jina-embeddings-v2-base-code  local    text         768    8192  transformers
+  local/jina-embeddings-v2-base-code  local    text         768    2048  transformers
   local/multilingual-e5-small         local    text         384     512  transformers
   local/nomic-embed-text-v1.5         local    text         768    8192  transformers
   local/potion-code-16m-v2            local    text         256    1024  model2vec
   local/potion-multilingual-128m      local    text         256    1024  model2vec
   local/potion-retrieval-32m          local    text         512    1024  model2vec
   local/qwen3-embedding-0.6b          local    text        1024    8192  llama-cpp
-  qwen/qwen3-vl-embedding             remote   text        2560   32000  qwen
+  qwen/qwen3-vl-embedding             remote   text,image  2560   32000  qwen
   qwen/qwen3.7-text-embedding         remote   text        1024  128000  qwen
   qwen/qwen3.7-text-embedding-flash   remote   text        1024  128000  qwen
   qwen/text-embedding-v4              remote   text        1024    8192  qwen
 
-Local models are downloaded to the model cache on first use. Remote models
-require provider credentials plus --allow-remote or a Workspace authorization.
-This version uses text input only, including for models with image capabilities.
+Local models are downloaded to the model cache on first use.
+Use --embedding local/embeddinggemma-2 for text, code and images, or
+--embedding image=local/embeddinggemma-2 to set just the image model.
+Add --image=false to a multimodal default to index only text and code.
+The first image input downloads about 555 MB of additional vision weights.
+Remote models require provider credentials and either --allow-remote or
+workspace authorization.
 
-Existing indexes keep their stored model. See zg --help environment for
+Existing indexes keep their stored models. See zg --help environment for
 new-index model selection and runtime precedence.";
 
 const FILE_TYPES_HELP: &str = r"Usage:
@@ -689,7 +720,13 @@ Documents and data:
   Markdown and PDF preserve heading structure; other formats use text chunks.
   PDF results include physical page numbers. Scanned pages require a text layer.
 
-Images and other non-text content are not indexed in this version.
+Images (with an image-capable model):
+  TYPE   FILES
+  -----  -------------------------
+  jpeg   .jpg, .jpeg, .jpe, .jfif
+  png    .png
+  webp   .webp (static)
+  Each image is indexed as one vector. Use --input <path> to query with an image.
 
 Other text:
   Unknown non-binary extensions and extensionless files use text chunks.
@@ -702,7 +739,7 @@ Skipped binary types:
   Documents  .doc, .docx, .ppt, .pptx, .xls, .xlsx
   Media      .mp3, .mp4, .mov, .avi, .mkv
   Databases  .db, .sqlite
-  Files detected as binary by content are also skipped.
+  Binary content in a text or code file is also skipped.
 
 Indexing rules:
   Default size limits:
@@ -712,7 +749,8 @@ Indexing rules:
   Text   256 MiB
   Data   16 MiB
   Image  10 MiB
-  Empty files are skipped. Use --max-filesize to override the size limit.
+  Empty files are skipped. Use --max-filesize to override the scan size limit.
+  Image inputs are limited to 10 MiB encoded and 40 million pixels.
   Common dependencies, build output, generated files, and lock files are
   ignored by default. .git and .zvec-grep are always skipped.";
 
@@ -728,7 +766,7 @@ Client and Server:
   ZVEC_GREP_MCP_TOOLSET        Server MCP surface: agent or full
 
 Embedding:
-  ZVEC_GREP_EMBEDDING    Default model for new indexes and auth grant
+  ZVEC_GREP_EMBEDDING    Default model for new indexes
   ZVEC_GREP_API_KEY      Embedding provider credential fallback
   ZVEC_GREP_ENDPOINT     Remote Embedding endpoint fallback
   ZVEC_GREP_MODEL_CACHE  Local embedding model cache directory
@@ -767,6 +805,7 @@ Agent integration paths:
   CODEX_HOME            Codex configuration directory used by zg --install
   CLAUDE_CONFIG_DIR     Claude configuration directory used by zg --install
   GROK_HOME             Grok Build configuration directory used by zg --install
+  KIRO_HOME             Global MCP and steering directory for Kiro CLI profiles
   PI_CODING_AGENT_DIR   Pi agent directory used by zg --install/--uninstall
   QWEN_HOME             Qwen Code configuration directory used by zg --install
   QODER_CONFIG_DIR      Qoder CLI configuration directory used by zg --install

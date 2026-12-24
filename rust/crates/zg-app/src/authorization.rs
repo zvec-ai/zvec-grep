@@ -1,6 +1,8 @@
 /// Converts every route to FTS and prevents any refresh from sending file data.
 pub fn use_fts_only(request: &mut zg_engine::api::context::ContextOptions) {
-    use zg_engine::api::context::options::{ContextRoute, ContextRouteMode, RefreshPolicy};
+    use zg_engine::api::context::options::{
+        CollectionKind, ContextRoute, ContextRouteMode, RefreshPolicy,
+    };
     let queries = request
         .query
         .take()
@@ -13,6 +15,9 @@ pub fn use_fts_only(request: &mut zg_engine::api::context::ContextOptions) {
     for route in &mut request.routes {
         route.mode = ContextRouteMode::Fts;
     }
+    request
+        .target_kinds
+        .retain(|kind| *kind != CollectionKind::Image);
     request.refresh = Some(RefreshPolicy::Off);
     request.auto_update = false;
     request.allow_remote = false;
@@ -26,10 +31,11 @@ mod tests {
     fn fts_fallback_preserves_queries_and_filters_and_disables_refresh() {
         use zg_engine::api::context::{
             ContextOptions,
-            options::{ContextRoute, ContextRouteMode, RefreshPolicy},
+            options::{CollectionKind, ContextRoute, ContextRouteMode, RefreshPolicy},
         };
         let mut request = ContextOptions {
             query: Some("primary".into()),
+            target_kinds: vec![CollectionKind::Image, CollectionKind::Text],
             queries: vec!["second".into()],
             routes: vec![ContextRoute {
                 mode: ContextRouteMode::Vector,
@@ -44,7 +50,9 @@ mod tests {
             refresh: Some(RefreshPolicy::Wait),
             ..ContextOptions::default()
         };
+        assert!(request.can_use_fts_only());
         use_fts_only(&mut request);
+        assert_eq!(request.target_kinds, [CollectionKind::Text]);
         assert!(request.query.is_none() && request.queries.is_empty());
         assert_eq!(
             request

@@ -300,7 +300,7 @@ async fn relationship_queries_never_borrow_unpublished_generations() {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: storage_home,
-            embeddings: vec![schema()],
+            indexes: vec![crate::domain::ContentIndex::text(schema())],
         })
         .expect("unpublished storage");
         let writer = indexing.writers.register(
@@ -388,6 +388,7 @@ async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
                 BTreeMap::new(),
                 schema(),
                 false,
+                crate::domain::ImageIndexing::Auto,
             )
             .expect("graph-disabled descriptor"),
         )),

@@ -144,18 +144,17 @@ impl PdfSourceMap {
             ));
         }
         let mut blocks = self
-            .parts
+            .parts_in(range.clone())
             .iter()
-            .filter(|part| part.range.start < range.end && range.start < part.range.end)
             .map(|part| &part.block)
             .collect::<Vec<_>>();
         if blocks.is_empty() {
+            let next = self
+                .parts
+                .partition_point(|part| part.range.start <= range.start);
             blocks.extend(
                 self.parts
-                    .iter()
-                    .rev()
-                    .find(|part| part.range.start <= range.start)
-                    .or_else(|| self.parts.first())
+                    .get(next.saturating_sub(1))
                     .map(|part| &part.block),
             );
         }
@@ -227,6 +226,18 @@ impl PdfSourceMap {
             ));
         }
         Ok(())
+    }
+
+    /// Ordered parts of a validated map that intersect the selection.
+    pub(crate) fn parts_in(&self, range: Range<usize>) -> &[PdfSourcePart] {
+        if range.is_empty() {
+            return &[];
+        }
+        let first = self
+            .parts
+            .partition_point(|part| part.range.end <= range.start);
+        let rest = &self.parts[first..];
+        &rest[..rest.partition_point(|part| part.range.start < range.end)]
     }
 }
 

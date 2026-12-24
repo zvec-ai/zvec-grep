@@ -6,6 +6,7 @@ use tempfile::TempDir;
 fn zg() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zg"));
     command
+        .env_remove("KIRO_HOME")
         .env("ZVEC_GREP_INSTALL_SKIP_SERVER", "1")
         .env("NO_COLOR", "1");
     command
@@ -24,6 +25,256 @@ fn run_ok(command: &mut Command) -> String {
 
 fn json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).expect("read JSON")).expect("valid JSON")
+}
+
+fn kiro_command(home: &Path, action: &str, target: &str) -> Command {
+    let mut command = zg();
+    command
+        .args([action, "--target", target, "--yes"])
+        .current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("ZVEC_GREP_HOME", home.join("runtime"))
+        .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9912/mcp");
+    command
+}
+
+#[test]
+fn kiro_manages_one_server_and_steering_block_across_aliases() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".kiro/settings/mcp.json");
+    let guidance = home.join(".kiro/steering/zvec-grep.md");
+    let original = json!({"mcpServers":{"other":{"command":"other"}},"custom":true});
+    fs::create_dir_all(config.parent().expect("parent")).expect("settings");
+    fs::create_dir_all(guidance.parent().expect("parent")).expect("steering");
+    fs::write(&config, original.to_string()).expect("config");
+    let rules = "---\ninclusion: always\n---\n# Local rules  \r\n";
+    fs::write(&guidance, rules).expect("user rules");
+
+    for target in ["kiro", "kiro-ide", "kiro-cli", "12"] {
+        let output =
+            run_ok(kiro_command(home, "--install", target).args(["--mcp-toolset", "full"]));
+        assert!(output.contains("✓ Kiro"));
+        assert_eq!(
+            json(&config)["mcpServers"]["zvec_grep"],
+            json!({"command":"zg","args":["--server","--stdio","--mcp-toolset","full"],
+                   "requestTimeout":600_000,"x-zvec-grep-managed":true})
+        );
+    }
+    let installed = fs::read_to_string(&guidance).expect("installed rules");
+    assert!(installed.starts_with(rules));
+    assert_eq!(installed.matches("## zvec-grep\n").count(), 1);
+    assert!(installed.contains("mcp_zvec_grep_zvec_grep_search"));
+    for _ in 0..2 {
+        run_ok(&mut kiro_command(home, "--uninstall", "kiro"));
+        assert_eq!(json(&config), original);
+        assert_eq!(fs::read_to_string(&guidance).expect("rules"), rules);
+    }
+}
+
+#[test]
+fn kiro_scopes_authentication_and_tool_approvals_to_the_endpoint() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let profile = home.join("work profile");
+    let config = profile.join("settings/mcp.json");
+    let command = |action| {
+        let mut command = kiro_command(home, action, "kiro");
+        command.env("KIRO_HOME", &profile);
+        command
+    };
+    let mut http = command("--install");
+    http.args(["--mcp-transport", "http", "--mcp-tool-timeout", "61"]);
+    run_ok(&mut http);
+    assert!(!home.join(".kiro").exists());
+    let mut custom = json(&config);
+    let server = &mut custom["mcpServers"]["zvec_grep"];
+    assert_eq!(server["url"], "http://127.0.0.1:9912/mcp");
+    assert_eq!(server["requestTimeout"], 61_000);
+    assert!(server.get("command").is_none());
+    server["headers"] = json!({"authorization":"old","X-Project":"one"});
+    server["env"] = json!({"PROJECT":"one"});
+    server["oauth"] = json!({"clientId":"project-one"});
+    server["oauthScopes"] = json!(["read"]);
+    server["disabled"] = json!(true);
+    server["autoApprove"] = json!(["zvec_grep_search"]);
+    fs::write(&config, custom.to_string()).expect("custom settings");
+    run_ok(&mut http);
+    assert_eq!(json(&config), custom);
+    run_ok(
+        http.args(["--mcp-token-env", "TEST_TOKEN"])
+            .env("TEST_TOKEN", "never-write-this"),
+    );
+    let rotated = &json(&config)["mcpServers"]["zvec_grep"];
+    assert_eq!(rotated["env"], json!({"PROJECT":"one"}));
+    assert_eq!(rotated["autoApprove"], json!(["zvec_grep_search"]));
+    assert!(rotated.get("oauth").is_none());
+    assert!(rotated.get("oauthScopes").is_none());
+    assert_eq!(
+        rotated["headers"],
+        json!({"Authorization":"Bearer ${TEST_TOKEN}","X-Project":"one"})
+    );
+    fs::write(&config, custom.to_string()).expect("restore original authentication");
+    run_ok(
+        command("--install")
+            .args(["--mcp-transport", "http"])
+            .env("ZVEC_GREP_SERVER_URL", "https://example.test/mcp"),
+    );
+    let remote = &json(&config)["mcpServers"]["zvec_grep"];
+    assert_eq!(remote["url"], "https://example.test/mcp");
+    let endpoint_fields = ["headers", "env", "oauth", "oauthScopes", "autoApprove"];
+    for field in endpoint_fields {
+        assert!(remote.get(field).is_none(), "{field}");
+    }
+    fs::write(&config, custom.to_string()).expect("restore original authentication");
+    run_ok(&mut command("--install"));
+    let local = &json(&config)["mcpServers"]["zvec_grep"];
+    assert_eq!(local["args"], json!(["--server", "--stdio"]));
+    assert_eq!(local["disabled"], true);
+    assert!(local.get("url").is_none());
+    for field in endpoint_fields {
+        assert!(local.get(field).is_none(), "{field}");
+    }
+    run_ok(&mut command("--uninstall"));
+    assert!(json(&config).get("mcpServers").is_none());
+    assert!(!profile.join("steering/zvec-grep.md").exists());
+}
+
+#[test]
+fn kiro_does_not_transfer_wildcard_approvals_to_a_new_server() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".kiro/settings/mcp.json");
+    let mut install = kiro_command(home, "--install", "kiro");
+    run_ok(&mut install);
+
+    for url in ["https://one.test/mcp", "https://two.test/mcp"] {
+        let mut settings = json(&config);
+        let server = &mut settings["mcpServers"]["zvec_grep"];
+        server["autoApprove"] = json!(["*"]);
+        server["disabledTools"] = json!(["other_tool"]);
+        fs::write(&config, settings.to_string()).expect("tool settings");
+        run_ok(&mut install);
+        assert_eq!(json(&config), settings);
+
+        install = kiro_command(home, "--install", "kiro");
+        install
+            .args(["--mcp-transport", "http"])
+            .env("ZVEC_GREP_SERVER_URL", url);
+        run_ok(&mut install);
+        let updated = &json(&config)["mcpServers"]["zvec_grep"];
+        assert_eq!(updated["url"], url);
+        assert!(updated.get("autoApprove").is_none());
+        assert_eq!(updated["disabledTools"], json!(["other_tool"]));
+    }
+}
+
+#[test]
+fn kiro_rejects_invalid_remote_endpoints_before_configuring_the_profile() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    for endpoint in [
+        "invalid",
+        "http://example.test/mcp",
+        "https://user:password@example.test/mcp",
+    ] {
+        let output = kiro_command(home, "--install", "cursor,kiro")
+            .env("CURSOR_CONFIG_DIR", home.join(".cursor"))
+            .args(["--mcp-transport", "http"])
+            .env("ZVEC_GREP_SERVER_URL", endpoint)
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("HTTPS"));
+        assert!(!home.join(".cursor").exists());
+        assert!(!home.join(".kiro").exists());
+    }
+}
+
+#[test]
+fn invalid_kiro_config_leaves_other_targets_and_user_guidance_untouched() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let invalid = home.join(".kiro/settings/mcp.json");
+    let config = home.join(".gemini/config/mcp_config.json");
+    let rules = home.join(".gemini/AGENTS.md");
+    fs::create_dir_all(invalid.parent().expect("parent")).expect("settings");
+    fs::write(&invalid, "{invalid").expect("broken config");
+    fs::create_dir_all(rules.parent().expect("parent")).expect("rules directory");
+    fs::write(&rules, b"User instructions  \r\n").expect("user rules");
+
+    for action in ["--install", "--uninstall"] {
+        if action == "--uninstall" {
+            run_ok(&mut kiro_command(home, "--install", "agy"));
+        }
+        let original = fs::read(&rules).expect("original rules");
+        let previous = fs::read(&config).ok();
+        let output = kiro_command(home, action, "agy,kiro")
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("mcp.json"));
+        assert_eq!(fs::read(&rules).expect("unchanged rules"), original);
+        assert_eq!(fs::read(&config).ok(), previous);
+        assert!(!home.join(".kiro/steering").exists());
+    }
+}
+
+#[test]
+fn kiro_rejects_a_conflicting_tool_namespace_even_with_force() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".kiro/settings/mcp.json");
+    let original = r#"{"mcpServers":{"zvec-grep":{"command":"zg","args":["--server","--stdio"]}}}"#;
+    fs::create_dir_all(config.parent().expect("parent")).expect("settings");
+    fs::write(&config, original).expect("config");
+    let output = kiro_command(home, "--install", "kiro")
+        .arg("--force")
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("zvec-grep"));
+    assert_eq!(fs::read_to_string(&config).expect("config"), original);
+    assert!(!home.join(".kiro/steering").exists());
+}
+
+#[test]
+fn kiro_rejects_ambiguous_edits_and_respects_unmanaged_entries() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path();
+    let config = home.join(".kiro/settings/mcp.json");
+    let guidance = home.join(".kiro/steering/zvec-grep.md");
+    fs::create_dir_all(config.parent().expect("parent")).expect("settings");
+    let foreign = r#"{"mcpServers":{"zvec_grep":{"command":"zg","args":["--server","--stdio"]}}}"#;
+    fs::write(&config, foreign).expect("unmanaged server");
+    let output = kiro_command(home, "--install", "kiro")
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--force"));
+    run_ok(&mut kiro_command(home, "--uninstall", "kiro"));
+    assert_eq!(fs::read_to_string(&config).expect("config"), foreign);
+    assert!(!guidance.exists());
+    run_ok(kiro_command(home, "--install", "kiro").arg("--force"));
+    let rules = fs::read(&guidance).expect("rules");
+    for source in [
+        "{invalid",
+        r#"{"mcpServers":[]}"#,
+        r#"{"mcpServers":{},"mcpServers":{}}"#,
+        r#"{"mcpServers":{"zvec_grep":{},"zvec_grep":{"x-zvec-grep-managed":true}}}"#,
+    ] {
+        fs::write(&config, source).expect("invalid config");
+        for action in ["--install", "--uninstall"] {
+            let mut command = kiro_command(home, action, "kiro");
+            if action == "--install" {
+                command.arg("--force");
+            }
+            assert!(!command.output().expect("run").status.success());
+            assert_eq!(fs::read_to_string(&config).expect("config"), source);
+            assert_eq!(fs::read(&guidance).expect("rules"), rules);
+        }
+    }
 }
 
 #[test]
@@ -209,8 +460,13 @@ fn antigravity_rejects_ambiguous_config_edits_without_changing_either_file() {
 }
 
 #[test]
-fn antigravity_detects_each_ide_launcher_before_config_exists() {
-    for name in ["agy-ide", "antigravity-ide"] {
+fn auto_detects_cli_and_ide_launchers_before_config_exists() {
+    for (name, relative_path) in [
+        ("agy-ide", ".gemini/config/mcp_config.json"),
+        ("antigravity-ide", ".gemini/config/mcp_config.json"),
+        ("kiro", ".kiro/settings/mcp.json"),
+        ("kiro-cli", ".kiro/settings/mcp.json"),
+    ] {
         let temporary = TempDir::new().expect("tempdir");
         let home = temporary.path();
         let bin = home.join("bin");
@@ -222,7 +478,7 @@ fn antigravity_detects_each_ide_launcher_before_config_exists() {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("permissions");
         }
-        let config = home.join(".gemini/config/mcp_config.json");
+        let config = home.join(relative_path);
         assert!(!config.exists());
         run_ok(
             zg().args(["--install", "--yes"])

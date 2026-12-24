@@ -58,21 +58,7 @@ impl EngineService {
     pub(crate) async fn context(
         &self,
         options: ContextOptions,
-    ) -> Result<ContextResult, EngineError> {
-        self.context_with_refresh(options, false).await
-    }
-
-    pub(crate) async fn context_after_refresh(
-        &self,
-        options: ContextOptions,
-    ) -> Result<ContextResult, EngineError> {
-        self.context_with_refresh(options, true).await
-    }
-
-    async fn context_with_refresh(
-        &self,
-        options: ContextOptions,
-        refresh_completed: bool,
+        prepared: Option<indexed_search::context::NormalizedContextRequest>,
     ) -> Result<ContextResult, EngineError> {
         self.ensure_open()?;
         options.validate_file_selection()?;
@@ -85,7 +71,7 @@ impl EngineService {
                 &self.models,
                 &options,
                 cache.as_ref(),
-                refresh_completed,
+                prepared,
             )
             .await
         }

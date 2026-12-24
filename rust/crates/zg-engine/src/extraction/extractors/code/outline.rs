@@ -16,9 +16,9 @@ const MAX_LINE_CHARS: usize = 180;
 const MAX_OUTLINE_CHARS: usize = 3_600;
 const PHP_OPEN_TAG: &str = "<?php ";
 
-pub(crate) fn code_outline(
+pub(crate) fn code_outline<I>(
     path: &Path,
-    content: &Content,
+    content: &Content<I>,
     metadata: Option<&EntityMetadata>,
 ) -> Option<String> {
     let Some(EntityMetadata::Code(metadata)) = metadata else {
@@ -435,6 +435,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    type Content = crate::domain::Content;
     use crate::domain::CodeMetadata;
 
     fn metadata(kind: SymbolType, name: &str) -> EntityMetadata {
