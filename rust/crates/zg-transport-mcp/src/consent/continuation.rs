@@ -43,11 +43,11 @@ impl ContinuationState {
         let parse_error =
             |error: serde_json::Error| rmcp::ErrorData::invalid_params(error.to_string(), None);
         let mapping_error = |message| rmcp::ErrorData::invalid_params(message, None);
-        let (targets, allow_fts) = match request.name.as_ref() {
+        let (targets, allow_fts, image) = match request.name.as_ref() {
             "zvec_grep_search" => {
                 let input: crate::SearchInput =
                     serde_json::from_value(arguments.clone()).map_err(parse_error)?;
-                let file_query = matches!(input.query_image, Some(crate::QueryImage::Path { .. }));
+                let image_path = input.relative_query_image_path();
                 let options = input
                     .into_provider_request(provider.supports_background_indexing())
                     .await
@@ -57,10 +57,11 @@ impl ContinuationState {
                     Err(error) => return Ok(Some(crate::error_result(&error).into())),
                 };
                 let allow_fts = options.can_use_fts_only();
-                if file_query {
+                let image = super::image_disclosure(&targets, &options, image_path.as_deref());
+                if image_path.is_some() {
                     bind_image_snapshot(&mut arguments, options, context);
                 }
-                (targets, allow_fts)
+                (targets, allow_fts, image)
             }
             "zvec_grep_index" => {
                 let input: crate::IndexInput =
@@ -75,6 +76,7 @@ impl ContinuationState {
                         .map(super::index_disclosure)
                         .collect(),
                         false,
+                        String::new(),
                     ),
                     crate::IndexToolRequest::Drop(_) if !continuation => return Ok(None),
                     crate::IndexToolRequest::Drop(_) => return Err(invalid()),
@@ -118,7 +120,7 @@ impl ContinuationState {
             return Ok(None);
         }
         let state = issue(&mut pending, now + ttl, binding)?;
-        prompt(&targets, allow_fts, state).map(Some)
+        prompt(&targets, allow_fts, &image, state).map(Some)
     }
 }
 
@@ -199,6 +201,7 @@ fn response_decision(
 fn prompt(
     targets: &[authorization::QueryAuthorization],
     allow_fts: bool,
+    image: &str,
     state: String,
 ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
     use rmcp::model::InputRequiredResult;
@@ -224,7 +227,7 @@ fn prompt(
     let requests = serde_json::from_value(json!({"remote_embedding_authorization": {
             "method": "elicitation/create", "params": {
                 "mode": "form",
-                "message": format!("Allow remote embedding? {} Allow once covers only the requests below. Do not enter credentials.\n{}", super::WORKSPACE_SCOPE, serde_json::to_string(&display_targets).map_err(parse_error)?),
+                "message": format!("Allow remote embedding? {image}{} Allow once covers only the requests below. Do not enter credentials.\n{}", super::WORKSPACE_SCOPE, serde_json::to_string(&display_targets).map_err(parse_error)?),
                 "requestedSchema": {"type": "object", "properties": {"decision": {
                     "type": "string", "title": "Remote Embedding permission", "oneOf": choices, "default": "cancel"
                 }}, "required": ["decision"]}
@@ -239,11 +242,16 @@ mod tests {
     use rmcp::{ServerHandler, ServiceExt, model::*};
     use std::sync::Arc;
 
-    fn disclosed_targets(required: &InputRequiredResult) -> serde_json::Value {
+    fn consent_message(required: &InputRequiredResult) -> String {
         let wire = serde_json::to_value(required).expect("input-required response");
-        let message = wire["inputRequests"]["remote_embedding_authorization"]["params"]["message"]
+        wire["inputRequests"]["remote_embedding_authorization"]["params"]["message"]
             .as_str()
-            .expect("consent message");
+            .expect("consent message")
+            .to_owned()
+    }
+
+    fn disclosed_targets(required: &InputRequiredResult) -> serde_json::Value {
+        let message = consent_message(required);
         assert!(message.contains("any remote embedding model at any endpoint"));
         assert!(message.contains("future watcher updates"));
         let (_, targets) = message.split_once('\n').expect("disclosed targets");
@@ -286,11 +294,28 @@ mod tests {
                     workspace_content: true,
                 }];
                 let original = targets.clone();
+                let options = crate::ContextOptions {
+                    query_image: Some(crate::QueryImage::Bytes {
+                        format: crate::FileFormat::Png,
+                        data: b"secret".to_vec(),
+                    }),
+                    ..crate::ContextOptions::default()
+                };
+                let path = std::path::Path::new(".private\nphoto.png");
+                let image = super::super::image_disclosure(&targets, &options, Some(path));
                 let CallToolResponse::InputRequired(required) =
-                    prompt(&targets, allow_fts, "opaque-state".into()).expect("consent prompt")
+                    prompt(&targets, allow_fts, &image, "opaque-state".into())
+                        .expect("consent prompt")
                 else {
                     panic!("consent must require input");
                 };
+                let message = consent_message(&required);
+                if allow_fts {
+                    assert!(!message.contains(".private"));
+                } else {
+                    assert!(message.contains(r#"workspace path ".private\nphoto.png" (6 bytes)"#));
+                }
+                assert!(!message.contains("secret") && !message.contains("c2VjcmV0"));
                 let mut expected_targets = serde_json::json!([{
                     "target": {
                         "root": expected,

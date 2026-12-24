@@ -565,6 +565,7 @@ impl ZvecGrepMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let preview = input.preview;
+        let image_path = input.relative_query_image_path();
         let mut context = context;
         let mut request = match context.extensions.remove::<ImageSearch>() {
             Some(ImageSearch(options)) => options,
@@ -590,8 +591,13 @@ impl ZvecGrepMcpServer {
         {
             return Ok(reply.into());
         }
-        if let Err(error) =
-            consent::search(&mut request, &context, self.index_operations.as_ref()).await
+        if let Err(error) = consent::search(
+            &mut request,
+            image_path.as_deref(),
+            &context,
+            self.index_operations.as_ref(),
+        )
+        .await
         {
             return Ok(error_result(&error).into());
         }
@@ -1842,6 +1848,14 @@ impl DefinitionInput {
 }
 
 impl SearchInput {
+    // Preserve the requested name for consent before snapshotting replaces the path with bytes.
+    fn relative_query_image_path(&self) -> Option<PathBuf> {
+        let QueryImage::Path { path } = self.query_image.as_ref()? else {
+            return None;
+        };
+        path.strip_prefix(self.root.trim()).ok().map(Path::to_owned)
+    }
+
     fn validate_search_limits(&self) -> Result<(), String> {
         if self.embedding_concurrency == Some(0) {
             return Err("embeddingConcurrency must be greater than zero".to_owned());
@@ -3219,6 +3233,10 @@ mod tests {
             panic!("expected PNG bytes");
         };
         let inside = root.join("photo.jpg");
+        assert_eq!(
+            file(&inside).relative_query_image_path().as_deref(),
+            Some(Path::new("photo.jpg"))
+        );
         let outside = temp.path().join("other.png");
         fs::write(&inside, data).expect("inside");
         fs::write(&outside, data).expect("outside");

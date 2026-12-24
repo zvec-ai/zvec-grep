@@ -91,7 +91,7 @@ pub(crate) async fn index(
         .cloned()
         .map(index_disclosure)
         .collect::<Vec<_>>();
-    let decision = ask(&disclosures, false, context).await?;
+    let decision = ask(&disclosures, false, "", context).await?;
     if index_targets(options, &context.ct).await? != targets {
         return Err(EngineError::permission_denied(
             "Workspace authorization scope changed while awaiting consent; retry to review all destinations",
@@ -103,6 +103,7 @@ pub(crate) async fn index(
 
 pub(crate) async fn search(
     options: &mut ContextOptions,
+    image_path: Option<&std::path::Path>,
     context: &RequestContext<RoleServer>,
     provider: &dyn crate::IndexOperationProvider,
 ) -> Result<(), EngineError> {
@@ -110,7 +111,8 @@ pub(crate) async fn search(
     if targets.is_empty() {
         return Ok(());
     }
-    let decision = ask(&targets, options.can_use_fts_only(), context).await?;
+    let image = image_disclosure(&targets, options, image_path);
+    let decision = ask(&targets, options.can_use_fts_only(), &image, context).await?;
     if decision == Decision::FtsOnly {
         zg_app::use_fts_only(options);
         return Ok(());
@@ -152,6 +154,27 @@ fn apply(
     Ok(())
 }
 
+fn image_disclosure(
+    targets: &[QueryAuthorization],
+    options: &ContextOptions,
+    path: Option<&std::path::Path>,
+) -> String {
+    let Some(crate::QueryImage::Bytes { data, .. }) = &options.query_image else {
+        return String::new();
+    };
+    if !targets.iter().any(|target| target.query_image) {
+        return String::new();
+    }
+    let source = match path {
+        Some(relative) => format!(
+            "workspace path \"{}\"",
+            relative.to_string_lossy().escape_debug()
+        ),
+        None => "inline data".to_owned(),
+    };
+    format!("Query image source: {source} ({} bytes). ", data.len())
+}
+
 fn disclosure(required: &QueryAuthorization) -> String {
     let QueryAuthorization {
         target,
@@ -178,6 +201,7 @@ fn disclosure(required: &QueryAuthorization) -> String {
 async fn ask(
     targets: &[QueryAuthorization],
     allow_fts: bool,
+    image: &str,
     context: &RequestContext<RoleServer>,
 ) -> Result<Decision, EngineError> {
     if context.ct.is_cancelled() {
@@ -202,7 +226,7 @@ async fn ask(
         .is_some_and(|cap| cap.form.is_some() || cap.url.is_none());
     if !supported {
         return Err(EngineError::permission_denied(format!(
-            "{scope} {}",
+            "{image}{scope} {}",
             unsupported_elicitation_message(&targets[0].target, allow_fts)?
         )));
     }
@@ -222,7 +246,7 @@ async fn ask(
         }}, "required": ["choice"]
     });
     let message = format!(
-        "Allow remote embedding?\n{scope}\n{WORKSPACE_SCOPE} Do not enter credentials in this form."
+        "Allow remote embedding?\n{image}{scope}\n{WORKSPACE_SCOPE} Do not enter credentials in this form."
     );
     let result = elicit_form(message, requested_schema, context).await?;
     decision(&result, allow_fts)
@@ -381,7 +405,17 @@ mod tests {
             vision.target.endpoint_host = "vision.example.test".into();
             vision.target.images = true;
             vision.workspace_images = true;
-            Ok(match ask(&[disclosure, vision], true, &context).await {
+            vision.query_image = true;
+            let targets = [disclosure, vision];
+            let options = ContextOptions {
+                query_image: Some(crate::QueryImage::Bytes {
+                    format: crate::FileFormat::Png,
+                    data: b"secret".to_vec(),
+                }),
+                ..ContextOptions::default()
+            };
+            let image = image_disclosure(&targets, &options, None);
+            Ok(match ask(&targets, true, &image, &context).await {
                 Ok(choice) => {
                     CallToolResult::success(vec![ContentBlock::text(format!("{choice:?}"))])
                 }
@@ -509,6 +543,8 @@ mod tests {
             assert!(message.contains("https://vision.example.test/v2"));
             assert!(message.contains("remote/vision"));
             assert!(message.contains("Workspace images sent: true"));
+            assert!(message.contains("Query image source: inline data (6 bytes)"));
+            assert!(!message.contains("secret") && !message.contains("c2VjcmV0"));
             assert!(message.contains("any remote embedding model at any endpoint"));
             assert!(message.contains("future watcher updates"));
             assert!(message.contains("consent-source"));

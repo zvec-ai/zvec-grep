@@ -106,30 +106,76 @@ pub mod options {
 
     #[cfg(windows)]
     fn open_workspace_image(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
 
-        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const REPARSE_POINT: u32 = 0x400;
         // Hold each directory without FILE_SHARE_DELETE until its child is open.
         let mut path = root.to_path_buf();
         let mut parents = Vec::new();
         let mut open = std::fs::File::options();
         open.read(true)
-            .share_mode(3)
-            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
         let mut names = relative.iter();
         loop {
             let file = open.open(&path)?;
-            if file.metadata()?.file_attributes() & REPARSE_POINT != 0 {
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
+            check_image_handle(&file)?;
             let Some(name) = names.next() else {
                 return Ok(file);
             };
             parents.push(file);
             path.push(name);
         }
+    }
+
+    #[cfg(windows)]
+    #[allow(
+        unsafe_code,
+        reason = "the standard library does not expose reparse tags"
+    )]
+    fn check_image_handle(file: &std::fs::File) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+            GetFileInformationByHandleEx,
+        };
+
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: the borrowed handle remains open and the output buffer
+        // matches the requested information class in size and alignment.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&raw mut info).cast(),
+                u32::try_from(size_of_val(&info)).expect("attribute tag size fits DWORD"),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && !is_image_placeholder(info.ReparseTag)
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    // Only known placeholders are safe here. Links, mount points and unknown
+    // providers must not redirect the path after the workspace root check.
+    #[cfg(windows)]
+    fn is_image_placeholder(tag: u32) -> bool {
+        use windows_sys::Win32::System::SystemServices::{
+            IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_ONEDRIVE,
+            IO_REPARSE_TAG_PROJFS,
+        };
+
+        matches!(tag, IO_REPARSE_TAG_ONEDRIVE | IO_REPARSE_TAG_PROJFS)
+            || tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
     }
 
     fn deserialize_image_bytes<'de, D: serde::Deserializer<'de>>(
@@ -530,6 +576,35 @@ pub mod options {
     #[cfg(test)]
     mod selection_tests {
         use super::*;
+
+        #[cfg(windows)]
+        #[test]
+        fn workspace_image_accepts_only_known_placeholder_tags() {
+            use windows_sys::Win32::System::SystemServices::{
+                IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_F, IO_REPARSE_TAG_MOUNT_POINT,
+                IO_REPARSE_TAG_ONEDRIVE, IO_REPARSE_TAG_PROJFS, IO_REPARSE_TAG_PROJFS_TOMBSTONE,
+                IO_REPARSE_TAG_SYMLINK,
+            };
+
+            for tag in [
+                IO_REPARSE_TAG_CLOUD,
+                IO_REPARSE_TAG_CLOUD_F,
+                IO_REPARSE_TAG_ONEDRIVE,
+                IO_REPARSE_TAG_PROJFS,
+            ] {
+                assert!(is_image_placeholder(tag));
+            }
+            for tag in [
+                IO_REPARSE_TAG_SYMLINK,
+                IO_REPARSE_TAG_MOUNT_POINT,
+                IO_REPARSE_TAG_PROJFS_TOMBSTONE,
+                IO_REPARSE_TAG_CLOUD | 0x2000_0000,
+                0,
+                0x8000_ffff,
+            ] {
+                assert!(!is_image_placeholder(tag));
+            }
+        }
 
         #[test]
         fn one_time_image_consent_is_scoped_to_query_or_refresh() {

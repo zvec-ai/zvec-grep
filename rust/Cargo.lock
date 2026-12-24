@@ -6925,6 +6925,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "uuid",
+ "windows-sys 0.61.2",
  "zg-engine-macros",
  "zg-host-native",
  "zg-llama-native",

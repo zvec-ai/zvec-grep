@@ -1022,20 +1022,7 @@ fn index_descriptor(
         ));
     }
     let text = collections.text.as_deref().expect("selected text model");
-    // Validate runtime options once the active models are known. The earlier
-    // consent preview only needs to identify unambiguous remote destinations.
     let image = collections.image.as_deref();
-    let local = |model: &str| model.starts_with("local/");
-    if options.device.is_some() && !local(text) && !image.is_some_and(local) {
-        return Err(EngineError::invalid_argument(
-            "device requires a local model",
-        ));
-    }
-    if options.endpoint.is_some() && local(text) && image.is_none_or(local) {
-        return Err(EngineError::invalid_argument(
-            "endpoint requires a remote model",
-        ));
-    }
     let default = options
         .embedding
         .as_ref()
@@ -1508,10 +1495,24 @@ pub(super) fn resolve_collections(
             .filter(|reference| image_catalog_info(reference).is_some())
             .map(str::to_owned)
     };
-    if let (Some(text), Some(image)) = (&text, &image)
+    // Consent and execution must validate the same active routes. An unresolved
+    // automatic text model is always local.
+    let remote = |model: &str| !model.starts_with("local/");
+    let text_remote = text.as_deref().is_some_and(remote);
+    let image_remote = image.as_deref().is_some_and(remote);
+    if options.device.is_some() && text_remote && (image.is_none() || image_remote) {
+        return Err(EngineError::invalid_argument(
+            "device requires a local model",
+        ));
+    }
+    if options.endpoint.is_some() && !text_remote && !image_remote {
+        return Err(EngineError::invalid_argument(
+            "endpoint requires a remote model",
+        ));
+    }
+    if text_remote
+        && image_remote
         && text != image
-        && !text.starts_with("local/")
-        && !image.starts_with("local/")
         && (options.endpoint.is_some()
             || options.api_key.is_some()
             || options.runtime_api_key.is_some())
@@ -3236,6 +3237,19 @@ mod tests {
                 assert_eq!(models.image, None);
             }
         }
+    }
+
+    #[test]
+    fn automatic_text_selection_accepts_a_device_alongside_remote_images() {
+        let options = IndexOptions {
+            device: Some(Device::Cpu),
+            endpoint: Some("https://images.example.test/embeddings".into()),
+            image_embedding: Some("qwen/qwen3-vl-embedding".into()),
+            ..IndexOptions::default()
+        };
+        let models = super::resolve_collections(None, &options, None).expect("mixed routes");
+        assert!(models.text.is_none());
+        assert_eq!(models.image, options.image_embedding);
     }
 
     #[tokio::test]

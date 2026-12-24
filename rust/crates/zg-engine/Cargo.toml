@@ -93,6 +93,7 @@ ort = { workspace = true, features = ["coreml"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 dunce = "1.0.5"
 ort = { workspace = true, features = ["directml"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
 # Count SQLite VM instructions in graph query performance regression tests.

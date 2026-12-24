@@ -42,6 +42,8 @@ See [embedding models](../zg-engine/README.md#embedding-models).
 For `zvec_grep_search`, set `kinds` to `["image"]` to search images by description
 or supply `queryImage` with an absolute path inside `root`. Paths that resolve
 outside the workspace are rejected. Send external images as Base64 data.
+When requesting permission to send a query image, zg shows the workspace-relative
+path or identifies inline data, along with the byte count.
 Image results report the path, format and byte count.
 
 Preview changes presentation, not retrieval or ranking. Use the engine's

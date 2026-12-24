@@ -1722,6 +1722,8 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
             }
         }})
     };
+    check_invalid_device_before_consent(&mut bridge, index(8))?;
+    assert!(!authorization.exists());
     let (declined, prompts) = bridge.request_with_consent(&index(2), "cancel")?;
     assert_eq!(prompts, 1);
     assert_eq!(declined["result"]["isError"], true);
@@ -1779,6 +1781,26 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     check_unconfigured_endpoint_after_grant(&mut bridge, index(7))?;
     bridge.close()?;
     assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+fn check_invalid_device_before_consent(
+    bridge: &mut StdioBridge,
+    mut request: serde_json::Value,
+) -> Result<(), Box<dyn Error>> {
+    let arguments = &mut request["params"]["arguments"];
+    arguments["device"] = json!("cpu");
+    arguments["wait"] = json!(false);
+    let (reply, prompts) = bridge.request_with_consent(&request, "workspace")?;
+    assert_eq!(prompts, 0, "{reply}");
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let message = reply["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing error")?;
+    assert!(
+        message.contains("device requires a local model"),
+        "{message}"
+    );
     Ok(())
 }
 

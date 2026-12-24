@@ -1861,7 +1861,16 @@ mod tests {
         options.allow_remote = true;
         assert!(index_authorization(&options).expect("once").is_none());
         options.allow_remote = false;
-        options.embedding.as_mut().expect("model").reference = "local/potion-code-16m-v2".into();
+        options.device = Some(Device::Cpu);
+        let error = index_authorization(&options).expect_err("device on a remote model");
+        assert!(error.message().contains("device requires a local model"));
+        let model = options.embedding.as_mut().expect("model");
+        model.reference = "local/potion-code-16m-v2".into();
+        model.endpoint = None;
+        let error = index_authorization(&options).expect_err("endpoint on a local model");
+        assert!(error.message().contains("endpoint requires a remote model"));
+        assert!(!directory.path().join(".zvec-grep").exists());
+        options.endpoint = None;
         assert!(index_authorization(&options).expect("local").is_none());
     }
 
