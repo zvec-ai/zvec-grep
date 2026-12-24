@@ -2648,8 +2648,14 @@ fn shadowing_names_in_c_family(node: Node<'_>, source: &[u8], names: &mut Vec<St
     match node.kind() {
         "parameter_declaration" => {
             if let Some(declarator) = node.child_by_field_name("declarator") {
-                let name = peel_declarator_name(declarator, source);
-                names.extend(name);
+                // A function parameter, including a pointer such as
+                // void (*save)(void), hides the file's own function.
+                let inner = if declarator.kind() == "function_declarator" {
+                    declarator.child_by_field_name("declarator")
+                } else {
+                    Some(declarator)
+                };
+                names.extend(inner.and_then(|node| peel_declarator_name(node, source)));
             }
         }
         "declaration" => {
@@ -2687,6 +2693,19 @@ pub(crate) fn scan_return_types(
         collect_javascript_binding_scopes(root, source, context);
     }
     visit_for_return_types(root, source, format, context);
+    if format == FileFormat::Python {
+        // A module assignment can replace an import before a function runs.
+        for statement in named_children(root) {
+            if statement.kind() == "expression_statement"
+                && let Some(assignment) = statement.named_child(0)
+                && assignment.kind() == "assignment"
+                && let Some(name) = assignment.child_by_field_name("left")
+                && name.kind() == "identifier"
+            {
+                context.register_shadowed_name(super::FILE_SCOPE_INDEX, node_text(name, source));
+            }
+        }
+    }
     let script_scope = match format {
         FileFormat::JavaScript => Some(if has_javascript_module_syntax(root, source) {
             "module"

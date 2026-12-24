@@ -43,6 +43,8 @@ pub(crate) struct ResolvedNameEdge {
 /// A name reference that left this file unresolved.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingNameRef {
+    /// A local binding shadows the imported name or namespace at this site.
+    pub shadowed: bool,
     pub ref_kind: GraphEdgeKind,
     /// Entity ordinal owning the reference; [`FILE_SCOPE_INDEX`] for imports.
     pub owner_index: usize,
@@ -67,6 +69,8 @@ pub(crate) struct PendingNameRef {
 /// Partitioned walk output, still in entity-ordinal space.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PartitionedGraph {
+    /// Go package clause for source-only queries. Never persisted.
+    pub go_package: Option<String>,
     /// Walk-time `contains` edges (`contains` never partitions).
     pub contains: Vec<WalkEdge>,
     /// Name references resolved within this file.
@@ -187,6 +191,7 @@ pub(crate) fn partition_walk(
         ..
     } = context;
     let mut partitioned = PartitionedGraph {
+        go_package: None,
         contains: resolved_edges,
         resolved: Vec::new(),
         pending: Vec::new(),
@@ -220,9 +225,10 @@ pub(crate) fn partition_walk(
                 continue;
             }
         }
+        let shadowed = shadowed_at_site(&edge, &enclosing, &shadowed_names, &borrowed_names);
         let resolved_target = in_file_target(
             &edge,
-            shadowed_at_site(&edge, &enclosing, &shadowed_names, &borrowed_names),
+            shadowed,
             InFileTables {
                 symbols: &symbols,
                 rust: &rust_scopes,
@@ -252,6 +258,7 @@ pub(crate) fn partition_walk(
                 provenance: EdgeProvenance::FileLocal,
             }),
             InFileTarget::Pending => partitioned.pending.push(PendingNameRef {
+                shadowed: shadowed || binding_shadows_import(&edge, &shadowed_names),
                 ref_kind: edge.ref_kind,
                 owner_index: edge.owner_index,
                 ref_name: edge.ref_name,
@@ -271,6 +278,13 @@ pub(crate) fn partition_walk(
         }
     }
     partitioned
+}
+
+fn binding_shadows_import(edge: &NameEdge, names: &HashMap<usize, HashSet<String>>) -> bool {
+    let name = edge.receiver_name.as_ref().unwrap_or(&edge.ref_name);
+    [edge.owner_index, super::FILE_SCOPE_INDEX]
+        .iter()
+        .any(|owner| names.get(owner).is_some_and(|bound| bound.contains(name)))
 }
 
 /// Whether the name a call spells is already taken nearer than the file's own

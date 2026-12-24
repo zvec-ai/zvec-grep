@@ -329,9 +329,19 @@ fn assemble_output(
     // The symbol table is complete now, so partitioning resolves forward
     // references as readily as backward ones. A walk that recorded nothing
     // produces no graph at all, so assembly skips it.
-    let partitioned = graph_context
+    let mut partitioned = graph_context
         .is_collecting()
         .then(|| partition_walk(graph_context, entity_heads));
+    if code_format == FileFormat::Go
+        && let Some(graph) = &mut partitioned
+    {
+        let root = tree.root_node();
+        graph.go_package = root
+            .named_children(&mut root.walk())
+            .find(|node| node.kind() == "package_clause" && !node.has_error())
+            .and_then(|node| node.named_child(0))
+            .map(|node| source.text[node.byte_range()].to_owned());
+    }
     ExtractionOutput {
         fragments: output,
         graph: partitioned,

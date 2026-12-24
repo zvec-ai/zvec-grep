@@ -23,7 +23,7 @@ pub(crate) fn extract(
     Ok(extract_text(source, options, false)?.fragments)
 }
 
-pub(super) fn extract_text(
+pub(crate) fn extract_text(
     source: TextSource<'_>,
     options: ChunkOptions,
     collect_graph: bool,

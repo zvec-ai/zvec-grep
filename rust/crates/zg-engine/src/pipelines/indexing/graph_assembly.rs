@@ -380,6 +380,7 @@ mod tests {
             provenance: EdgeProvenance::FileLocal,
         });
         graph.pending.push(PendingNameRef {
+            shadowed: false,
             ref_kind: GraphEdgeKind::Implements,
             owner_index: 0,
             ref_name: "Remote".into(),

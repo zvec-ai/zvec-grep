@@ -1998,7 +1998,7 @@ fn load_import_names(
 ///
 /// Only module-path languages are parsed: a Rust `use` and a Java `import`
 /// name an item, and their rules answer the call before the fallbacks run.
-fn import_bound_names(language: &str, statement: &str) -> Vec<String> {
+pub(in crate::pipelines) fn import_bound_names(language: &str, statement: &str) -> Vec<String> {
     match language {
         "python" => python_bound_names(without_line_comments(statement, "#").trim()),
         "typescript" | "javascript" => {
@@ -2110,7 +2110,7 @@ fn load_alias_bindings_in(
 /// local alias with the imported name, `import * as leftApi from './left'`
 /// binds the module itself (`imported` stays `None`). Default imports and
 /// unaliased names never spell a binding.
-fn ts_alias_pairs(statement: &str) -> Vec<(String, Option<String>)> {
+pub(in crate::pipelines) fn ts_alias_pairs(statement: &str) -> Vec<(String, Option<String>)> {
     if !statement.trim_start().starts_with("import ") {
         return Vec::new();
     }
@@ -2165,7 +2165,7 @@ fn ts_alias_pairs(statement: &str) -> Vec<(String, Option<String>)> {
 /// `(local, imported)` pairs, and `import left as left_api` statements into
 /// namespace bindings whose imported half stays `None`. Unaliased forms
 /// never spell an `as`, so they stay unparsed.
-fn python_alias_pairs(statement: &str) -> Vec<(String, Option<String>)> {
+pub(in crate::pipelines) fn python_alias_pairs(statement: &str) -> Vec<(String, Option<String>)> {
     let statement = without_line_comments(statement, "#");
     let statement = statement.as_ref();
     let trimmed = statement.trim_start();
@@ -2223,7 +2223,7 @@ fn python_namespace_pairs(names: &str) -> Vec<(String, Option<String>)> {
 /// `(local, imported)` pairs. Brace groups (`use a::{b as c}`) need
 /// per-item module paths the statement text alone cannot pin, so they
 /// stay unparsed.
-fn rust_alias_pairs(statement: &str) -> Vec<(String, Option<String>)> {
+pub(in crate::pipelines) fn rust_alias_pairs(statement: &str) -> Vec<(String, Option<String>)> {
     let statement = without_line_comments(statement, "//");
     let statement = statement.as_ref();
     if statement.contains('{') {
@@ -4908,7 +4908,7 @@ fn importing_dir(path: &str) -> &str {
 /// Joins a relative specifier onto the importing directory, folding `.` and
 /// `..` segments. Returns `None` when the specifier names no file (`./`) or
 /// the joined path escapes the root.
-fn join_specifier(dir: &str, specifier: &str) -> Option<String> {
+pub(in crate::pipelines) fn join_specifier(dir: &str, specifier: &str) -> Option<String> {
     let mut segments: Vec<&str> = Vec::new();
     for segment in dir.split('/').filter(|segment| !segment.is_empty()) {
         segments.push(segment);
@@ -4939,7 +4939,7 @@ fn join_specifier(dir: &str, specifier: &str) -> Option<String> {
 /// `pkg/json/tag.py` addresses `pkg/json` and lands on its `__init__.py`
 /// variant, while `...util` from `pkg/a/b.py` addresses the workspace-root
 /// `util` module.
-fn python_relative_base(dir: &str, specifier: &str) -> Option<String> {
+pub(in crate::pipelines) fn python_relative_base(dir: &str, specifier: &str) -> Option<String> {
     let dots = specifier
         .chars()
         .take_while(|character| *character == '.')
@@ -4972,7 +4972,7 @@ fn python_relative_base(dir: &str, specifier: &str) -> Option<String> {
 /// directory package's `__init__` before a same-named module file, so
 /// `pkg/__init__.py` has to precede `pkg.py` for `from pkg import work` to
 /// reach the package both files spell.
-fn path_variants(base: &str, language: &str) -> Vec<String> {
+pub(in crate::pipelines) fn path_variants(base: &str, language: &str) -> Vec<String> {
     let extensions = extensions_for(language);
     let module_files = || {
         extensions

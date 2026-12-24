@@ -38,9 +38,7 @@ pub(crate) use collector::{
     is_import_node, is_unreported_call, scan_binding_declarations, scan_call_edges,
     scan_return_types,
 };
-pub(crate) use partition::{PartitionedGraph, partition_walk};
-#[cfg(test)]
-pub(crate) use partition::{PendingNameRef, ResolvedNameEdge};
+pub(crate) use partition::{PartitionedGraph, PendingNameRef, ResolvedNameEdge, partition_walk};
 pub(crate) use preprocessor::scan_preprocessor;
 
 use std::collections::{HashMap, HashSet};

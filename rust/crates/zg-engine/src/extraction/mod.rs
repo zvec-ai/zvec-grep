@@ -16,7 +16,7 @@ pub(crate) use service::ExtractionService;
 pub(crate) use service::supports;
 
 // Extraction inputs and results.
-pub(crate) use extractors::extract;
+pub(crate) use extractors::{extract, extract_text};
 pub(crate) use types::ChunkOptions;
 pub(crate) use types::ExtractedEntity;
 pub(crate) use types::ExtractionOutput;
@@ -34,14 +34,14 @@ pub(crate) use extractors::code::{code_outline, rust_file_modules, supports_symb
 pub(crate) use extractors::code::graph::FILE_SCOPE_INDEX;
 pub(crate) use extractors::code::graph::PYTHON_NONE_TYPE;
 pub(crate) use extractors::code::graph::PYTHON_UNBOUND_TYPE;
-pub(crate) use extractors::code::graph::PartitionedGraph;
+pub(crate) use extractors::code::graph::{PartitionedGraph, PendingNameRef, ResolvedNameEdge};
 
 // Helpers shared by the format-specific extractors.
 use embedding_input::{chunk_options_for_metadata, chunk_options_for_metadata_with_path};
 
 // Test support.
 #[cfg(test)]
-pub(crate) use extractors::code::graph::{Constructs, PendingNameRef, ResolvedNameEdge};
+pub(crate) use extractors::code::graph::Constructs;
 #[cfg(test)]
 pub(crate) use extractors::extract_pdf;
 #[cfg(test)]
