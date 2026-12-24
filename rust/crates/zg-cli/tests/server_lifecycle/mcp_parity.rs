@@ -254,6 +254,40 @@ fn modern_http_discovery_tools_errors_and_remote_continuation() -> Result<(), Bo
 }
 
 #[test]
+fn modern_http_source_calls_match_direct() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    std::fs::write(workspace.path().join("lib.py"), "def save(): pass\n")?;
+    std::fs::write(
+        workspace.path().join("run.py"),
+        "from lib import save\ndef run(): save()\n",
+    )?;
+    let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
+    let port = guard.listen.parse::<SocketAddr>()?.port();
+    for (tool, symbol) in [("callers", "save"), ("callees", "run")] {
+        let direct = Command::new(&binary)
+            .current_dir(workspace.path())
+            .env("ZVEC_GREP_HOME", home.path())
+            .args([&format!("--{tool}"), symbol, "--mode", "direct"])
+            .output()?;
+        assert_command_success(&direct);
+        let reply = rpc(&modern_post(
+            port,
+            "tools/call",
+            json!({"name":format!("zvec_grep_{tool}"),"arguments":{"root":workspace.path(),"symbol":symbol}}),
+            "",
+        )?);
+        let text = String::from_utf8(direct.stdout)?;
+        assert!(text.contains("call at run.py:2:12"), "{text}");
+        assert_eq!(reply["result"]["content"][0]["text"], text, "{reply}");
+    }
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+#[test]
 fn modern_http_definition_previews_match_direct() -> Result<(), Box<dyn Error>> {
     let _permit = server_test_permit();
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));

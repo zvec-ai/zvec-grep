@@ -187,12 +187,11 @@ fn unknown_help_topics_including_old_query_alias_are_user_errors() {
 }
 
 #[test]
-fn relationship_help_explains_persisted_edges_and_limit() {
+fn relationship_help_explains_graph_source_revision_and_limit() {
     for command in ["callers", "callees"] {
-        let invalid = zg(&[&format!("--{command}"), "target", "--rev", "HEAD"]);
-        assert!(String::from_utf8_lossy(&invalid.stderr).contains("unexpected argument '--rev'"));
         let help = stdout(&[&format!("--{command}"), "--help"]);
-        assert!(!help.contains("--rev"));
+        assert!(help.contains("--rev <REV>"));
+        assert!(help.contains("scans source on demand"));
         assert_eq!(help, stdout(&["--help", command]));
         assert!(help.contains("--limit <N>"));
         assert!(help.contains("truncation notice"));

@@ -98,14 +98,12 @@ pub enum CommandLine {
     FindDefinition {
         #[command(flatten)]
         args: RelationshipArgs,
-        #[arg(long = "rev", value_name = "REV")]
-        revision: Option<String>,
         #[arg(long, value_parser = parse_definition_preview, default_value = "short")]
         preview: DefinitionPreview,
     },
-    /// Show persisted incoming call sites for a symbol.
+    /// Show incoming call sites for a symbol.
     Callers(RelationshipArgs),
-    /// Show persisted outgoing call sites for a symbol.
+    /// Show outgoing call sites for a symbol.
     Callees(RelationshipArgs),
     /// Build, rebuild, or drop the workspace index.
     Index(IndexArgs),
@@ -622,6 +620,9 @@ impl QueryArgs {
 
 #[derive(Debug, Args)]
 pub struct RelationshipArgs {
+    /// Read a fixed Git commit without using an index.
+    #[arg(long = "rev", value_name = "REV")]
+    pub revision: Option<String>,
     /// Exact or scope-qualified symbol name, such as `Class::method`.
     pub symbol: String,
     /// Workspace root; defaults to the current directory.
@@ -998,15 +999,11 @@ impl Cli {
             return Ok(CliPlan::Help(None));
         };
         match command {
-            CommandLine::FindDefinition {
-                args,
-                revision,
-                preview,
-            } => {
+            CommandLine::FindDefinition { args, preview } => {
                 let request = DefinitionOptions {
                     root: Some(resolve_from(&current_dir, args.root.as_deref())),
                     symbol: args.symbol,
-                    revision,
+                    revision: args.revision,
                     globs: args.glob_rules,
                     limit: args.limit,
                     preview,
@@ -1536,6 +1533,7 @@ fn relationship_plan(
     direction: Direction,
 ) -> Result<CliPlan, CliError> {
     let request = RelationshipOptions {
+        revision: args.revision,
         root: Some(resolve_from(current_dir, args.root.as_deref())),
         symbol: args.symbol,
         kinds: Some(vec![zg_engine::api::relationships::GraphEdgeKind::Calls]),

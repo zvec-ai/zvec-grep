@@ -127,6 +127,7 @@ const RELATIONSHIP_HELP: &str = r"Usage:
   zg --callees <symbol> [root] [options]
 
 Options:
+  --rev <REV>                      Scan one Git commit instead of the index or working tree
   -g, --glob <GLOB>                Workspace-relative glob; prefix ! to exclude; repeatable
   --iglob <GLOB>                   Case-insensitive glob; repeatable
   --limit <N>                      Maximum call sites per matching symbol (default: 20, max: 50)
@@ -142,7 +143,8 @@ symbol metadata. Text line and byte-column numbers are one-based.
 A truncation notice indicates additional visible call sites beyond the limit.
 Unresolved references are excluded, so empty results do not prove that a relationship is absent.
 Output is readable text, shared with MCP text content.
-Requires graph indexing enabled with zg --index --graph; add --rebuild for an existing index.
+Uses a graph index when enabled, otherwise scans source on demand.
+Source scans are bounded and omit ambiguous calls. --rev always scans the specified commit.
 A query does not refresh or build the index.";
 
 const SEARCH_HELP: &str = r#"Usage:

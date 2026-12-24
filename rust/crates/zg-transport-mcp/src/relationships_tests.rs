@@ -92,9 +92,7 @@ fn relationship_tools_advertise_read_only_schemas_in_both_toolsets() {
                 value["description"]
                     .as_str()
                     .expect("description")
-                    .contains(&format!(
-                        "more than {MAX_SYMBOL_MATCHES} indexed definitions"
-                    ))
+                    .contains(&format!("more than {MAX_SYMBOL_MATCHES} definitions"))
             );
             assert!(value.get("outputSchema").is_none());
         }
@@ -195,6 +193,7 @@ impl RelationshipsOnly {
             .expect("calls lock")
             .push((incoming, request));
         RelationshipResult {
+            source_scan: None,
             matches,
             suggestions: Vec::new(),
         }

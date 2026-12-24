@@ -53,6 +53,14 @@ fn unindexed_definitions_match_across_direct_daemon_and_mcp() -> Result<(), Box<
             "clientInfo": {"name": "source-test", "version": "1"}}
     }))?;
     bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+    assert_calls(
+        &binary,
+        home.path(),
+        workspace.path(),
+        &mut bridge,
+        file,
+        true,
+    )?;
     assert_definitions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
     assert_definition_previews(&binary, home.path(), workspace.path(), &mut bridge)?;
     assert!(!workspace.path().join(".zvec-grep").exists());
@@ -120,25 +128,58 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
             "clientInfo": {"name": "relationships-test", "version": "1"}}
     }))?;
     bridge.notify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+    assert_calls(
+        &binary,
+        home.path(),
+        workspace.path(),
+        &mut bridge,
+        file,
+        false,
+    )?;
+    assert_definitions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
+    assert_definition_previews(&binary, home.path(), workspace.path(), &mut bridge)?;
+    assert_suggestions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
+    if file.to_str().is_some() {
+        assert_glob_filters(&binary, home.path(), workspace.path(), &mut bridge)?;
+        assert_revision_ignores_locked_index(&binary, home.path(), workspace.path())?;
+    }
+    bridge.close()?;
+    assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+fn assert_calls(
+    binary: &Path,
+    home: &Path,
+    workspace: &Path,
+    bridge: &mut StdioBridge,
+    file: &Path,
+    unindexed: bool,
+) -> Result<(), Box<dyn Error>> {
+    let location = if unindexed { "3:15" } else { "5:5" };
     for (id, tool, symbol, endpoint) in [
         (2, "callers", "target", "caller"),
         (3, "callees", "caller", "target"),
     ] {
         let mut replies = Vec::new();
         for mode in ["direct", "server", "auto"] {
-            let mut command = Command::new(&binary);
+            let mut command = Command::new(binary);
             command
                 .arg(format!("--{tool}"))
                 .arg(format!(" {symbol} "))
-                .arg(workspace.path())
+                .arg(workspace)
                 .args(["--mode", mode, "--home"])
-                .arg(home.path());
+                .arg(home);
             let output = command.output()?;
             assert_command_success(&output);
             let text = String::from_utf8(output.stdout)?;
             assert!(text.contains(symbol));
             assert!(text.contains(endpoint));
-            assert!(text.contains(&format!("call at {}:5:5", file.display())));
+            assert!(
+                text.contains(&format!("call at {}:{location}", file.display())),
+                "{text}"
+            );
+            assert_eq!(text.contains("[source scan]"), unindexed);
             replies.push(text);
             let (reader, writer) = std::io::pipe()?;
             drop(reader);
@@ -149,20 +190,11 @@ fn assert_persisted_calls(file: &Path) -> Result<(), Box<dyn Error>> {
         assert!(replies.iter().all(|reply| reply == &replies[0]));
         let mcp = bridge.request(&json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": format!("zvec_grep_{tool}"), "arguments": {"root": workspace.path(), "symbol": format!(" {symbol} ")}}
+            "params": {"name": format!("zvec_grep_{tool}"), "arguments": {"root": workspace, "symbol": format!(" {symbol} ")}}
         }))?;
         assert_eq!(mcp["result"]["content"][0]["text"], replies[0]);
         assert!(mcp["result"].get("structuredContent").is_none());
     }
-    assert_definitions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
-    assert_definition_previews(&binary, home.path(), workspace.path(), &mut bridge)?;
-    assert_suggestions(&binary, home.path(), workspace.path(), &mut bridge, file)?;
-    if file.to_str().is_some() {
-        assert_glob_filters(&binary, home.path(), workspace.path(), &mut bridge)?;
-        assert_revision_ignores_locked_index(&binary, home.path(), workspace.path())?;
-    }
-    bridge.close()?;
-    assert_command_success(&guard.stop()?);
     Ok(())
 }
 
@@ -184,7 +216,7 @@ fn assert_revision_ignores_locked_index(
     };
     git(&["init", "-q"])?;
     let old = workspace.join("old.rs");
-    std::fs::write(&old, "fn target() { historical(); }\n")?;
+    std::fs::write(&old, "fn target() { historical(); }\nfn historical(){}\n")?;
     git(&["add", "old.rs"])?;
     git(&["commit", "-qm", "base"])?;
     let sha = String::from_utf8(git(&["rev-parse", "HEAD"])?.stdout)?;
@@ -206,6 +238,17 @@ fn assert_revision_ignores_locked_index(
     lock.try_lock()?;
     let mut replies = Vec::new();
     for mode in ["direct", "server", "auto"] {
+        for (tool, name) in [("--callers", "historical"), ("--callees", "target")] {
+            let calls = run(mode, &[tool, name, "--rev", "HEAD"])?;
+            assert_command_success(&calls);
+            let text = String::from_utf8(calls.stdout)?;
+            assert!(
+                text.starts_with(&format!("[commit {}]\n[source scan]", sha.trim())),
+                "{text}"
+            );
+            assert!(text.contains("call at old.rs:1:15"), "{text}");
+            assert!(!text.contains("calls.rs"));
+        }
         let output = run(
             mode,
             &["--find-definition", "--rev", "HEAD", "target", "-g", "*.rs"],
