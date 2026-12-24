@@ -641,7 +641,7 @@ Supported embedding models:
   local/embeddinggemma-2              local    text,image   768    8192  llama-cpp
   local/embeddinggemma-300m           local    text         768    2048  llama-cpp
   local/gte-modernbert-base           local    text         768    8192  transformers
-  local/jina-embeddings-v2-base-code  local    text         768    8192  transformers
+  local/jina-embeddings-v2-base-code  local    text         768    2048  transformers
   local/multilingual-e5-small         local    text         384     512  transformers
   local/nomic-embed-text-v1.5         local    text         768    8192  transformers
   local/potion-code-16m-v2            local    text         256    1024  model2vec

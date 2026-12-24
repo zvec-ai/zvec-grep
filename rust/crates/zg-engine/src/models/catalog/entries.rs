@@ -552,7 +552,7 @@ const CATALOG: [EmbeddingCatalogEntry; 17] = [
         normalize: true,
         query_prefix: None,
         document_prefix: None,
-        max_input_tokens: 8_192,
+        max_input_tokens: 2_048,
         max_batch_size: 2,
     }),
     EmbeddingCatalogEntry::Transformers(TransformersConfig {
