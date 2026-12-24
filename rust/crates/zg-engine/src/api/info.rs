@@ -192,6 +192,12 @@ pub mod result {
         pub policy: WorkspaceIndexPolicy,
         /// The workspace's text embedding model.
         pub embedding: Option<WorkspaceIndexEmbedding>,
+        /// The saved image indexing policy, independent of the active embedding model.
+        #[serde(default)]
+        pub image_indexing: crate::api::index::options::ImageIndexing,
+        /// Present only when the image collection is active.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub image_embedding: Option<WorkspaceIndexEmbedding>,
         pub fts: Option<WorkspaceIndexFts>,
         pub index_version: Option<u32>,
         pub created_epoch_ms: u64,
@@ -285,7 +291,17 @@ impl result::WorkspaceIndexInfo {
             embedding: workspace
                 .index()
                 .descriptor()
-                .map(|index| index.default_embedding_model().into()),
+                .map(|index| index.text_embedding_model().into()),
+            image_indexing: workspace
+                .index()
+                .descriptor()
+                .map(crate::domain::IndexDescriptor::image_indexing)
+                .unwrap_or_default(),
+            image_embedding: workspace
+                .index()
+                .descriptor()
+                .and_then(|index| index.embedding_model_for(crate::domain::ContentKind::Image))
+                .map(Into::into),
             fts: workspace
                 .index()
                 .descriptor()

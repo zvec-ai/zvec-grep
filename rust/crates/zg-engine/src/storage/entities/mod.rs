@@ -6,7 +6,7 @@ use zvec_rust::{Collection, CollectionSchema, DataType, Doc};
 
 use crate::{
     EngineError, EngineResult,
-    domain::{CodeMetadata, Entity, EntityId, EntityMetadata, FileId, IndexLayout},
+    domain::{CodeMetadata, Entity, EntityId, EntityMetadata, FileId, IndexLayout, IndexedEntity},
 };
 
 use super::zvec::{
@@ -46,7 +46,7 @@ impl Entities {
         )
     }
 
-    pub(super) fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, Entity>> {
+    pub(super) fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
         let keys = ids
             .iter()
             .map(|id| id.as_str().to_owned())
@@ -174,12 +174,12 @@ impl Entities {
         entities: &[Entity],
         file_id: FileId,
     ) -> EngineResult<()> {
-        let keys = entities
+        let ids = entities
             .iter()
-            .map(|entity| entity.id().as_str().to_owned())
+            .map(|entity| entity.id().clone())
             .collect::<Vec<_>>();
-        for doc in fetch_map(&self.collection, &keys)?.into_values() {
-            if u32_field(&doc, "file_id")? != file_id.get() {
+        for owner in self.fetch_file_ids(&ids)?.into_values() {
+            if owner != file_id {
                 return Err(EngineError::invalid_argument(
                     "entity or fragment ID is already owned by another file",
                 ));
@@ -239,7 +239,7 @@ fn encode_doc(entity: &Entity) -> EngineResult<Doc> {
     Ok(doc)
 }
 
-fn decode_doc(doc: &Doc) -> EngineResult<Entity> {
+fn decode_doc(doc: &Doc) -> EngineResult<IndexedEntity> {
     let metadata = decode_metadata(doc)?;
     let entity = codec::decode_entity(&string_field(doc, "payload")?, metadata.as_ref())?;
     if doc_key(doc)? != entity.id().as_str()

@@ -142,12 +142,12 @@ fn writers_run_between_definitions_without_reusing_old_endpoint_descriptions() {
             caller.id(),
             "metadata changes preserve identity"
         );
-        for target in [&first, &second] {
+        for target in [first.id(), second.id()] {
             insert_call(
                 &fixture,
                 caller.file_id().get(),
                 caller.id().as_str(),
-                target.id().as_str(),
+                target.as_str(),
             );
         }
     };

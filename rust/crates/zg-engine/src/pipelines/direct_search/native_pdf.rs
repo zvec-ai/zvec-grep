@@ -17,7 +17,10 @@ use super::extracted::{index_warning, indexed_entities};
 use crate::{
     EngineError, EngineResult,
     api::context::result::ContextItemStatus,
-    domain::{Content, Entity, FileFormat, Workspace, WorkspaceLayout, formats_for_path},
+    domain::{
+        Content, ContentKind, FileFormat, IndexedEntity, Workspace, WorkspaceLayout,
+        formats_for_path,
+    },
     pipelines::freshness::file_freshness_status,
     storage::read_session::ReadSessionLease,
     workspace::{
@@ -70,7 +73,9 @@ impl PdfSources {
         };
         match indexed_entities(index.lease.storage(), &index.root, &path) {
             Ok(Some((file, entities))) => {
-                if file_freshness_status(&index.root, &file) == ContextItemStatus::PossiblyStale {
+                if file_freshness_status(&index.root, &file, ContentKind::Text)
+                    == ContextItemStatus::PossiblyStale
+                {
                     ripgrep::message(format_args!(
                         "Warning: {}: searching possibly stale indexed PDF text. Run `zg --index` to refresh it.",
                         path.display()
@@ -160,7 +165,7 @@ fn fallback<T>(path: &Path, error: EngineError) -> io::Result<Option<T>> {
 
 /// Overlapping entities share bytes in the original Markdown. Keep each byte
 /// once, and bound omitted whitespace to the PDF serializer's page separator.
-fn document(entities: &[Entity]) -> SourceText {
+fn document(entities: &[IndexedEntity]) -> SourceText {
     let mut source = SourceText::default();
     let bytes = &mut source.bytes;
     let mut end = 0;

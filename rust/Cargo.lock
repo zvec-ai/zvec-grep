@@ -6789,6 +6789,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-width",
+ "url",
  "zg-engine",
 ]
 
@@ -6884,6 +6885,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "image",
  "jsonc-parser",
  "liteparse",
  "llama-cpp-2",
@@ -6924,6 +6926,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "uuid",
+ "windows-sys 0.61.2",
  "zg-engine-macros",
  "zg-host-native",
  "zg-llama-native",
@@ -6969,8 +6972,14 @@ dependencies = [
 name = "zg-llama-native"
 version = "0.3.1"
 dependencies = [
+ "cc",
+ "flate2",
  "libloading 0.8.9",
+ "llama-cpp-2",
  "llama-cpp-sys-2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
 ]
 

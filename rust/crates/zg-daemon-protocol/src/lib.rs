@@ -192,6 +192,9 @@ mod tests {
         use zg_engine::api::index::embedding::{EmbeddingSelection, EmbeddingSelectionSource};
 
         let options = zg_engine::api::index::IndexOptions {
+            text_embedding: Some("qwen/qwen3-vl-embedding".into()),
+            image_embedding: Some("default".into()),
+            image_indexing: Some(zg_engine::api::index::options::ImageIndexing::Disabled),
             embedding_default: Some(EmbeddingSelection {
                 model: "local/bekko-256-int8".into(),
                 source: EmbeddingSelectionSource::Automatic,
@@ -201,6 +204,9 @@ mod tests {
         };
         let wire = serde_json::to_value(DaemonCommand::Index(options.clone())).expect("request");
         assert!(wire["request"]["embedding"].is_null());
+        assert_eq!(wire["request"]["text_embedding"], "qwen/qwen3-vl-embedding");
+        assert_eq!(wire["request"]["image_embedding"], "default");
+        assert_eq!(wire["request"]["image_indexing"], "disabled");
         assert_eq!(wire["request"]["embedding_default"]["source"], "automatic");
         assert_eq!(
             serde_json::from_value::<DaemonCommand>(wire).expect("request roundtrip"),
@@ -385,16 +391,29 @@ mod tests {
 
     #[test]
     fn context_command_round_trips() {
-        let command = DaemonCommand::Context(ContextOptions {
-            root: Some("/workspace".into()),
-            ..ContextOptions::default()
-        });
-        let encoded = serde_json::to_value(&command).expect("daemon command should serialize");
-        assert_eq!(encoded["kind"], "context");
-        assert_eq!(encoded["request"]["root"], "/workspace");
-        let decoded: DaemonCommand =
-            serde_json::from_value(encoded).expect("daemon command should deserialize");
-        assert_eq!(decoded, command);
+        use zg_engine::api::context::options::QueryImage;
+        for query_image in [
+            None,
+            Some(QueryImage::Path {
+                path: "/caller/bike.png".into(),
+            }),
+        ] {
+            let request = ContextOptions {
+                root: Some("/workspace".into()),
+                query_image: query_image.clone(),
+                ..ContextOptions::default()
+            };
+            let command = DaemonCommand::Context(request);
+            let encoded = serde_json::to_value(&command).expect("serialize command");
+            assert_eq!(encoded["kind"], "context");
+            assert_eq!(encoded["request"]["root"], "/workspace");
+            assert_eq!(
+                encoded["request"].get("query_image").is_some(),
+                query_image.is_some()
+            );
+            let decoded: DaemonCommand = serde_json::from_value(encoded).expect("read command");
+            assert_eq!(decoded, command);
+        }
     }
 
     #[test]
@@ -418,6 +437,8 @@ mod tests {
             index_path: "/workspace/.zvec-grep/index".into(),
             source: InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_embedding: None,
+                image_indexing: zg_engine::api::index::options::ImageIndexing::Disabled,
                 path: "/workspace/.zvec-grep".into(),
                 root: "/workspace".into(),
                 scan: ScanRules::default(),
@@ -448,6 +469,10 @@ mod tests {
         );
         assert!(encoded["reply"]["workspace_index"].get("name").is_none());
         assert_eq!(encoded["reply"]["workspace_index"]["root"], "/workspace");
+        assert_eq!(
+            encoded["reply"]["workspace_index"]["image_indexing"],
+            "disabled"
+        );
         assert!(encoded["reply"]["workspace_index"].get("id").is_none());
         assert_eq!(
             encoded["reply"]["workspace_index"]["fts"]["tokenizer"],
