@@ -142,6 +142,10 @@ impl IndexDescriptor {
         self.fts.clone()
     }
 
+    pub(crate) fn fts_tokenizer(&self) -> &str {
+        &self.fts.tokenizer
+    }
+
     pub(crate) fn embedding_configs(&self) -> &BTreeMap<String, ModelConfig<EncryptedApiKey>> {
         &self.embedding_configs
     }

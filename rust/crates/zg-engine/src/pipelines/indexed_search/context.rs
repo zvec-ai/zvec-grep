@@ -17,8 +17,8 @@ use crate::{
         },
     },
     domain::{
-        CollectionKind, Content, ContentIndex, ContentKind, EntityMetadata, ImageContent, Range,
-        Workspace,
+        CollectionKind, Content, ContentIndex, ContentKind, EntityMetadata, ImageContent,
+        IndexDescriptor, Range, Workspace,
     },
 };
 
@@ -288,6 +288,7 @@ pub(crate) async fn context_from_index(
                         kinds: kinds.clone(),
                         query_image: request.image.as_ref(),
                         routes,
+                        fts: workspace.index().descriptor().map(IndexDescriptor::fts),
                         limit: Some(limit),
                         trace: options.trace,
                         prefer_symbol: text && options.prefer_symbol,

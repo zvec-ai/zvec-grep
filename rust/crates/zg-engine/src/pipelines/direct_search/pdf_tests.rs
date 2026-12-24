@@ -15,6 +15,8 @@ use crate::{
 };
 use std::{collections::BTreeMap, fs, sync::Arc};
 
+mod page_windows;
+
 fn fixture_with_pages(texts: &[&[(u32, &str)]]) -> tempfile::TempDir {
     fixture_with_files(texts, &["manual.pdf"])
 }
@@ -29,7 +31,7 @@ fn fixture_with_offsets(
     offsets: &[usize],
 ) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("workspace");
-    write_fixture(dir.path(), texts, names, offsets);
+    write_fixture(dir.path(), texts, names, offsets, FtsConfig::default());
     dir
 }
 
@@ -37,7 +39,13 @@ fn fixture_with_offsets(
     clippy::too_many_lines,
     reason = "Persisted fixture covers source mappings and FTS projections"
 )]
-fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets: &[usize]) {
+fn write_fixture(
+    root: &Path,
+    texts: &[&[(u32, &str)]],
+    names: &[&str],
+    offsets: &[usize],
+    fts: FtsConfig,
+) {
     let layout = WorkspaceLayout::new(root).expect("layout");
     let schema = EmbeddingModelInfo::new(
         ModelInfo::new("fixture", "pdf-rg", [ContentKind::Text], 32).expect("model"),
@@ -48,7 +56,6 @@ fn write_fixture(root: &Path, texts: &[&[(u32, &str)]], names: &[&str], offsets:
     )
     .expect("schema");
     fs::create_dir_all(layout.index_dir()).expect("index directory");
-    let fts = FtsConfig::default();
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
@@ -201,7 +208,13 @@ fn native_pdf_source_merges_overlaps_and_uses_the_nearest_index() {
     );
     let nested = root.path().join("nested");
     fs::create_dir(&nested).expect("nested workspace");
-    write_fixture(&nested, &[&[(1, "inner document")]], &["manual.pdf"], &[]);
+    write_fixture(
+        &nested,
+        &[&[(1, "inner document")]],
+        &["manual.pdf"],
+        &[],
+        FtsConfig::default(),
+    );
 
     let sources = PdfSources::default();
     for (directory, expected) in [
@@ -289,6 +302,7 @@ async fn pdf_rg_uses_the_candidate_workspace_from_an_unindexed_parent() {
         &[&[(2, "needle recovery instructions\n")]],
         &["manual.pdf"],
         &[],
+        FtsConfig::default(),
     );
     let service = DirectSearchService::new();
     for (root, paths, expected_path) in [
@@ -965,6 +979,159 @@ async fn overlapping_pdf_entities_do_not_consume_max_count_twice() {
     pages.sort_unstable();
     pages.dedup();
     assert_eq!(pages, [2, 21]);
+}
+
+#[tokio::test]
+async fn pdf_rg_prefers_the_window_with_the_requested_context() {
+    let dir = fixture_with_offsets(
+        &[
+            &[(116, "# H\nlead\nneedle\n")],
+            &[(116, "lead\nneedle\nnext\nlast")],
+        ],
+        &["manual.pdf"],
+        &[100, 104],
+    );
+    let service = DirectSearchService::new();
+    for (before, after, expected) in [
+        (0, 1, "needle\nnext\n"),
+        (2, 0, "# H\nlead\nneedle\n"),
+        (1, 1, "lead\nneedle\nnext\n"),
+        // Neither window can hold all five lines. The second has four.
+        (2, 2, "lead\nneedle\nnext\nlast"),
+    ] {
+        let mut request = options(dir.path(), "needle");
+        request.rg_options.before_context = before;
+        request.rg_options.after_context = after;
+        let result = service.context(request).await.expect("same-page context");
+        let [item] = result.items.as_slice() else {
+            panic!("expected a single hit");
+        };
+        assert_eq!(item.content, expected);
+        assert_eq!(item.match_ranges.len(), 1);
+        assert_eq!(item.range.start_byte_offset(), Some(109));
+        assert_eq!(item.range.end_byte_offset(), Some(115));
+    }
+}
+
+#[tokio::test]
+async fn pdf_rg_overlapping_context_can_cross_pages_without_expanding_the_match() {
+    let dir = fixture_with_offsets(
+        &[
+            &[(115, "# Survey\n"), (116, "needle\n\n")],
+            &[(116, "needle\n\n"), (117, "followup")],
+        ],
+        &["manual.pdf"],
+        &[0, 9],
+    );
+    let service = DirectSearchService::new();
+    for (query, before, after, highlights) in [("needle", 0, 2, 1), ("^$", 1, 1, 0)] {
+        let mut request = options(dir.path(), query);
+        request.rg_options.before_context = before;
+        request.rg_options.after_context = after;
+        let result = service.context(request).await.expect("cross-page context");
+        let [item] = result.items.as_slice() else {
+            panic!("expected a single hit");
+        };
+        assert_eq!(item.content, "needle\n\nfollowup");
+        assert_eq!(item.match_ranges.len(), highlights);
+        assert!(matches!(&item.range, ContentRange::Pdf { pages, .. } if pages == &[116]));
+        assert!(
+            matches!(&item.content_range, ContentRange::Pdf { pages, .. } if pages == &[116, 117])
+        );
+    }
+}
+
+#[tokio::test]
+async fn pdf_rg_counts_original_lines_before_distributing_overlapping_highlights() {
+    // A line with three hits crosses four windows. The second hit is shared,
+    // and the third window contains no hit at all.
+    let source = "hit hit--------hit\nhit\nskip\nhit\n";
+    let dir = fixture_with_offsets(
+        &[
+            &[(2, &source[..7])],
+            &[(2, &source[4..11])],
+            &[(2, &source[10..14])],
+            &[(2, &source[13..19]), (3, &source[19..])],
+        ],
+        &["manual.pdf"],
+        &[100, 104, 110, 113],
+    );
+    let service = DirectSearchService::new();
+    let mut count = options(dir.path(), "hit");
+    count.rg_options.max_count = Some(2);
+    let mut stop = options(dir.path(), "hit");
+    stop.rg_options.stop_on_nonmatch = true;
+    let mut limit = options(dir.path(), "hit");
+    limit.limit = Some(1);
+    for (request, expected) in [
+        (count, vec![100, 104, 115, 119]),
+        (stop, vec![100, 104, 115, 119]),
+        (limit, vec![100, 104, 115]),
+    ] {
+        let result = service.context(request).await.expect("line limit");
+        let positions = result
+            .items
+            .iter()
+            .flat_map(|item| &item.match_ranges)
+            .map(|range| range.start_byte_offset().expect("source offset"))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, expected);
+        assert_eq!(result.coverage, ContextCoverage::RgTruncated);
+    }
+
+    // No individual window contains this match. Its projected highlights
+    // must still cover it once, without repeating the shared bytes.
+    let result = service
+        .context(options(dir.path(), "hit-+hit"))
+        .await
+        .expect("match across several windows");
+    let mut next = 104;
+    for span in result.items.iter().flat_map(|item| &item.match_ranges) {
+        assert_eq!(span.start_byte_offset(), Some(next));
+        next = span.end_byte_offset().expect("source offset");
+    }
+    assert_eq!(next, 118);
+}
+
+#[tokio::test]
+async fn pdf_rg_overlap_preserves_word_ends_line_anchors_and_inverted_lines() {
+    let dir = fixture_with_offsets(
+        &[
+            &[(2, "employment")],
+            &[(2, "ployments\n")],
+            &[(2, "ments\n"), (3, "employment")],
+        ],
+        &["manual.pdf"],
+        &[0, 2, 6],
+    );
+    let service = DirectSearchService::new();
+    let mut whole = options(dir.path(), "employment");
+    whole.rg_options.word_regexp = true;
+    let mut inverted = options(dir.path(), "employments");
+    inverted.rg_options.invert_match = true;
+    for request in [options(dir.path(), "employment$"), whole, inverted] {
+        let highlight = !request.rg_options.invert_match;
+        let result = service.context(request).await.expect("line boundary");
+        let [hit] = result.items.as_slice() else {
+            panic!("only the second line should match")
+        };
+        assert_eq!(hit.content, "employment");
+        assert_eq!(hit.match_ranges.len(), usize::from(highlight));
+        assert_eq!(hit.range.start_byte_offset(), Some(12));
+        assert!(matches!(&hit.range, ContentRange::Pdf { pages, .. } if pages == &[3]));
+    }
+    let result = service
+        .context(options(dir.path(), "^"))
+        .await
+        .expect("line starts");
+    let starts = result
+        .items
+        .iter()
+        .map(|hit| hit.range.start_byte_offset().expect("line start"))
+        .collect::<Vec<_>>();
+    assert_eq!(starts, [0, 12]);
+    assert_eq!(result.items[1].content, "employment");
+    assert!(matches!(&result.items[1].range, ContentRange::Pdf { pages, .. } if pages == &[3]));
 }
 
 #[tokio::test]

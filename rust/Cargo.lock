@@ -6925,6 +6925,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-segmentation",
  "uuid",
  "windows-sys 0.61.2",
  "zg-engine-macros",

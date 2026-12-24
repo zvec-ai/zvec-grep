@@ -9,5 +9,6 @@ pub(crate) mod pattern_search;
 pub(crate) mod relationships;
 pub(crate) mod symbols;
 
+mod document;
 mod freshness;
 mod read_access;
