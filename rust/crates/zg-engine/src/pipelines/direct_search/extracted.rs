@@ -1,11 +1,13 @@
 //! Literal search over canonical extracted text, with original source coordinates.
+mod preview;
+
 use crate::{
     EngineError, EngineResult,
     api::context::result::{
         ContentRange, ContextContentRole, ContextItem, ContextItemKind, ContextItemStatus,
         MatchedBy,
     },
-    domain::{Content, Entity, FileRecord, WorkspaceLayout},
+    domain::{Content, Entity, FileRecord, PdfSourceMap, WorkspaceLayout},
     pipelines::{
         freshness::file_freshness_status,
         indexed_search::writer::WriterContexts,
@@ -19,7 +21,8 @@ use crate::{
     workspace::{find_nearest_workspace, lock::LockWait, manifest::read_workspace_manifest},
 };
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
@@ -43,20 +46,24 @@ pub(super) struct EntityMatches {
     path: PathBuf,
     status: ContextItemStatus,
     windows: Vec<Window>,
+    selections: Vec<Selection>,
+    source: Option<PdfSourceMap>,
 }
 
 struct Window {
     entity: Entity,
     /// Byte coordinates in the text searched by grep.
     span: Range<usize>,
-    selections: Vec<Selection>,
 }
 
 struct Selection {
     hit_index: usize,
-    /// Byte coordinates in the original, bounded entity.
+    /// Window indices covering the match, usually just one.
+    owners: Range<usize>,
+    /// Byte coordinates in the text searched by grep.
     span: Range<usize>,
     context: Range<usize>,
+    line_start: usize,
     highlight: bool,
 }
 
@@ -240,11 +247,8 @@ fn search_store(
                     .ok_or_else(|| EngineError::internal("Extracted entity has no source offsets"))?
                     .0;
                 let first = 0..text.len();
-                let (text, spans) = crate::pipelines::document::overlapping_text(
-                    &entity,
-                    text,
-                    entities.as_slice(),
-                );
+                let (text, spans) =
+                    crate::pipelines::document::continuous_text(&entity, text, entities.as_slice());
                 let hits = matcher.search(&text, source_start, &mut state)?;
                 if hits.is_empty() {
                     entities.by_ref().take(spans.len()).for_each(drop);
@@ -257,7 +261,7 @@ fn search_store(
                     lines.push(text.len());
                 }
                 let remaining = spans.into_iter().zip(entities.by_ref());
-                let windows = matched_windows(
+                let (windows, mut selections) = matched_windows(
                     std::iter::once((first, entity)).chain(remaining),
                     &hits,
                     &lines,
@@ -273,7 +277,9 @@ fn search_store(
                         .collect(),
                     path: path.clone(),
                     status,
-                    windows,
+                    source: joined_source(&windows),
+                    windows: keep_selected(windows, &mut selections),
+                    selections,
                 });
             }
         }
@@ -282,27 +288,72 @@ fn search_store(
     Ok(result)
 }
 
-/// Consume the entire run, but keep only the entities needed to render hits.
+/// Rebase each new suffix once. A separator at the beginning of a window
+/// can refer to a block that only exists in the preceding window.
+fn joined_source(windows: &[Window]) -> Option<PdfSourceMap> {
+    if windows.len() < 2 {
+        return None;
+    }
+    let mut source = PdfSourceMap {
+        markdown_start: windows[0].entity.source_map()?.markdown_start,
+        text_len: 0,
+        parts: Vec::new(),
+    };
+    for window in windows {
+        let map = window.entity.source_map()?;
+        let overlap = source.text_len - window.span.start;
+        for part in map.parts_in(overlap..map.text_len) {
+            let mut part = part.clone();
+            part.range.start = window.span.start + part.range.start.max(overlap);
+            part.range.end += window.span.start;
+            source.parts.push(part);
+        }
+        source.text_len = window.span.end;
+    }
+    Some(source)
+}
+
+/// Only the source map needs the whole run. Release unmatched entity text
+/// before scanning the next file, keeping each selected window just once.
+fn keep_selected(windows: Vec<Window>, selections: &mut [Selection]) -> Vec<Window> {
+    if windows.len() <= 1 {
+        return windows;
+    }
+    let mut slots = vec![None; windows.len()];
+    for selection in selections.iter() {
+        slots[selection.owners.clone()].fill(Some(0));
+    }
+    let mut kept = Vec::new();
+    for (slot, window) in slots.iter_mut().zip(windows) {
+        if slot.is_some() {
+            *slot = Some(kept.len());
+            kept.push(window);
+        }
+    }
+    for selection in selections {
+        let start = slots[selection.owners.start].expect("selected window");
+        selection.owners = start..start + selection.owners.len();
+    }
+    kept
+}
+
 fn matched_windows(
     group: impl Iterator<Item = (Range<usize>, Entity)>,
     hits: &[PatternMatch],
     lines: &[usize],
     request: &PatternSearchRequest,
-) -> Vec<Window> {
+) -> (Vec<Window>, Vec<Selection>) {
     let mut windows = Vec::new();
     let mut covered = 0;
     for (span, entity) in group {
         // Discard fully contained copies. Starts and ends are then both sorted.
         if span.end > covered {
             covered = span.end;
-            windows.push(Window {
-                entity,
-                span,
-                selections: Vec::new(),
-            });
+            windows.push(Window { entity, span });
         }
     }
     let options = &request.options.matching;
+    let mut selections = Vec::new();
     for (hit_index, hit) in hits.iter().enumerate() {
         // Grep records already describe complete lines in the joined text.
         // Compute context there before choosing the owning entity.
@@ -322,32 +373,23 @@ fn matched_windows(
             std::slice::from_ref(&hit.range)
         };
         for range in ranges {
-            let mut start = range.start_byte_offset();
+            let start = range.start_byte_offset();
             let end = range.end_byte_offset();
-            let mut context_start = context.start;
-            loop {
-                let owner = context_window(&windows, start, end, &context, lines);
-                let window = &mut windows[owner];
-                let stop = end.min(window.span.end);
-                window.selections.push(Selection {
-                    hit_index,
-                    span: start - window.span.start..stop - window.span.start,
-                    context: context_start.saturating_sub(window.span.start)
-                        ..context.end.min(window.span.end) - window.span.start,
-                    highlight,
-                });
-                if stop == end {
-                    break;
-                }
-                // Only the first piece of this match needs leading context.
-                // The previous window already displayed everything up to stop.
-                context_start = stop;
-                start = stop;
-            }
+            // Keep one source match even when no single entity can hold it.
+            let first = context_window(&windows, start, end, &context, lines);
+            let last = windows.partition_point(|w| w.span.end < end).max(first);
+            selections.push(Selection {
+                hit_index,
+                owners: first..last + 1,
+                span: start..end,
+                line_start: lines[lines.partition_point(|&offset| offset <= start) - 1],
+                context: context.start.max(windows[first].span.start)
+                    ..context.end.min(windows[last].span.end),
+                highlight,
+            });
         }
     }
-    windows.retain(|window| !window.selections.is_empty());
-    windows
+    (windows, selections)
 }
 
 fn context_window(
@@ -385,54 +427,115 @@ pub(super) fn context_items(
 ) -> EngineResult<Vec<ContextItem>> {
     let mut items = Vec::new();
     for mut matched in matches {
-        // The coordinator applied the global line limit to the original hits.
-        for window in &mut matched.windows {
-            window
-                .selections
-                .retain(|hit| hit.hit_index < matched.hit_offsets.len());
-        }
-        for window in &matched.windows {
-            if !window.selections.is_empty() {
-                items.push(context_item(request, &matched, window)?);
+        // Apply the global line limit before assigning shared context. A
+        // discarded match must never take context from a retained one.
+        matched
+            .selections
+            .retain(|hit| hit.hit_index < matched.hit_offsets.len());
+        // Share one preview when highlights straddle the same line. Assign
+        // context once per group so a third hit cannot reclaim an earlier
+        // highlight's trailing context and show those bytes twice.
+        let mut groups = matched
+            .selections
+            .chunk_by(|a, b| {
+                a.owners == b.owners
+                    || (a.context.end >= b.context.start && a.span.end > b.line_start)
+            })
+            .peekable();
+        let mut covered = 0;
+        while let Some(group) = groups.next() {
+            let start = group
+                .iter()
+                .map(|h| h.context.start)
+                .min()
+                .expect("hit")
+                .max(covered);
+            let mut end = group.iter().map(|h| h.context.end).max().expect("hit");
+            if let Some(next) = groups.peek() {
+                end = end.min(next[0].line_start.max(next[0].context.start));
+            }
+            covered = end;
+            let content = window_text(owners(&matched, group), start..end)?;
+            for view in preview::bounded(&content, start, group) {
+                items.push(context_item(request, &matched, &view)?);
             }
         }
     }
     Ok(items)
 }
 
+fn owners<'a>(matches: &'a EntityMatches, hits: &[Selection]) -> &'a [Window] {
+    let first = hits.iter().map(|h| h.owners.start).min().expect("hit");
+    let last = hits.iter().map(|h| h.owners.end).max().expect("hit");
+    &matches.windows[first..last]
+}
+
+fn window_text(owners: &[Window], span: Range<usize>) -> EngineResult<Cow<'_, str>> {
+    let Range { start, end } = span;
+    if let [owner] = owners
+        && let Content::Text(text) | Content::Code(text) = owner.entity.content()
+    {
+        return Ok(Cow::Borrowed(
+            &text[start - owner.span.start..end - owner.span.start],
+        ));
+    }
+    let mut content = String::with_capacity(end - start);
+    for window in owners {
+        let (Content::Text(text) | Content::Code(text)) = window.entity.content() else {
+            return Err(EngineError::internal("Extracted match has no text"));
+        };
+        let from = start + content.len();
+        let to = end.min(window.span.end);
+        if from < to {
+            content.push_str(&text[from - window.span.start..to - window.span.start]);
+        }
+    }
+    Ok(Cow::Owned(content))
+}
+
 fn context_item(
     request: &PatternSearchRequest,
     matches: &EntityMatches,
-    window: &Window,
+    view: &preview::Preview<'_>,
 ) -> EngineResult<ContextItem> {
-    let entity = &window.entity;
-    let (Content::Text(text) | Content::Code(text)) = entity.content() else {
-        return Err(EngineError::internal("Extracted match has no text"));
+    let selections = view.hits;
+    let owners = owners(matches, selections);
+    let first = owners
+        .partition_point(|w| w.span.end <= view.span.start)
+        .min(owners.len() - 1);
+    let last = owners
+        .partition_point(|w| w.span.start < view.span.end)
+        .max(first + 1);
+    let owners = &owners[first..last];
+    let entity = &owners[0].entity;
+    let project = |span| match &matches.source {
+        Some(map) => ContentRange::project_pdf(map, span),
+        None => ContentRange::project_text(entity, span),
     };
-    let project = |span| ContentRange::project_text(entity, span);
     let mut windows: Vec<Range<usize>> = Vec::new();
-    for hit in &window.selections {
+    for hit in selections {
+        let context = view.clip(&hit.context);
         if let Some(previous) = windows
             .last_mut()
-            .filter(|previous| previous.end >= hit.context.start)
+            .filter(|previous| previous.end >= context.start)
         {
-            previous.end = previous.end.max(hit.context.end);
+            previous.end = previous.end.max(context.end);
+            previous.start = previous.start.min(context.start);
         } else {
-            windows.push(hit.context.clone());
+            windows.push(context);
         }
     }
-    let start = windows.first().expect("matched window").start;
-    let end = windows.last().expect("matched window").end;
     let selection = ContentRange::project_selections(
-        entity,
-        window.selections.iter().map(|hit| hit.span.clone()),
+        project,
+        selections.iter().map(|hit| view.clip(&hit.span)),
     )?;
     let range = if request.paths_selected {
-        // Path lookup still describes the complete owning entity.
-        ContentRange::from_entity(entity)
+        // A path lookup describes all the windows touched by this match.
+        project(owners[0].span.start..owners.last().expect("owner").span.end)?
     } else {
         selection.clone()
     };
+    let mut seen = BTreeSet::new();
     Ok(ContextItem {
         kind: ContextItemKind::LexicalMatch,
         rank: 0,
@@ -440,26 +543,29 @@ fn context_item(
         relative_path: matches.relative_path.clone(),
         range,
         excerpt_range: Some(selection),
-        content_range: project(start..end)?,
-        match_ranges: window
-            .selections
+        content_range: project(view.span.clone())?,
+        match_ranges: selections
             .iter()
             .filter(|hit| hit.highlight)
-            .map(|hit| project(hit.span.clone()))
+            .map(|hit| project(view.clip(&hit.span)))
             .collect::<EngineResult<_>>()?,
         content_windows: windows
             .into_iter()
             .map(project)
             .collect::<EngineResult<_>>()?,
-        pdf_boxes: crate::api::context::result::PdfBox::from_entity(entity),
-        content: text[start..end].to_owned(),
+        pdf_boxes: owners
+            .iter()
+            .flat_map(|w| crate::api::context::result::PdfBox::from_entity(&w.entity))
+            .filter(|b| seen.insert((b.page, b.block)))
+            .collect(),
+        content: view.content.to_owned(),
         outline: None,
         content_role: Some(ContextContentRole::Source),
         status: matches.status,
         score: None,
         matched_by: MatchedBy::Lexical,
         metadata: None,
-        entity_id: Some(entity.id().as_str().to_owned()),
+        entity_id: (owners.len() == 1).then(|| entity.id().as_str().to_owned()),
         container: None,
         trace: None,
         query_groups: Vec::new(),

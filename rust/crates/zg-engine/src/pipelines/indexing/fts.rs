@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     EngineError, EngineResult,
     domain::{Content, Entity, FragmentId, Range as SourceRange},
-    pipelines::document::{is_document, overlapping_text},
+    pipelines::document::{continuous_text, is_document},
 };
 
 pub(super) fn aligned_bodies<'a>(
@@ -17,6 +17,11 @@ pub(super) fn aligned_bodies<'a>(
     tokenizer: &str,
 ) -> EngineResult<HashMap<&'a FragmentId, Content>> {
     let mut aligned = HashMap::new();
+    // N-grams are local character sequences. Extending a fragment to a
+    // whole word would move suffix matches outside its source range.
+    if tokenizer == "ngram" {
+        return Ok(aligned);
+    }
     while let Some((first, rest)) = entities.split_first() {
         entities = rest;
         let Content::Text(body) = first.content() else {
@@ -25,7 +30,7 @@ pub(super) fn aligned_bodies<'a>(
         if !is_document(first) {
             continue;
         }
-        let (text, spans) = overlapping_text(first, body, rest);
+        let (text, spans) = continuous_text(first, body, rest);
         if spans.is_empty() && first.fragments().len() == 1 {
             continue;
         }

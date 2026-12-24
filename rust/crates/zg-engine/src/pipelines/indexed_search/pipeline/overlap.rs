@@ -2,7 +2,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{Content, FtsConfig, MatchedBy, ResolvedSearchRoute, SearchHit, SearchRouteMode};
-use crate::pipelines::document::is_document;
+use crate::{domain::EntityMetadata, pipelines::document::is_document};
 
 /// Compare adjacent windows in source order, then filter in fusion order
 /// before the result cutoff. Independent routes may carry other evidence.
@@ -44,26 +44,47 @@ pub(super) fn deduplicate(
     terms.sort_unstable();
     terms.dedup();
     let mut keep = vec![true; hits.len()];
-    let mut previous = None;
-    for pair in windows.windows(2) {
-        let (file, start, end, left, a) = pair[0];
-        let (other, next, _, right, b) = pair[1];
-        if file != other || end <= next {
-            previous = None;
+    // A new heading leaves a gap even if it has the very same title.
+    // Never infer section identity from the title or the file alone.
+    for section in windows.chunk_by(|left, right| {
+        left.0 == right.0
+            && right.1 <= left.2
+            && hits[left.3].entity.metadata() == hits[right.3].entity.metadata()
+    }) {
+        if section.len() < 2 {
             continue;
         }
-        let a = previous
-            .take()
-            .unwrap_or_else(|| Evidence::collect(a, start, &terms));
-        let b = Evidence::collect(b, next, &terms);
-        // A lower-ranked window may add evidence, but must never displace
-        // a higher-ranked one and let another file take its result slot.
-        if left < right && a.covers(&b) {
-            keep[right] = false;
-        } else if right < left && b.covers(&a) {
-            keep[left] = false;
+        let heading_match = matches!(hits[section[0].3].entity.metadata(),
+            Some(EntityMetadata::Markdown(markdown))
+            if !terms.is_empty() && markdown.heading.as_ref()
+                .is_some_and(|heading| Evidence::collect(heading, 0, &terms).complete));
+        let mut best_title = None;
+        let mut visible = false;
+        let mut previous: Option<(u64, usize, Evidence)> = None;
+        for &(_, start, end, index, text) in section {
+            let evidence = Evidence::collect(text, start, &terms);
+            if heading_match && evidence.sites.is_empty() {
+                // Every fragment inherits this title. Prefer the original
+                // text, retaining one fallback if it wasn't recalled.
+                keep[index] = false;
+                best_title = Some(index.min(best_title.unwrap_or(index)));
+            }
+            visible |= evidence.complete;
+            if let Some((prev_end, prev, other)) = previous
+                && prev_end > start
+            {
+                // Only suppress repeated source words in a lower-ranked hit.
+                if prev < index && other.covers(&evidence) {
+                    keep[index] = false;
+                } else if index < prev && evidence.covers(&other) {
+                    keep[prev] = false;
+                }
+            }
+            previous = Some((end, index, evidence));
         }
-        previous = Some(b);
+        if !visible && let Some(index) = best_title {
+            keep[index] = true;
+        }
     }
     let mut keep = keep.into_iter();
     hits.retain(|_| keep.next().expect("one decision per loaded hit"));

@@ -19,7 +19,7 @@ const DEFAULT_MARKDOWN_CHUNK_CHARS: usize = 3_600;
 pub(super) const DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS: usize = 540;
 // Keep several retrieval windows of context, with stable entity boundaries
 // even when a different embedding model changes the fragment budget.
-pub(super) const MAX_SECTION_ENTITY_CHARS: usize = 4 * DEFAULT_MARKDOWN_CHUNK_CHARS;
+pub(crate) const MAX_SECTION_ENTITY_CHARS: usize = 4 * DEFAULT_MARKDOWN_CHUNK_CHARS;
 // Labels are repeated on each entity and in FTS. Bound them independently of
 // the model's fragment budget. The complete title stays in the source text.
 const MAX_HEADING_CHARS: usize = 512;
@@ -102,30 +102,46 @@ pub(super) fn section_entity_cut(text: &str) -> usize {
     // An entity needs searchable text. Move the boundary through a long
     // separator so both neighbours can retain their share of the whitespace.
     let full = window(text);
-    if let Some(word) = full.split_whitespace().next_back() {
+    // Reserve a whitespace-delimited term as a unit. Punctuation inside a
+    // filename or hyphenated word isn't a boundary for every FTS analyzer.
+    let body = full.trim_end();
+    if let Some(term) = body.split_whitespace().next_back() {
+        let start = body.len() - term.len();
         let remaining = &text[full.len()..];
         if !window(remaining).trim().is_empty() {
             return full.len();
         }
         // A retry can drop the overlap. Reserve a complete token to carry
         // padding, whether it ends the section or separates two paragraphs.
-        let span = full.substr_range(word).expect("word is a source slice");
-        let interior = !remaining.trim().is_empty();
+        // Never rescan the common trailing padding for every interior gap.
+        let interior = !remaining.trim_start().is_empty();
         let fits = |start: usize| window(&text[start..]).len() == text.len() - start;
-        let short_word = utf16_len(word) <= DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS;
-        if !full[..span.start].trim().is_empty() && (fits(span.start) || (interior && short_word)) {
-            return span.start;
+        let short = utf16_len(term) <= DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS;
+        let (last_word, _) = body
+            .split_word_bound_indices()
+            .next_back()
+            .expect("nonempty term");
+        if !full[..start].trim().is_empty()
+            && (fits(start) || (interior && (short || last_word > start)))
+        {
+            return start;
         }
-        if short_word {
+        if short {
             return full.len();
+        }
+        // A whitespace-free paragraph can itself fill the budget. When
+        // the full term and trailing whitespace cannot coexist, keep the
+        // last Unicode word with the trailing whitespace if possible.
+        if last_word > start {
+            return if !interior && fits(last_word) {
+                last_word
+            } else {
+                full.len()
+            };
         }
         // Only use a hard cut for a run longer than the overlap. Keep
         // the bridge across an interior gap or a final, bounded suffix.
-        let last = full[..span.end]
-            .char_indices()
-            .next_back()
-            .expect("nonempty word")
-            .0;
+        let last = body.char_indices().next_back().expect("nonempty word").0;
         let overlap = overlap_start(text, 0..last, DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS);
         if interior || fits(overlap) {
             return last;

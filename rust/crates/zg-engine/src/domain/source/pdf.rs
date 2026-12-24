@@ -144,18 +144,17 @@ impl PdfSourceMap {
             ));
         }
         let mut blocks = self
-            .parts
+            .parts_in(range.clone())
             .iter()
-            .filter(|part| part.range.start < range.end && range.start < part.range.end)
             .map(|part| &part.block)
             .collect::<Vec<_>>();
         if blocks.is_empty() {
+            let next = self
+                .parts
+                .partition_point(|part| part.range.start <= range.start);
             blocks.extend(
                 self.parts
-                    .iter()
-                    .rev()
-                    .find(|part| part.range.start <= range.start)
-                    .or_else(|| self.parts.first())
+                    .get(next.saturating_sub(1))
                     .map(|part| &part.block),
             );
         }

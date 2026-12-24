@@ -15,6 +15,8 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use zg_host_native::NativeScanner;
 
+mod boundaries;
+
 // Supply the output of native page conversion. Entity extraction, binding,
 // fragment projection, and index writes all run through index_workspace.
 struct SurveyPages(Vec<(u32, String)>);
@@ -287,11 +289,18 @@ async fn show_cross_page_match_once() {
 async fn markdown_preserves_final_word_before_trailing_padding() {
     let dir = fixture_with_files(&[], &[]);
     let root = dir.path();
-    let cases = [(14_390, ""), (14_400, ""), (30_000, ""), (30_000, "after")];
-    for (id, (spaces, tail)) in cases.iter().enumerate() {
+    let path = "directory/".repeat(53) + "lib/";
+    let cases = [
+        ("", 14_390, ""),
+        ("", 14_400, ""),
+        ("", 30_000, ""),
+        ("", 30_000, "after"),
+        (path.as_str(), 30_000, "after"),
+    ];
+    for (id, (prefix, spaces, tail)) in cases.iter().enumerate() {
         fs::write(
             root.join(format!("pad-{id}.md")),
-            format!("# H\nquasarx{}{tail}", " ".repeat(*spaces)),
+            format!("# H\n{prefix}quasarx{}{tail}", " ".repeat(*spaces)),
         )
         .expect("Markdown");
     }

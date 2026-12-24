@@ -16,7 +16,7 @@ pub(crate) use service::ExtractionService;
 pub(crate) use service::supports;
 
 // Extraction inputs and results.
-pub(crate) use extractors::extract;
+pub(crate) use extractors::{MAX_SECTION_ENTITY_CHARS, extract};
 pub(crate) use types::ChunkOptions;
 pub(crate) use types::ExtractedEntity;
 pub(crate) use types::ExtractionOutput;

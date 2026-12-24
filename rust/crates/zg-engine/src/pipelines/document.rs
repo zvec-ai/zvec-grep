@@ -1,4 +1,4 @@
-//! Shared source coordinates for overlapping Markdown and PDF windows.
+//! Shared source coordinates for continuous Markdown and PDF windows.
 use std::{borrow::Cow, ops::Range};
 
 use crate::domain::{Content, Entity, EntityMetadata};
@@ -7,10 +7,11 @@ pub(super) fn is_document(entity: &Entity) -> bool {
     entity.source_map().is_some() || matches!(entity.metadata(), Some(EntityMetadata::Markdown(_)))
 }
 
-/// Join only verified overlaps in source order. Adjacent sections are separate
-/// even when their titles and text are identical. The returned ranges describe
-/// the following windows in the joined text; the first one starts at zero.
-pub(super) fn overlapping_text<'a>(
+/// A retry may drop the overlap without breaking the source line. Sections
+/// stay separate because Markdown excludes the LF before each new heading,
+/// leaving a gap even for identical titles. Never synthesize missing bytes.
+/// Returned spans are relative to the start of the first window.
+pub(super) fn continuous_text<'a>(
     first: &Entity,
     text: &'a str,
     following: &[Entity],
@@ -31,7 +32,11 @@ pub(super) fn overlapping_text<'a>(
         else {
             break;
         };
-        if start >= text.len() || next.file_id() != first.file_id() || !is_document(next) {
+        if start > text.len()
+            || next.file_id() != first.file_id()
+            || next.source_map().is_some() != first.source_map().is_some()
+            || next.metadata() != first.metadata()
+        {
             break;
         }
         let shared = (text.len() - start).min(body.len());
