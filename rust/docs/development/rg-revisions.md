@@ -1,6 +1,8 @@
 # Search a Git commit with embedded ripgrep
 
-Run from the root of a Git worktree with the requested objects available locally.
+Run from any directory in a Git worktree with the requested objects available
+locally. The CLI searches that directory and its descendants at the selected
+commit. The Rust API uses the supplied search root.
 
 ```sh
 zg --rg --rev HEAD -F -i 'SearchOptions' -- src/
@@ -14,17 +16,20 @@ ignored files. Symlinks and submodule entries are skipped. No checkout, index
 build, model or running daemon is needed. Direct, server and auto modes all
 run this search locally.
 
-A revision is resolved once per call. Pin a full commit ID across calls when a
-branch might move. gix reads local objects in process for full commit IDs.
-Named revisions, abbreviations and tags use `git rev-parse` to resolve the
-tree. If gix cannot open the repository, Git can supply the tree and blobs via
-`ls-tree` and `cat-file`. A revision search never substitutes working-tree
-files for Git blobs.
+Each query resolves one commit. The embedded gix library reads trees and
+blobs directly and handles branches, tags, abbreviated or full commit IDs
+and expressions such as `HEAD~1`. Commit-message searches such as
+`HEAD^{/fix|revert}` and named references in reftable repositories require
+`git rev-parse` to select the commit.
+Pin a full ID across calls when a branch might move. Unsupported revision
+expressions and unreadable objects return errors. Searches never substitute
+working files for Git blobs.
 
-Use repository-relative paths to select files and directories. As with
-`git grep <pattern> <rev> -- <paths>`, paths absent from the tree are ignored.
+Paths are relative to the search root. Absolute paths inside that root also
+work. As with `git grep <pattern> <rev> -- <paths>`, paths absent from the
+tree are ignored. A directory absent from that commit has no matches.
 Search and `--files` exit with 0 for matches and 1 for no matches. Invalid
-revisions, paths outside the repository and object read errors exit with 2.
+revisions, paths outside the search root and object read errors exit with 2.
 
 Both modes label paths as `REV:path`. Use `--files -0` for NUL-delimited
 paths or `--json` for structured matches. On Unix, ripgrep preserves raw
@@ -45,5 +50,5 @@ and `-m` to limit matches per file.
 From the Rust workspace, run the cross-process tests in a temporary repository.
 
 ```sh
-cargo test --locked -p zg --test rg_revision
+cargo test --locked -p zg-cli --test rg_revision
 ```

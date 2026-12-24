@@ -7,10 +7,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Agent, AgentInstallResult, AgentOptions, InstallError, absolute_path, check_jsonc_server_keys,
-    configure_pi_transport, guidance::GuidanceFile, guidance_body, home_dir, is_managed_command,
-    is_managed_pi_server, is_stdio_args, object_field_mut, parse_json_object,
-    pi_agent_dir_override, read_if_exists, write_json_object,
+    Agent, AgentInstallResult, AgentOptions, FileUpdatePlan, InstallError, Kind, absolute_path,
+    check_jsonc_server_keys, configure_pi_transport, guidance_body, home_dir, is_managed_command,
+    is_managed_pi_server, is_stdio_args, managed_mcp::ManagedMcp, object_field_mut,
+    parse_json_object, pi_agent_dir_override, write_json_object,
 };
 
 const START: &str = "<!-- ZVEC_GREP_OMP_START -->";
@@ -81,34 +81,48 @@ fn ownership(server: &Map<String, Value>) -> Option<String> {
         .then(|| "<!-- zg stdio -->".to_owned())
 }
 
-pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
-    let config = update(Some(options))?;
+pub(super) fn install(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
+    let config = update(plan, Some(options))?;
     Ok(AgentInstallResult {
+        warning: None,
         config_path: Some(config),
         config_note: None,
     })
 }
 
-pub(super) fn uninstall() -> Result<(), InstallError> {
-    update(None).map(|_| ())
+pub(super) fn uninstall(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
+    update(plan, None).map(|_| ())
 }
 
-fn update(options: Option<&AgentOptions>) -> Result<PathBuf, InstallError> {
+fn update(
+    plan: &mut FileUpdatePlan,
+    options: Option<&AgentOptions>,
+) -> Result<PathBuf, InstallError> {
     let home = home()?;
-    let config = home.join("mcp.json");
-    let guidance = GuidanceFile::read(&home.join("AGENTS.md"))?;
-    let source = read_if_exists(&config)?;
+    let integration = ManagedMcp {
+        agent: Agent::Omp,
+        config: home.join("mcp.json"),
+        guidance: home.join("AGENTS.md"),
+        start: START,
+        end: END,
+        dedicated: false,
+    };
+    let config = &integration.config;
+    let guidance = plan.read(&integration.guidance, Kind::Guidance)?;
+    let source = plan.read(config, Kind::Config)?;
     let mut root = if source.trim().is_empty() {
         Map::new()
     } else {
-        let root = parse_json_object(&config, &source)?;
-        check_jsonc_server_keys(&config, &source, "mcpServers", "zvec_grep")?;
+        let root = parse_json_object(config, &source)?;
+        check_jsonc_server_keys(config, &source, "mcpServers", "zvec_grep")?;
         root
     };
-    let servers = object_field_mut(&mut root, "mcpServers", false, &config)?;
+    let servers = object_field_mut(&mut root, "mcpServers", false, config)?;
     let current = servers.get("zvec_grep");
     let saved_marker = guidance
-        .source()
         .trim_start_matches('\u{feff}')
         .lines()
         .skip_while(|line| line.trim() != START)
@@ -138,7 +152,7 @@ fn update(options: Option<&AgentOptions>) -> Result<PathBuf, InstallError> {
             )));
         }
         let mut server = managed.cloned().unwrap_or_default();
-        configure_pi_transport(&mut server, options, &config, Agent::Omp)?;
+        configure_pi_transport(&mut server, options, config, Agent::Omp)?;
         server.entry("enabled").or_insert(json!(true));
         server.insert(
             "timeout".to_owned(),
@@ -163,11 +177,9 @@ fn update(options: Option<&AgentOptions>) -> Result<PathBuf, InstallError> {
         }
         None
     };
-    guidance.update(START, END, block.as_deref(), || {
-        if changed {
-            write_json_object(&config, &root)?;
-        }
-        Ok(())
-    })?;
-    Ok(config)
+    if changed {
+        write_json_object(plan, config, &root)?;
+    }
+    integration.plan_guidance(plan, block.as_deref())?;
+    Ok(integration.config)
 }

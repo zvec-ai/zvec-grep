@@ -1226,6 +1226,7 @@ fn graph_language(formats: &[FileFormat]) -> FileFormat {
                     | FileFormat::Python
                     | FileFormat::Go
                     | FileFormat::Java
+                    | FileFormat::Kotlin
                     | FileFormat::C
                     | FileFormat::Cpp
             )

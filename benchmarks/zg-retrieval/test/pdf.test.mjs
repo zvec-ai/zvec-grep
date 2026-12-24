@@ -14,7 +14,7 @@ const context = {
   ],
 };
 const detail = `${head}File: a.pdf\n${detailHit(1, 1)}${detailHit(3, 2)}\nFile: b.pdf\n${detailHit(2, 1)}`;
-// Matches the current native CLI fixture in zg-cli/src/render.rs.
+// Matches the current native CLI fixture in zg-app/src/render.rs.
 const pointDetail = `Context: /tmp/corpus workspace index
 Coverage: ranked_sample
 Files: 1
