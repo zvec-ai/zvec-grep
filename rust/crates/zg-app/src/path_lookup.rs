@@ -152,7 +152,12 @@ fn write_current_text(
             if options.preview != crate::PreviewMode::Detail
                 && matches!(item.range, ContentRange::Word { .. })
             {
-                crate::render::write_word_rg_preview(writer, item, theme.color)?;
+                crate::render::write_word_rg_preview(
+                    writer,
+                    item,
+                    theme.color,
+                    crate::render::ContextTarget::Cli { terminal },
+                )?;
                 continue;
             }
             if options.preview == crate::PreviewMode::Detail {
@@ -192,7 +197,7 @@ fn write_detail_item(
             || "markdown".to_owned(),
             |heading| format!("heading {heading}"),
         ),
-        Some(EntityMetadata::Word(word)) => word.location_label(),
+        Some(EntityMetadata::Word(_)) => "word".to_owned(),
         None => match item.kind {
             ContextItemKind::LexicalMatch => "lexical_match".to_owned(),
             ContextItemKind::IndexedEntity => "indexed_entity".to_owned(),
@@ -217,13 +222,8 @@ fn write_detail_item(
         &item.range
     };
     if matches!(item.range, ContentRange::Word { .. }) {
-        writeln!(
-            writer,
-            "  {} {}  {} {status}",
-            theme.metadata_label("Location:"),
-            crate::render::format_word_header_bracket(item, range),
-            theme.metadata_label("Status:")
-        )?;
+        crate::render::write_word_fields(writer, item, range, theme)?;
+        writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
     } else {
         writeln!(
             writer,
@@ -273,19 +273,12 @@ fn write_detail_item(
             }
         }
         Some(EntityMetadata::Word(word)) => {
-            writeln!(writer, "  {} word", theme.metadata_label("Kind:"))?;
-            if let Some(heading) = &word.heading {
-                writeln!(writer, "  {} {heading}", theme.metadata_label("Heading:"))?;
-            }
             if let Some(level) = word.level {
                 writeln!(
                     writer,
                     "  {} {level}",
                     theme.metadata_label("Heading level:")
                 )?;
-            }
-            if let Some(scope) = &word.scope {
-                writeln!(writer, "  {} {scope}", theme.metadata_label("Scope:"))?;
             }
         }
         None => {}

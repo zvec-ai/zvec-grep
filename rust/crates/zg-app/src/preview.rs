@@ -167,8 +167,18 @@ impl CompactPreview {
 /// Computes compact preview lines (`short` = 10-line bounded window with 160-char line capping,
 /// `full` = all lines untruncated) together with their exact visible UTF-8 byte spans in `content`.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
+    compact_preview_after_prefix(item, short, 0)
+}
+
+/// Exclude lines already shown in the header before applying the line budget.
+/// Keep all source offsets relative to the original content for page projection.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn compact_preview_after_prefix(
+    item: &ContextItem,
+    short: bool,
+    prefix_lines: usize,
+) -> CompactPreview {
     let max_lines = if short { 10 } else { usize::MAX };
     if !item.content_windows.is_empty() {
         let mut rendered = Vec::new();
@@ -201,6 +211,9 @@ pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
             for (rel_idx, (rel_start, line)) in
                 lines_with_byte_offsets(window_text).into_iter().enumerate()
             {
+                if byte_range.start == 0 && rel_idx < prefix_lines {
+                    continue;
+                }
                 total_window_lines += 1;
                 if rendered.len() >= max_lines {
                     continue;
@@ -281,7 +294,7 @@ pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
             .unwrap_or(1);
         // Surrounding context must not displace fragment lines within the limit.
         let before = 3.min(max_lines.saturating_sub(matched_lines));
-        anchor.saturating_sub(before)
+        anchor.saturating_sub(before).max(prefix_lines)
     } else {
         0
     };
@@ -322,7 +335,7 @@ pub fn compact_preview(item: &ContextItem, short: bool) -> CompactPreview {
     CompactPreview {
         from,
         total_lines,
-        truncated_before: (short && from > 0) || line_truncated_before,
+        truncated_before: (short && from > prefix_lines) || line_truncated_before,
         truncated_after: dropped_trailing_lines || line_truncated_after,
         truncated_between_windows: false,
         lines_truncated_after: dropped_trailing_lines,

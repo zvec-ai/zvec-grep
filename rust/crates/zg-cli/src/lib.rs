@@ -133,7 +133,7 @@ pub enum CommandLine {
 
 #[derive(Clone, Debug, Args)]
 pub struct MediaArgs {
-    /// Signed media handle returned by a prior search result.
+    /// Signed media handle returned by an MCP search. CLI previews omit handles.
     pub handle: String,
     /// Optional workspace root (defaults to current working directory).
     #[arg(long)]

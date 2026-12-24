@@ -11,12 +11,14 @@ use zg_engine::api::context::result::{
 };
 
 use crate::{
-    OutputOptions, PreviewMode, highlight::QueryHighlighter, preview::compact_preview,
+    OutputOptions, PreviewMode, highlight::QueryHighlighter, preview::compact_preview_after_prefix,
     theme::StatusTheme,
 };
 
-use super::media_plan::{
-    MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry, write_media_line,
+use super::{
+    ContextTarget,
+    media_plan::MediaDeliveryPlan,
+    word::{PageLabel, page_label},
 };
 
 /// Optional per-item structured truncation overrides applied BEFORE `preview_pages` projection
@@ -37,7 +39,7 @@ pub(super) fn write_items(
     query: &str,
     options: OutputOptions,
     theme: StatusTheme,
-    target: super::ContextTarget,
+    target: ContextTarget,
     group_idx: usize,
     offset: usize,
     media_plan: Option<&MediaDeliveryPlan>,
@@ -54,13 +56,7 @@ pub(super) fn write_items(
             writeln!(writer)?;
         }
         previous_path_only = path_only;
-        let location = super::context::item_location(item, options.preview, theme, target);
-        let header = format!("#{} {location}", item.rank);
-        if theme.color {
-            writeln!(writer, "\x1b[1;36m{header}\x1b[0m")?;
-        } else {
-            writeln!(writer, "{header}")?;
-        }
+        super::context::write_ranked_header(writer, item, options.preview, theme, target, "")?;
         if path_only {
             super::context::write_item_status(writer, item, options, theme)?;
         } else {
@@ -70,6 +66,7 @@ pub(super) fn write_items(
                 options,
                 &highlighter,
                 theme,
+                target,
                 group_idx,
                 offset + index,
                 media_plan,
@@ -101,16 +98,28 @@ pub(super) fn write_item_preview(
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
-    write_item_preview_with_plan(writer, item, options, highlighter, theme, 0, 0, None, None)
+    write_item_preview_with_plan(
+        writer,
+        item,
+        options,
+        highlighter,
+        theme,
+        ContextTarget::Cli { terminal: false },
+        0,
+        0,
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub(super) fn write_item_preview_with_plan(
+fn write_item_preview_with_plan(
     writer: &mut impl Write,
     item: &ContextItem,
     options: OutputOptions,
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
+    target: ContextTarget,
     group_idx: usize,
     item_idx: usize,
     media_plan: Option<&MediaDeliveryPlan>,
@@ -123,7 +132,12 @@ pub(super) fn write_item_preview_with_plan(
     }
     let short = options.preview == PreviewMode::Short;
     let first = item.content_range.start_line();
-    let mut preview = compact_preview(item, short);
+    let prefix_lines = if short && matches!(target, ContextTarget::Cli { .. }) {
+        super::word::repeated_heading_lines(item)
+    } else {
+        0
+    };
+    let mut preview = compact_preview_after_prefix(item, short, prefix_lines);
     if let Some(max_source_bytes) = overrides
         .and_then(|o| o.item_max_source_bytes.get(&(group_idx, item_idx)))
         .copied()
@@ -245,7 +259,7 @@ pub(super) fn write_item_preview_with_plan(
             theme.metadata_label("note:")
         )?;
     }
-    if short && preview.from > 0 && first.is_none() {
+    if short && preview.from > prefix_lines && first.is_none() {
         writeln!(writer, "  …")?;
     }
     let mut prev_window: Option<usize> = None;
@@ -264,23 +278,21 @@ pub(super) fn write_item_preview_with_plan(
     if preview.lines_truncated_after {
         writeln!(writer, "  …")?;
     }
+    let Some(plan) = media_plan else {
+        return Ok(());
+    };
     let media_limit = overrides
         .and_then(|o| o.item_max_media.get(&(group_idx, item_idx)))
         .copied()
         .unwrap_or(item.media.len())
         .min(item.media.len());
-    for (media_idx, media) in item.media.iter().enumerate().take(media_limit) {
-        let fallback_entry = PlannedMediaEntry {
-            index: Some(media_idx + 1),
-            status: MediaDeliveryStatus::AvailableByHandle {
-                index: media_idx + 1,
-            },
-        };
-        let entry = media_plan
-            .and_then(|plan| plan.get(group_idx, item_idx, media_idx))
-            .unwrap_or(&fallback_entry);
-        write_media_line(writer, media, entry, "", theme)?;
-    }
+    plan.write_lines(
+        writer,
+        &item.media[..media_limit],
+        (group_idx, item_idx),
+        "",
+        theme,
+    )?;
     if item.media.len() > media_limit {
         let omitted = item.media.len() - media_limit;
         let noun = if omitted == 1 { "entry" } else { "entries" };
@@ -358,27 +370,9 @@ pub fn format_word_header_bracket(item: &ContextItem, range: &ContentRange) -> S
         || "body".to_owned(),
         zg_engine::api::context::result::WordMetadata::location_label,
     );
-    let page_suffix = match range {
-        ContentRange::Word {
-            verified_pages,
-            coarse_evidence_pages,
-            ..
-        } => {
-            if !verified_pages.is_empty() {
-                Some(format!("p.{}", format_page_numbers_compact(verified_pages)))
-            } else if !coarse_evidence_pages.is_empty() {
-                Some(format!(
-                    "~p.{}",
-                    format_page_numbers_compact(coarse_evidence_pages)
-                ))
-            } else {
-                word.and_then(|w| w.approx_page).map(|p| format!("~p.{p}"))
-            }
-        }
-        _ => word.and_then(|w| w.approx_page).map(|p| format!("~p.{p}")),
-    };
-    match page_suffix {
-        Some(pages) => format!("[{label} | {pages}]"),
+    match page_label(word, range) {
+        Some(PageLabel::Verified(pages)) => format!("[{label} | p.{pages}]"),
+        Some(PageLabel::Approximate(pages)) => format!("[{label} | ~p.{pages}]"),
         None => format!("[{label}]"),
     }
 }

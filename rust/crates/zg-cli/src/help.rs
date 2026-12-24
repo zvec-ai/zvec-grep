@@ -190,6 +190,7 @@ is required. Use -g 'auth.ts' to select files by name.
 Result options:
   --limit <n>                       Maximum results per group (default: 7)
   --preview <none|short|full|detail> Indexed output detail (default: short)
+  --export-media <dir>              Save embedded images and rendered formulas from Word hits
   --color <auto|always|never>       Color output (default: auto)
   --debug                           Print diagnostics to stderr
   --trace                           Include per-hit indexed search trace
@@ -204,6 +205,10 @@ Result options:
 Preview modes: none keeps one source line; short uses compact bounded source;
 full shows each complete indexed entity; detail adds metadata, outlines, and file grouping.
 Full previews do not expand beyond the matched entity.
+Word previews omit media details and handles. The section field shows the heading
+path when available. The location field identifies the document part and range.
+For example, "location: body paragraphs=68-72 page_approx=4" refers to paragraphs
+68 through 72 near page 4. Verified pages use page=4.
 Image hits show one ranked path per line by default. Supported terminals make
 the path clickable. Use --preview detail for image format and byte count.
 Multi-query results start each nonempty group with its original query and position.

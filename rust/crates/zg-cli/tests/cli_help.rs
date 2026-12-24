@@ -117,6 +117,9 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
     assert!(help.contains("zg --rg --help"));
     assert!(help.contains("--sort path"));
     assert!(help.contains("default: short"));
+    assert!(help.contains("--export-media <dir>"));
+    assert!(help.contains("Word previews omit media details and handles"));
+    assert!(help.contains("location: body paragraphs=68-72 page_approx=4"));
     assert!(help.contains("Image hits show one ranked path per line by default"));
     assert!(help.contains("--preview detail for image format and byte count"));
     assert!(!help.contains("--human"));

@@ -27,7 +27,7 @@ pub enum MediaDeliveryStatus {
     },
     /// Deduplicated against an earlier image `#target_index` (same `blob_sha256`) in this response.
     Deduplicated { target_index: usize },
-    /// Available on demand via signed `handle` (CLI text output where inline image blocks are not rendered).
+    /// Available on demand via signed `handle` when inline image blocks are not rendered.
     AvailableByHandle { index: usize },
     /// Omitted from inline delivery with an explicit reason.
     Omitted { reason: String },
@@ -104,7 +104,7 @@ impl MediaDeliveryPlan {
         out
     }
 
-    /// Build the default text-mode plan for CLI rendering (no inline binary image blocks):
+    /// Build a text-mode plan for MCP handles or explicit CLI media export:
     /// assigns unified global `#1..#N` across all hits/groups and deduplicates by `blob_sha256`.
     #[must_use]
     pub fn for_text_output(result: &ContextResult) -> Self {
@@ -155,9 +155,31 @@ impl MediaDeliveryPlan {
 
         plan
     }
+
+    pub(super) fn write_lines(
+        &self,
+        writer: &mut impl Write,
+        media: &[ContextMediaItem],
+        (group_idx, item_idx): (usize, usize),
+        indent: &str,
+        theme: StatusTheme,
+    ) -> io::Result<()> {
+        for (media_idx, entry) in media.iter().enumerate() {
+            let index = media_idx + 1;
+            let fallback = PlannedMediaEntry {
+                index: Some(index),
+                status: MediaDeliveryStatus::AvailableByHandle { index },
+            };
+            let delivery = self
+                .get(group_idx, item_idx, media_idx)
+                .unwrap_or(&fallback);
+            write_media_line(writer, entry, delivery, indent, theme)?;
+        }
+        Ok(())
+    }
 }
 
-pub(crate) fn write_media_line(
+fn write_media_line(
     writer: &mut impl Write,
     media: &ContextMediaItem,
     entry: &PlannedMediaEntry,

@@ -12,7 +12,7 @@ use zg_engine::api::context::{
     options::{CollectionKind, FileCategory},
     result::{
         ContentRange, ContextCoverage, ContextItem, ContextItemKind, ContextItemStatus,
-        EmptyReason, EntityMetadata, IndexResultGroup,
+        EmptyReason, EntityMetadata, IndexResultGroup, WordPageCompleteness,
     },
 };
 
@@ -28,10 +28,7 @@ use crate::{
     theme::StatusTheme,
 };
 
-use super::{
-    compact::CompactRenderOverrides,
-    media_plan::{MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry, write_media_line},
-};
+use super::{compact::CompactRenderOverrides, media_plan::MediaDeliveryPlan};
 
 pub(super) fn write(
     writer: &mut impl Write,
@@ -43,13 +40,10 @@ pub(super) fn write(
 ) -> io::Result<()> {
     let terminal = target.terminal();
     let theme = StatusTheme::new(options.color, terminal);
-    let default_plan;
-    let media_plan = if let Some(plan) = explicit_media_plan {
-        plan
-    } else {
-        default_plan = MediaDeliveryPlan::for_text_output(result);
-        &default_plan
-    };
+    // CLI previews are text-only. MCP can offer handles even without inline attachments.
+    let default_plan = (matches!(target, ContextTarget::Mcp) && explicit_media_plan.is_none())
+        .then(|| MediaDeliveryPlan::for_text_output(result));
+    let media_plan = explicit_media_plan.or(default_plan.as_ref());
     if options.preview == PreviewMode::Detail {
         return write_detail(writer, result, options, theme, target, media_plan);
     }
@@ -228,7 +222,39 @@ impl ContextTarget {
     }
 }
 
-pub(super) fn item_location(
+fn header_range(item: &ContextItem, preview: PreviewMode) -> &ContentRange {
+    if preview == PreviewMode::None
+        && let Some(container) = &item.container
+    {
+        &container.range
+    } else {
+        &item.range
+    }
+}
+
+pub(super) fn write_ranked_header(
+    writer: &mut impl Write,
+    item: &ContextItem,
+    preview: PreviewMode,
+    theme: StatusTheme,
+    target: ContextTarget,
+    score: &str,
+) -> io::Result<()> {
+    let location = item_location(item, preview, theme, target);
+    let header = format!("#{}{score} {location}", item.rank);
+    if theme.color && matches!(preview, PreviewMode::Short | PreviewMode::Full) {
+        writeln!(writer, "\x1b[1;36m{header}\x1b[0m")?;
+    } else {
+        writeln!(writer, "{header}")?;
+    }
+    let range = header_range(item, preview);
+    if matches!(target, ContextTarget::Cli { .. }) && matches!(range, ContentRange::Word { .. }) {
+        super::write_word_fields(writer, item, range, theme)?;
+    }
+    Ok(())
+}
+
+fn item_location(
     item: &ContextItem,
     preview: PreviewMode,
     theme: StatusTheme,
@@ -247,12 +273,14 @@ pub(super) fn item_location(
         return label;
     }
 
-    let range = match preview {
-        PreviewMode::Detail => return path.to_string(),
-        PreviewMode::None => item.container.as_ref().map_or(&item.range, |c| &c.range),
-        PreviewMode::Short | PreviewMode::Full => &item.range,
-    };
+    if preview == PreviewMode::Detail {
+        return path.to_string();
+    }
+    let range = header_range(item, preview);
     if matches!(range, ContentRange::Word { .. }) {
+        if matches!(target, ContextTarget::Cli { .. }) {
+            return path.to_string();
+        }
         return format!(
             "{path} {}",
             super::compact::format_word_header_bracket(item, range)
@@ -279,21 +307,12 @@ fn write_items(
     target: ContextTarget,
     group_idx: usize,
     offset: usize,
-    media_plan: &MediaDeliveryPlan,
+    media_plan: Option<&MediaDeliveryPlan>,
     overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     if matches!(options.preview, PreviewMode::Short | PreviewMode::Full) {
         return super::compact::write_items(
-            writer,
-            items,
-            query,
-            options,
-            theme,
-            target,
-            group_idx,
-            offset,
-            Some(media_plan),
-            overrides,
+            writer, items, query, options, theme, target, group_idx, offset, media_plan, overrides,
         );
     }
     if items.is_empty() {
@@ -314,8 +333,7 @@ fn write_items(
         } else {
             String::new()
         };
-        let location = item_location(item, options.preview, theme, target);
-        writeln!(writer, "#{}{score} {location}", item.rank)?;
+        write_ranked_header(writer, item, options.preview, theme, target, &score)?;
         write_item_status(writer, item, options, theme)?;
         if !path_only {
             write_item_preview(
@@ -361,7 +379,7 @@ fn write_item_preview(
     theme: StatusTheme,
     group_idx: usize,
     item_idx: usize,
-    media_plan: &MediaDeliveryPlan,
+    media_plan: Option<&MediaDeliveryPlan>,
 ) -> io::Result<()> {
     let outline = outline_lines(item, options.preview);
     let source = source_lines(item, options.preview, highlighter);
@@ -464,17 +482,8 @@ fn write_item_preview(
     for line in source {
         writeln!(writer, "{line}")?;
     }
-    for (media_idx, media) in item.media.iter().enumerate() {
-        let fallback_entry = PlannedMediaEntry {
-            index: Some(media_idx + 1),
-            status: MediaDeliveryStatus::AvailableByHandle {
-                index: media_idx + 1,
-            },
-        };
-        let entry = media_plan
-            .get(group_idx, item_idx, media_idx)
-            .unwrap_or(&fallback_entry);
-        write_media_line(writer, media, entry, "", theme)?;
+    if let Some(plan) = media_plan {
+        plan.write_lines(writer, &item.media, (group_idx, item_idx), "", theme)?;
     }
     Ok(())
 }
@@ -522,7 +531,7 @@ fn write_detail(
     options: OutputOptions,
     theme: StatusTheme,
     target: ContextTarget,
-    media_plan: &MediaDeliveryPlan,
+    media_plan: Option<&MediaDeliveryPlan>,
 ) -> io::Result<()> {
     let heading_theme = target.terminal().then_some(theme);
     let grouped = !result.group_results.is_empty();
@@ -623,7 +632,7 @@ fn write_detail_items(
     target: ContextTarget,
     group_idx: usize,
     offset: usize,
-    media_plan: &MediaDeliveryPlan,
+    media_plan: Option<&MediaDeliveryPlan>,
 ) -> io::Result<()> {
     let mut files: Vec<Vec<(usize, &ContextItem)>> = Vec::new();
     for (index, item) in items.iter().enumerate() {
@@ -659,7 +668,7 @@ fn write_detail_items(
                 writer,
                 "\n  {} {}{score}",
                 StatusTheme::accent(&format!("#{}", item.rank)),
-                summary(item)
+                summary(item, target)
             )?;
             let status = match item.status {
                 ContextItemStatus::Fresh => "fresh",
@@ -688,13 +697,25 @@ fn write_detail_items(
                     unavailable_reasons,
                     ..
                 } => {
-                    writeln!(
-                        writer,
-                        "  {} {}",
-                        theme.metadata_label("Location:"),
-                        super::compact::format_word_header_bracket(item, &item.range)
-                    )?;
-                    if !verified_pages.is_empty() || !coarse_evidence_pages.is_empty() {
+                    match target {
+                        ContextTarget::Cli { .. } => {
+                            super::write_word_fields(writer, item, &item.range, theme)?;
+                        }
+                        ContextTarget::Mcp => writeln!(
+                            writer,
+                            "  {} {}",
+                            theme.metadata_label("Location:"),
+                            super::compact::format_word_header_bracket(item, &item.range)
+                        )?,
+                    }
+                    // Keep mixed evidence and incomplete pagination visible in detailed output.
+                    let extra_evidence = !verified_pages.is_empty()
+                        && (!coarse_evidence_pages.is_empty()
+                            || *completeness != WordPageCompleteness::Complete);
+                    if extra_evidence
+                        || (matches!(target, ContextTarget::Mcp)
+                            && (!verified_pages.is_empty() || !coarse_evidence_pages.is_empty()))
+                    {
                         writeln!(
                             writer,
                             "  {} {}",
@@ -732,7 +753,7 @@ fn write_detail_items(
                     StatusTheme::accent(&range_label(range))
                 )?;
             }
-            for line in metadata_lines(item, theme) {
+            for line in metadata_lines(item, theme, target) {
                 writeln!(writer, "  {line}")?;
             }
             write_pdf_boxes(writer, item, theme)?;
@@ -750,17 +771,8 @@ fn write_detail_items(
                     }
                 }
             }
-            for (media_idx, media) in item.media.iter().enumerate() {
-                let fallback_entry = PlannedMediaEntry {
-                    index: Some(media_idx + 1),
-                    status: MediaDeliveryStatus::AvailableByHandle {
-                        index: media_idx + 1,
-                    },
-                };
-                let entry = media_plan
-                    .get(group_idx, item_idx, media_idx)
-                    .unwrap_or(&fallback_entry);
-                write_media_line(writer, media, entry, "  ", theme)?;
+            if let Some(plan) = media_plan {
+                plan.write_lines(writer, &item.media, (group_idx, item_idx), "  ", theme)?;
             }
             if options.trace
                 && let Some(trace) = trace(item)
@@ -807,7 +819,7 @@ fn write_pdf_boxes(
     Ok(())
 }
 
-fn metadata_lines(item: &ContextItem, theme: StatusTheme) -> Vec<String> {
+fn metadata_lines(item: &ContextItem, theme: StatusTheme, target: ContextTarget) -> Vec<String> {
     if matches!(item.range, ContentRange::Pdf { .. }) {
         return vec![format!("{} text/native", theme.metadata_label("Kind:"))];
     }
@@ -849,9 +861,11 @@ fn metadata_lines(item: &ContextItem, theme: StatusTheme) -> Vec<String> {
             }
         }
         Some(EntityMetadata::Word(word)) => {
-            lines.push(format!("{} word", theme.metadata_label("Kind:")));
-            if let Some(heading) = &word.heading {
-                lines.push(format!("{} {heading}", theme.metadata_label("Heading:")));
+            if matches!(target, ContextTarget::Mcp) {
+                lines.push(format!("{} word", theme.metadata_label("Kind:")));
+                if let Some(heading) = &word.heading {
+                    lines.push(format!("{} {heading}", theme.metadata_label("Heading:")));
+                }
             }
             if let Some(level) = word.level {
                 lines.push(format!(
@@ -859,7 +873,9 @@ fn metadata_lines(item: &ContextItem, theme: StatusTheme) -> Vec<String> {
                     theme.metadata_label("Heading level:")
                 ));
             }
-            if let Some(scope) = &word.scope {
+            if matches!(target, ContextTarget::Mcp)
+                && let Some(scope) = &word.scope
+            {
                 lines.push(format!("{} {scope}", theme.metadata_label("Scope:")));
             }
         }
@@ -868,7 +884,7 @@ fn metadata_lines(item: &ContextItem, theme: StatusTheme) -> Vec<String> {
     lines
 }
 
-fn summary(item: &ContextItem) -> String {
+fn summary(item: &ContextItem, target: ContextTarget) -> String {
     match &item.metadata {
         Some(EntityMetadata::Code(code)) => {
             let kind = code.symbol_type.map_or_else(|| "code".into(), enum_label);
@@ -880,6 +896,9 @@ fn summary(item: &ContextItem) -> String {
             .heading
             .as_ref()
             .map_or_else(|| "markdown".into(), |heading| format!("heading {heading}")),
+        Some(EntityMetadata::Word(_)) if matches!(target, ContextTarget::Cli { .. }) => {
+            "word".into()
+        }
         Some(EntityMetadata::Word(word)) => word.location_label(),
         None => enum_label(item.kind),
     }
