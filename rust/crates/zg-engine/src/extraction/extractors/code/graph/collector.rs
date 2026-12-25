@@ -4645,6 +4645,9 @@ fn decltype_result_type(node: Node<'_>, source: &[u8], context: &WalkContext) ->
 mod tests {
     use super::*;
 
+    // A nonzero ordinal exposes bindings accidentally attributed to the first entity.
+    const BINDING_OWNER: usize = 1;
+
     #[test]
     fn file_binding_scan_stops_at_callable_and_class_bodies() {
         for (format, grammar, source) in [
@@ -4903,10 +4906,9 @@ mod tests {
         parser.set_language(lang).expect("grammar loads");
         let tree = parser.parse(source, None).expect("parses");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
         scan_binding_declarations(
             tree.root_node(),
-            owner,
+            BINDING_OWNER,
             source.as_bytes(),
             format,
             &mut context,
@@ -4916,6 +4918,7 @@ mod tests {
             .name_edges()
             .iter()
             .map(|edge| {
+                assert_eq!(edge.owner_index, BINDING_OWNER);
                 (
                     edge.ref_name.clone(),
                     edge.bound_type.clone().expect("bound type"),
@@ -5116,7 +5119,6 @@ mod tests {
         }
         let class_node = class_node.expect("class found");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
         // The class scan skips the method subtrees its members own, exactly as
         // the production walk bounds it.
         let boundary = |node: Node<'_>| {
@@ -5127,7 +5129,7 @@ mod tests {
         };
         scan_binding_declarations(
             class_node,
-            owner,
+            BINDING_OWNER,
             source.as_bytes(),
             FileFormat::Python,
             &mut context,
@@ -5137,6 +5139,7 @@ mod tests {
             .name_edges()
             .iter()
             .map(|edge| {
+                assert_eq!(edge.owner_index, BINDING_OWNER);
                 (
                     edge.ref_name.clone(),
                     edge.bound_type.clone().expect("bound type"),
@@ -5198,7 +5201,6 @@ class Char:
             .find(|child| child.kind() == "decorated_definition")
             .expect("decorated declaration");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
         let boundary = |node: Node<'_>| {
             matches!(
                 node.kind(),
@@ -5207,7 +5209,7 @@ class Char:
         };
         scan_binding_declarations(
             declaration,
-            owner,
+            BINDING_OWNER,
             source.as_bytes(),
             FileFormat::Python,
             &mut context,
@@ -5217,6 +5219,7 @@ class Char:
             .name_edges()
             .iter()
             .map(|edge| {
+                assert_eq!(edge.owner_index, BINDING_OWNER);
                 (
                     edge.ref_name.clone(),
                     edge.bound_type.clone().expect("bound type"),
@@ -5487,10 +5490,9 @@ class Char:
             let tree = parser.parse(source, None).expect("parses");
             let mut context = WalkContext::new();
             scan_return_types(tree.root_node(), source.as_bytes(), format, &mut context);
-            let owner = context.next_entity_index();
             scan_binding_declarations(
                 tree.root_node(),
-                owner,
+                BINDING_OWNER,
                 source.as_bytes(),
                 format,
                 &mut context,

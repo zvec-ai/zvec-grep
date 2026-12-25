@@ -158,8 +158,7 @@ class Service(val client: Client?) : Base<Int>(), Handler {
         .iter()
         .filter(|e| e.ref_kind == GraphEdgeKind::Calls)
         .map(|e| {
-            let Some(EntityMetadata::Code(owner)) =
-                test_metadata(&output.fragments[graph.head_fragment_indices[e.owner_index]])
+            let Some(EntityMetadata::Code(owner)) = test_metadata(&output.fragments[e.owner_index])
             else {
                 panic!("owner")
             };
@@ -1480,6 +1479,45 @@ fn a_local_objects_properties_do_not_shadow_the_files_own_function() {
 }
 
 #[test]
+fn object_members_and_nested_functions_keep_their_call_owners() {
+    use crate::domain::GraphEdgeKind;
+
+    let source = test_source(
+        &[FileFormat::TypeScript],
+        "members.ts",
+        r"function before() {}
+export const api = {
+    first() { start(); function nested() { work(); } },
+    second() { finish(); }
+};",
+    );
+    let output = extract_for_indexing(source, ChunkOptions::default()).expect("extraction");
+    let graph = output.graph.expect("code graph");
+    let name = |ordinal: usize| {
+        let Some(EntityMetadata::Code(code)) = test_metadata(&output.fragments[ordinal]) else {
+            panic!("expected a code entity")
+        };
+        code.symbol_name.as_deref().expect("named entity")
+    };
+    let calls = graph
+        .pending
+        .iter()
+        .filter(|edge| edge.ref_kind == GraphEdgeKind::Calls)
+        .map(|edge| (name(edge.owner_index), edge.ref_name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [("first", "start"), ("second", "finish"), ("nested", "work")]
+    );
+    assert_eq!(graph.contains.len(), 1);
+    let edge = &graph.contains[0];
+    assert_eq!(
+        (name(edge.source_index), name(edge.target_index)),
+        ("first", "nested")
+    );
+}
+
+#[test]
 fn object_literal_members_keep_last_property_wins_at_scale() {
     // Every key but the last is overwritten by a later property of its
     // name: one scan of the literal answers all of them.
@@ -2658,7 +2696,7 @@ fn keeps_unowned_callbacks_searchable_without_local_symbols() {
                 assert_source_backed(&source, entity);
             }
             if let Some(graph) = output.graph {
-                assert_eq!(graph.head_fragment_indices.len(), names.len());
+                assert_eq!(graph.entity_count, names.len());
             }
         }
     }
@@ -3533,12 +3571,8 @@ fn partitions_in_file_references_after_the_walk() {
     let extracted = extract_for_indexing(source, ChunkOptions::default()).expect("extracts");
     let graph = extracted.graph.expect("code walk produces a graph");
 
-    // Entities in walk order: Widget = 0, constructor = 1, main = 2. Head
-    // fragment indices strictly increase because every entity appends at
-    // least one fragment.
-    let heads = &graph.head_fragment_indices;
-    assert_eq!(heads.len(), 3);
-    assert!(heads.windows(2).all(|pair| pair[0] < pair[1]));
+    // Entities in walk order: Widget = 0, constructor = 1, main = 2.
+    assert_eq!(graph.entity_count, 3);
 
     // The constructor's containment under the class passes through.
     assert_eq!(graph.contains.len(), 1);
