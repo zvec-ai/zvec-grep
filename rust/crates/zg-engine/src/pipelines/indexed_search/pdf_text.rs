@@ -8,8 +8,8 @@ use crate::{
     domain::{Content, FileId},
 };
 
-pub(super) fn collect(
-    hits: &[SearchHit],
+pub(super) fn collect<'a>(
+    hits: impl Iterator<Item = &'a SearchHit>,
     pages: &BTreeSet<(FileId, u32)>,
 ) -> EngineResult<BTreeMap<(FileId, u32), String>> {
     let mut parts: BTreeMap<_, Vec<_>> = pages.iter().map(|&key| (key, Vec::new())).collect();

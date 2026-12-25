@@ -49,8 +49,6 @@ pub mod options {
 
     use serde::{Deserialize, Serialize};
 
-    pub(crate) const PDF_PAGE_POOL: usize = 20;
-
     /// An encoded image supplied independently of the workspace being searched.
     #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
     #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
@@ -255,9 +253,6 @@ pub mod options {
         pub inspect_index_status: bool,
         pub trace: bool,
         pub prefer_symbol: bool,
-        /// Rerank up to 20 distinct PDF pages for one Hybrid query. Limit counts pages.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        pub pdf_pages: bool,
         /// Temporary filter over indexed files; does not alter workspace selection.
         #[serde(default)]
         pub filter: QueryFilter,
@@ -353,8 +348,7 @@ pub mod options {
         /// Whether this input and target selection permit a lexical-only fallback.
         #[must_use]
         pub fn can_use_fts_only(&self) -> bool {
-            !self.pdf_pages
-                && self.query_image.is_none()
+            self.query_image.is_none()
                 && (self.target_kinds.is_empty()
                     || self
                         .target_kinds
@@ -410,57 +404,7 @@ pub mod options {
             })
         }
 
-        /// Check the optional page mode before resolving models or requesting consent.
-        ///
-        /// # Errors
-        /// Returns an error for incompatible search options or an invalid page limit.
-        pub fn validate_pdf_pages(&self) -> crate::EngineResult<()> {
-            if !self.pdf_pages {
-                return Ok(());
-            }
-            if self.rg
-                || self.query_image.is_some()
-                || self.query.iter().chain(&self.queries).count() != 1
-                || !self.routes.is_empty()
-                || self.fuse
-                || self.prefer_symbol
-                || self.trace
-                || self.target_kinds.contains(&CollectionKind::Image)
-                || !self.filter.symbol_types.is_empty()
-            {
-                return Err(crate::EngineError::invalid_argument(
-                    "PDF pages require a single Hybrid text query without fusion, symbol options, images or trace",
-                ));
-            }
-            if !self.filter.included_formats.is_empty()
-                && !self.filter.included_formats.contains(&FileFormat::Pdf)
-            {
-                return Err(crate::EngineError::invalid_argument(
-                    "PDF page mode requires a file format filter that includes PDF",
-                ));
-            }
-            if self
-                .limit
-                .is_some_and(|n| !(1..=PDF_PAGE_POOL).contains(&n))
-            {
-                return Err(crate::EngineError::invalid_argument(format!(
-                    "PDF page limit must be between 1 and {PDF_PAGE_POOL}"
-                )));
-            }
-            Ok(())
-        }
-
-        /// Apply the same PDF restriction during consent, model selection and retrieval.
-        pub(crate) fn indexed_filter(&self) -> std::borrow::Cow<'_, QueryFilter> {
-            let mut filter = std::borrow::Cow::Borrowed(&self.filter);
-            if self.pdf_pages {
-                filter.to_mut().included_formats = vec![FileFormat::Pdf];
-            }
-            filter
-        }
-
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
-            self.validate_pdf_pages()?;
             if self.query_image.is_some()
                 && (self.query.is_some()
                     || !self.queries.is_empty()
@@ -548,7 +492,6 @@ pub mod options {
                 inspect_index_status: false,
                 trace: false,
                 prefer_symbol: false,
-                pdf_pages: false,
                 filter: QueryFilter::default(),
                 globs: Vec::new(),
                 insensitive_globs: Vec::new(),
@@ -1049,22 +992,23 @@ pub mod result {
         /// without changing the source coordinates. Empty means all content.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub content_windows: Vec<ContentRange>,
-        /// Entity block geometry for detailed PDF presentation.
+        /// Block geometry for the returned PDF source.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub pdf_boxes: Vec<PdfBox>,
-        /// Stored entity, page-local source excerpt, or lexical context window.
+        /// Indexed entity text (one page-local slice for PDFs) or lexical context.
         pub content: String,
         /// Optional structural context supplied with the retrieved source.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub outline: Option<String>,
         pub content_role: Option<ContextContentRole>,
         pub status: ContextItemStatus,
-        /// Indexed code hits carry their rule-ranking score. PDF page results fuse the
+        /// Indexed code hits carry their rule-ranking score. Reranked PDF pages fuse the
         /// first contributing entity rank with the page's BM25 rank. Other indexed hits
         /// carry their raw reciprocal rank fusion score. Use `rank` to order mixed results.
         pub score: Option<f64>,
         pub matched_by: MatchedBy,
         pub metadata: Option<EntityMetadata>,
+        /// Source entity. Two PDF pages can come from the same entity.
         pub entity_id: Option<String>,
         pub container: Option<ContextContainer>,
         pub trace: Option<SearchHitTrace>,
@@ -1114,8 +1058,6 @@ pub mod result {
     #[serde(rename_all = "snake_case")]
     pub enum ContextItemKind {
         IndexedEntity,
-        /// A single physical page with text from its first supporting entity.
-        PdfPage,
         LexicalMatch,
     }
 

@@ -109,6 +109,7 @@ fn fixture_hit(
         .expect("file"),
         evidence: vec![],
         nested_excerpt: None,
+        pdf_page: None,
         covered_hits: Vec::new(),
         rank,
         score,

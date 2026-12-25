@@ -106,7 +106,7 @@ macro_rules! search_routing_rules {
         "- `query` creates one primary hybrid FTS-plus-vector group; `queries` creates one or more primary hybrid groups; `fts` and `vector` add supplemental lexical-only or semantic-only route groups. These are retrieval routes, not hard constraints. Without `fuse`, each query group keeps its ranked results; set `fuse: true` to collapse every group into one ranked search plan.\n",
         "- Use `queryImage` alone for visual similarity. Select `kinds` to restrict results to text (including code) or images. Each embedding model has its own ranking and `limit`.\n",
         "- For a fused mixed search, use arguments such as {\"root\":\"/absolute/workspace\",\"query\":\"how are results ranked and fused\",\"fts\":[\"RRF\",\"score\"],\"fuse\":true}.\n",
-        "- Search results include bounded source snippets by default. Set preview: \"full\" for the complete stored entity, or its text on one page when pdfPages is enabled. Treat sufficient returned content as already-read evidence, and open only the cited file or range when a required detail falls outside it.\n",
+        "- Search results include bounded source snippets by default. Set preview: \"full\" for the complete stored entity or, for PDFs, only the first matching entity's text on the returned page. Treat sufficient returned content as already-read evidence, and open only the cited file or range when a required detail falls outside it.\n",
         "- If semantic retrieval remains irrelevant, fall back to ", $exact, ".\n",
         "- Stop searching once the available evidence is sufficient for the requested task. Continue only to resolve a material gap or ambiguity; do not repeat similar searches or broaden the investigation merely to reconfirm what is already established.\n",
         "- Do not launch a sub-agent solely to locate workspace material.\n",
@@ -550,7 +550,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return the complete stored entity, or its text on one page with pdfPages. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets. PDF results show one hit per physical page. Set preview: \"full\" for the complete stored entity or, for PDFs, only the first matching entity's text on the returned page. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -1093,12 +1093,8 @@ pub struct SearchInput {
     /// Maximum hits per query group or fused plan, applied separately to each model.
     #[schemars(range(min = 1, max = 50), extend("type" = "integer"))]
     pub limit: Option<usize>,
-    /// Return only PDF pages for one hybrid text query. Omit `fuse`, `trace` and symbol options.
-    /// Rerank up to 20 distinct pages from 40 hits with BM25 and rank fusion.
-    /// Limit counts pages (1-20, default 10). Previews use the first hit's text on that page.
-    #[schemars(extend("type" = "boolean"))]
-    pub pdf_pages: Option<bool>,
-    /// Short previews bound snippets. Full previews show the stored entity or its page-local text with pdfPages.
+    /// Short previews show bounded snippets. Full previews show the stored entity,
+    /// limited for PDF hits to the first matching entity's text on the returned page.
     #[serde(default)]
     pub preview: SearchPreview,
     /// Ordered path glob rules; later matching rules take precedence.
@@ -1948,7 +1944,6 @@ impl SearchInput {
             queries,
             routes,
             fuse: self.fuse.unwrap_or(false),
-            pdf_pages: self.pdf_pages.unwrap_or(false),
             limit: self.limit,
             auto_update,
             refresh: Some(if matches!(self.freshness, FreshnessInput::WaitForFresh) {
@@ -2001,9 +1996,6 @@ impl SearchInput {
         {
             return Err("modifiedAfter must not be later than modifiedBefore".to_owned());
         }
-        request
-            .validate_pdf_pages()
-            .map_err(|error| error.message().to_owned())?;
         Ok(request)
     }
 }
@@ -2953,7 +2945,6 @@ mod tests {
             fts: Some(vec!["run".to_owned()]),
             vector: None,
             limit: Some(8),
-            pdf_pages: None,
             preview: super::SearchPreview::Short,
             globs: Some(super::GlobListInput::Strings(vec!["*.rs".into()])),
             file_types: None,
@@ -3220,7 +3211,6 @@ mod tests {
             ("fts", serde_json::json!("bike")),
             ("vector", serde_json::json!("bike")),
             ("fuse", serde_json::json!(true)),
-            ("pdfPages", serde_json::json!(true)),
             ("preferSymbol", serde_json::json!(true)),
         ] {
             let mut mixed = request(image.clone());
@@ -3330,44 +3320,11 @@ mod tests {
         assert_eq!(request.root, Some(test_root()));
         assert_eq!(request.queries, ["call chain"]);
         assert_eq!(request.routes.len(), 1);
-        assert!(!request.pdf_pages);
         assert!(request.auto_update);
         assert_eq!(request.filter.globs[0].pattern, "*.rs");
         assert!(request.fuse);
         assert!(request.prefer_symbol);
         assert!(request.trace);
-    }
-
-    #[test]
-    fn pdf_pages_accepts_one_hybrid_text_query_with_an_optional_page_limit() {
-        use serde_json::json;
-        let base = json!({"root": test_root(), "query": "sick leave", "pdfPages": true});
-        let map = |value| {
-            serde_json::from_value::<SearchInput>(value)
-                .expect("search")
-                .into_request()
-        };
-        let request = map(base.clone()).expect("PDF query");
-        assert!(request.pdf_pages);
-        assert_eq!(request.limit, None);
-        assert_eq!(request.queries, ["sick leave"]);
-        let mut bounded = base.clone();
-        bounded["limit"] = json!(20);
-        assert_eq!(map(bounded).expect("max page limit").limit, Some(20));
-        for (field, value) in [
-            ("queries", json!(["holiday"])),
-            ("fts", json!(["leave"])),
-            ("vector", json!(["leave"])),
-            ("kinds", json!(["image"])),
-            ("fuse", json!(true)),
-            ("preferSymbol", json!(true)),
-            ("trace", json!(true)),
-            ("limit", json!(21)),
-        ] {
-            let mut args = base.clone();
-            args[field] = value;
-            assert!(map(args).is_err(), "{field}");
-        }
     }
 
     #[test]
@@ -4058,7 +4015,6 @@ mod tests {
                         ("limit", "integer"),
                         ("embeddingConcurrency", "integer"),
                         ("fuse", "boolean"),
-                        ("pdfPages", "boolean"),
                         ("preferSymbol", "boolean"),
                         ("trace", "boolean"),
                     ],
@@ -4120,7 +4076,6 @@ mod tests {
             ("limit", serde_json::json!(15)),
             ("embeddingConcurrency", serde_json::json!(2)),
             ("fuse", serde_json::json!(true)),
-            ("pdfPages", serde_json::json!(true)),
             ("preferSymbol", serde_json::json!(false)),
             ("trace", serde_json::json!(true)),
         ] {

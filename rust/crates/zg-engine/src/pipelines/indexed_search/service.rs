@@ -228,9 +228,6 @@ pub(crate) fn query_targets(
     let explicit = !options.target_kinds.is_empty();
     let mut targets = Vec::new();
     for table in enabled {
-        if options.pdf_pages && table.kind != CollectionKind::Text {
-            continue;
-        }
         if explicit && !options.target_kinds.contains(&table.kind) {
             continue;
         }
@@ -329,14 +326,14 @@ pub(in crate::pipelines) fn pending_file_matcher<'a>(
     root: &Path,
     options: &'a ContextOptions,
 ) -> crate::EngineResult<impl Fn(&Path, Option<u64>) -> bool + 'a> {
-    let filter = options.indexed_filter();
+    let filter = &options.filter;
     let globs = crate::file_selection::GlobMatcher::new(root, &filter.globs)?;
     let types = crate::file_selection::file_types(&filter.file_types, &filter.excluded_file_types)?;
-    let formats = super::format_filter::compile_format_filter(&filter);
+    let formats = super::format_filter::compile_format_filter(filter);
     Ok(move |path: &Path, modified: Option<u64>| {
         globs.matches_path(path)
             && super::pipeline::matches_file_filters(
-                &filter,
+                filter,
                 &types,
                 formats.as_ref(),
                 path,
@@ -362,8 +359,7 @@ pub(crate) fn populated_targets(
     {
         return Ok(BTreeSet::from([CollectionKind::Text]));
     }
-    let mut filter =
-        super::pipeline::compile_search_filter(root, &options.indexed_filter(), storage)?;
+    let mut filter = super::pipeline::compile_search_filter(root, &options.filter, storage)?;
     if !replaced.is_empty() {
         let filter = filter.get_or_insert_default();
         if let Some(ids) = &mut filter.file_ids {

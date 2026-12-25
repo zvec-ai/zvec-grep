@@ -7,7 +7,7 @@ use crate::{
     pipelines::indexed_search::pipeline::{SearchEvidence, SearchHit},
 };
 
-fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
+pub(super) fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
     let file_id = FileId::new(1);
     let content = Content::Code(source.to_owned());
     let id = EntityId::new(file_id, &content, &Range::Full).expect("entity ID");
@@ -44,6 +44,7 @@ fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
         .expect("file"),
         evidence: vec![SearchEvidence { fragment }],
         nested_excerpt: None,
+        pdf_page: None,
         covered_hits: Vec::new(),
         rank: 1,
         score: 1.0,

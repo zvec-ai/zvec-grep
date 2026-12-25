@@ -112,8 +112,6 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
     assert!(!help.contains("--compact"));
     assert!(help.contains("none|short|full|detail"));
     assert!(help.contains("--check-workspace"));
-    assert!(help.contains("--pdf-pages"));
-    assert!(help.contains("--limit counts pages (1-20, default: 10)"));
     assert!(help.contains("zg --rg --files [discovery-options] [path...]"));
     assert!(help.contains("-0/--null"));
     assert!(help.contains("zg --rg --help"));
