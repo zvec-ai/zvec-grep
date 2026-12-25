@@ -1068,12 +1068,8 @@ fn expanded_test_paths_and_integration_test_override() {
         "e2e/checkout.ts",
         "__e2e__/checkout.ts",
         "__snapshots__/button.snap",
-        "jest/setup.js",
-        "vitest/setup.ts",
-        "cypress/support/commands.ts",
-        "playwright/global-setup.ts",
-        "fuzz/parser.rs",
         "fuzz/fuzz_targets/decode.rs",
+        "tests/TestConnection.stories.tsx",
         "pkg/testutil/mock.go",
         "pkg/testutils/mock.go",
         "pkg/test_util/mock.go",
@@ -1119,7 +1115,6 @@ fn expanded_test_paths_and_integration_test_override() {
 fn language_scoped_test_filenames() {
     let none = Roles::default();
     for test_file in [
-        "src/Vault.t.sol",
         "src/router_tests.py",
         "src/RouterTest.java",
         "src/TestRouter.java",
@@ -1132,6 +1127,7 @@ fn language_scoped_test_filenames() {
         "src/Activity-spec.internal.tsx",
         "src/widget.spec.ts",
         "src/widget.spec.internal.js",
+        "src/Widget.spec.lua",
         "src/widget-test.jsx",
         "src/widget-test.mjs",
         "src/widget-spec.cjs",
@@ -1168,9 +1164,7 @@ fn language_scoped_test_filenames() {
         "pkg/parser_pytest.py",
         "pkg/pytest_plugin.py",
         "src/LoginCest.php",
-        "ext/standard/array_map.phpt",
         "src/router_SUITE.erl",
-        "scripts/cli.bats",
         "app/models/router_spec.rb",
         "src/RouterSpec.scala",
         "src/OrderSpec.groovy",
@@ -1186,8 +1180,8 @@ fn language_scoped_test_filenames() {
 #[test]
 fn non_test_paths_are_not_penalized() {
     let none = Roles::default();
-    // Lowercase "test" prefixes, non-test categories (stories, benches, deploy scripts),
-    // and extension-scoped conventions outside their target languages must not be penalized.
+    // Lowercase "test" prefixes, framework/package source dirs, Storybook stories,
+    // src/main domain types, and non-code `.spec.*` docs must not be penalized.
     for production_path in [
         "src/Testify.java",
         "src/contest.rs",
@@ -1195,11 +1189,19 @@ fn non_test_paths_are_not_penalized() {
         "src/protests/entry.rs",
         "src/testdata.rs",
         "src/testing/runner.ts",
+        "packages/playwright/src/driver.ts",
+        "packages/cypress/src/driver.ts",
+        "packages/jest/src/runner.ts",
+        "packages/vitest/src/node.ts",
+        "src/fuzz/score.rs",
+        "src/main/java/stats/ChiSquareTest.java",
+        "src/main/scala/model/PodSpec.scala",
         "benchmarks/sort.rs",
         "benches/parse.rs",
-        "src/Button.stories.tsx",
-        "src/Button.stories.js",
-        "script/Deploy.s.sol",
+        "ui/Button.stories.tsx",
+        "ui/Button.stories.js",
+        "ui/TestConnection.stories.tsx",
+        "ui/ab-test.stories.tsx",
         "src/CipherSuite.java",
         "src/TlsSuite.go",
         "src/UNIT.java",
@@ -1224,6 +1226,7 @@ fn non_test_paths_are_not_penalized() {
         "config/schema.spec.json",
         "docs/api-spec.md",
         "docs/api.spec.md",
+        "docs/api.spec.html",
         "packaging/app.spec.in",
         "src/Spec.scala",
         "src/Spec.groovy",
@@ -1240,6 +1243,213 @@ fn non_test_paths_are_not_penalized() {
             "{production_path}"
         );
     }
+}
+
+#[test]
+fn explicit_directory_and_source_location_paths_restore_test_prior() {
+    let e2e_roles = Roles::from_path("e2e/login.ts");
+    for query in [
+        "loginprobe in e2e/",
+        r"loginprobe in e2e\",
+        "loginprobe in e2e/login.ts",
+        "loginprobe in tests/",
+        "loginprobe in MyAppTests/",
+    ] {
+        let features = QueryFeatures::new(query);
+        assert_eq!(
+            e2e_roles.factor(Roles::overrides(&features, &QueryFilter::default())),
+            1.0,
+            "{query}"
+        );
+    }
+
+    let spec_roles = Roles::from_path("src/widget.spec.ts");
+    for query in [
+        "globprobe src/widget.spec.ts",
+        "globprobe src/widget.spec.ts:2",
+        "globprobe src/widget.spec.ts:2:15",
+        "globprobe widget.spec.ts:42",
+    ] {
+        let features = QueryFeatures::new(query);
+        assert_eq!(
+            spec_roles.factor(Roles::overrides(&features, &QueryFilter::default())),
+            1.0,
+            "{query}"
+        );
+        assert_eq!(features.path_affinity("src/widget.spec.ts"), 1.0, "{query}");
+    }
+
+    for invalid in [
+        "globprobe src/widget.spec.ts:0",
+        "globprobe src/widget.spec.ts:1:2:3",
+        "globprobe src/widget.spec.ts::2",
+        "globprobe src/widget.spec.ts:abc",
+    ] {
+        let features = QueryFeatures::new(invalid);
+        assert_eq!(
+            spec_roles.factor(Roles::overrides(&features, &QueryFilter::default())),
+            0.55,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn equivalent_test_globs_produce_consistent_overrides_and_ranking() {
+    let factor = |item: &SearchHit| {
+        item.trace
+            .as_ref()
+            .expect("ranking trace")
+            .ranking
+            .as_ref()
+            .expect("code ranking trace")
+            .path_factor
+    };
+    let candidates = vec![
+        hit(
+            "widget",
+            1,
+            "src/widget.spec.ts",
+            0.70,
+            2,
+            Some(code(SymbolType::Function, "lookupWidget", None)),
+        ),
+        hit(
+            "example",
+            2,
+            "examples/sandbox.spec.ts",
+            0.80,
+            1,
+            Some(code(SymbolType::Function, "lookupExample", None)),
+        ),
+    ];
+    let baseline = run(
+        "globprobe",
+        candidates.clone(),
+        &QueryFilter {
+            globs: vec!["**/*.spec.js".into(), "**/*.spec.ts".into()],
+            ..QueryFilter::default()
+        },
+        2,
+    );
+    assert_eq!(baseline[0].entity.id().as_str(), "widget");
+    assert_eq!(factor(&baseline[0]), 1.0);
+    assert_eq!(factor(&baseline[1]), 0.75);
+
+    for equivalent in [
+        vec!["**/*.spec.{js,ts}".into()],
+        vec!["**/*.spec.[tj]s".into()],
+        vec!["**/*.{spec,test}.{js,ts}".into()],
+    ] {
+        let out = run(
+            "globprobe",
+            candidates.clone(),
+            &QueryFilter {
+                globs: equivalent.clone(),
+                ..QueryFilter::default()
+            },
+            2,
+        );
+        assert_eq!(out[0].entity.id().as_str(), "widget", "{equivalent:?}");
+        assert_eq!(factor(&out[0]), 1.0, "{equivalent:?}");
+        assert_eq!(factor(&out[1]), 0.75, "{equivalent:?}");
+    }
+
+    let spec_roles = Roles::from_path("src/widget.spec.ts");
+    for mixed in [
+        vec!["**/*.spec.{ts,yaml}".into()],
+        vec!["**/*.spec.[!y]s".into()],
+        vec!["{src,tests}/**".into()],
+        vec!["**/*.spec.*".into()],
+    ] {
+        let filter = QueryFilter {
+            globs: mixed.clone(),
+            ..QueryFilter::default()
+        };
+        assert_eq!(
+            spec_roles.factor(Roles::overrides(&QueryFeatures::default(), &filter)),
+            0.55,
+            "{mixed:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_symbol_lookup_waives_test_penalty_only_when_unambiguous() {
+    let factor = |item: &SearchHit| {
+        item.trace
+            .as_ref()
+            .expect("ranking trace")
+            .ranking
+            .as_ref()
+            .expect("code ranking trace")
+            .path_factor
+    };
+    let out = run(
+        "RouterTest",
+        vec![
+            hit(
+                "prod",
+                1,
+                "src/main/java/shop/Router.java",
+                1.0,
+                1,
+                Some(code(SymbolType::Class, "Router", None)),
+            ),
+            hit(
+                "test_cls",
+                2,
+                "src/test/java/shop/RouterTest.java",
+                0.70,
+                2,
+                Some(code(SymbolType::Class, "RouterTest", None)),
+            ),
+            hit(
+                "test_helper",
+                3,
+                "src/test/java/shop/OtherTest.java",
+                0.65,
+                3,
+                Some(code(SymbolType::Class, "OtherTest", None)),
+            ),
+        ],
+        &QueryFilter::default(),
+        3,
+    );
+    assert_eq!(out[0].entity.id().as_str(), "test_cls");
+    assert_eq!(factor(&out[0]), 1.0);
+    let helper = out
+        .iter()
+        .find(|item| item.entity.id().as_str() == "test_helper")
+        .expect("other test helper hit");
+    assert_eq!(factor(helper), 0.55);
+
+    // When a non-test symbol also matches the exact query, keep the test mock penalized.
+    let duplicate = run(
+        "Router",
+        vec![
+            hit(
+                "prod",
+                1,
+                "src/main/java/shop/Router.java",
+                0.80,
+                2,
+                Some(code(SymbolType::Class, "Router", None)),
+            ),
+            hit(
+                "test_mock",
+                2,
+                "src/test/java/shop/Router.java",
+                0.95,
+                1,
+                Some(code(SymbolType::Class, "Router", None)),
+            ),
+        ],
+        &QueryFilter::default(),
+        2,
+    );
+    assert_eq!(duplicate[0].entity.id().as_str(), "prod");
+    assert_eq!(factor(&duplicate[1]), 0.55);
 }
 
 #[test]

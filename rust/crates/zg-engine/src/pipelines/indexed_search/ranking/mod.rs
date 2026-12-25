@@ -231,10 +231,28 @@ fn score_code(
         .collect::<Vec<_>>();
     // A common dependency prior carries no information within this search scope.
     overrides.dependency |= roles.iter().all(|r| r.dependency);
+    let direct_symbols = hits
+        .iter()
+        .map(|hit| match hit.entity.metadata() {
+            Some(EntityMetadata::Code(code)) => query.directly_names_symbol(code),
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+    let has_non_test_direct_symbol = roles
+        .iter()
+        .zip(&direct_symbols)
+        .any(|(role, &direct)| direct && !role.tests);
     let mut scored = hits
         .into_iter()
         .zip(roles)
-        .map(|(hit, roles)| {
+        .zip(direct_symbols)
+        .map(|((hit, roles), direct_symbol)| {
+            let mut candidate_overrides = overrides;
+            // Waive the test-path penalty for an exact symbol lookup unless a
+            // non-test candidate also matches the full query directly.
+            if direct_symbol && !has_non_test_direct_symbol {
+                candidate_overrides.tests = true;
+            }
             let path = hit.file.relative_path().display().to_string();
             let (symbol_match, symbol_bonus, definition_bonus, file_decay) =
                 match hit.entity.metadata() {
@@ -253,7 +271,7 @@ fn score_code(
             }
             let static_score = (base
                 + (symbol_bonus + definition_bonus + path_bonus).min(policy.bonus_cap))
-                * roles.factor(overrides);
+                * roles.factor(candidate_overrides);
             Scored {
                 hit,
                 file_count_at_selection: 0,
@@ -270,7 +288,7 @@ fn score_code(
                 support_bonus: 0.0,
                 support_count: 0,
                 roles,
-                overrides,
+                overrides: candidate_overrides,
             }
         })
         .collect::<Vec<_>>();
