@@ -3027,8 +3027,239 @@ fn reports_utf8_byte_offsets_before_structured_entities() {
 }
 
 #[test]
+fn ruby_keeps_reopened_classes_and_singleton_class_members_in_scope() {
+    let source = test_source(
+        &[FileFormat::Ruby],
+        "jobs.rb",
+        r#"require "jobs"
+# First declaration
+class Job
+  # Process one job.
+  def run; end
+end
+$!
+class Job
+  class << self
+    def build = new
+  end
+end
+puts "loaded""#,
+    );
+    let entities = extract_for_indexing(source, ChunkOptions::default())
+        .expect("Ruby extraction")
+        .fragments;
+    let without = crate::extraction::extract_without_graph(source, ChunkOptions::default())
+        .expect("graph-free extraction");
+    assert_eq!(entities, without.fragments);
+    let classes = entities
+        .iter()
+        .filter(|entity| {
+            matches!(test_metadata(entity), Some(EntityMetadata::Code(code))
+            if code.symbol_name.as_deref() == Some("Job"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(classes.len(), 2);
+    assert_ne!(classes[0].source_range, classes[1].source_range);
+    for name in ["run", "build"] {
+        assert!(matches!(test_metadata(named(&entities, name)),
+            Some(EntityMetadata::Code(code)) if code.scope.as_deref() == Some("Job")));
+    }
+    assert!(
+        matches!(test_metadata(classes[0]), Some(EntityMetadata::Code(code))
+        if code.documentation.as_deref() == Some("First declaration"))
+    );
+    assert!(
+        matches!(test_metadata(named(&entities, "run")), Some(EntityMetadata::Code(code))
+        if code.documentation.as_deref() == Some("Process one job."))
+    );
+    assert_eq!(
+        plain_chunks(&entities),
+        [r#"require "jobs""#, "$!", r#"puts "loaded""#]
+    );
+}
+
+#[test]
+fn ruby_maps_unicode_and_crlf_gaps_to_source_bytes() {
+    let prefix = "puts '前'; ";
+    let method = "def run = '🚀'";
+    let tail = "puts '完成'";
+    let text = format!("{prefix}{method}\r\n  {tail}\r\n");
+    let source = test_source(&[FileFormat::Ruby], "unicode.rb", &text);
+    let entities = extract(source, ChunkOptions::default()).expect("Ruby extraction");
+    for entity in &entities {
+        assert_source_backed(&source, entity);
+    }
+    assert_eq!(plain_chunks(&entities), [prefix.trim_end(), tail]);
+    let start = prefix.len();
+    let end = start + method.len();
+    assert_eq!(
+        named(&entities, "run").source_range,
+        Range::Text(TextRange::from_coordinates(start, end, 1, 1, start, end).expect("fixture"))
+    );
+    let offset = text.find(tail).expect("fixture");
+    assert_eq!(
+        entities
+            .iter()
+            .find(|e| e.content == Content::Code(tail.to_owned()))
+            .expect("trailing statement")
+            .source_range,
+        Range::Text(
+            TextRange::from_coordinates(offset, offset + tail.len(), 2, 2, 2, 2 + tail.len())
+                .expect("fixture")
+        )
+    );
+}
+
+#[test]
+fn ruby_keeps_unparsed_text_between_and_after_definitions() {
+    for broken in [
+        "broken = )",
+        "broken = (",
+        "class Broken\n  def valid; end",
+        ")",
+    ] {
+        let text = format!("def ok; end\n{broken}\nputs 'tail'\ndef after; end\n$/");
+        let source = test_source(&[FileFormat::Ruby], "partial.rb", &text);
+        let entities = extract(source, ChunkOptions::default()).expect("Ruby extraction");
+        assert_eq!(signature(&entities, "ok"), "def ok");
+        let mut covered = vec![false; text.len()];
+        for entity in &entities {
+            assert_source_backed(&source, entity);
+            let Range::Text(range) = entity.source_range else {
+                panic!("expected a source range");
+            };
+            covered[range.start_byte_offset()..range.end_byte_offset()].fill(true);
+        }
+        for (i, byte) in text.bytes().enumerate() {
+            assert!(
+                byte.is_ascii_whitespace() || covered[i],
+                "missing byte {i} in {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ruby_preserves_qualified_names_and_method_signatures() {
+    let source = test_source(
+        &[FileFormat::Ruby],
+        "worker.rb",
+        r"module Jobs
+  class Queue::Worker < Base
+    def run(job)
+      queue.push(job)
+    end
+    def self.run(job) = new.run(job)
+    def ready? = true
+    def value=(x); end
+  end
+end",
+    );
+    let output = extract_for_indexing(source, ChunkOptions::default()).expect("Ruby extraction");
+    let entities = &output.fragments;
+    for (name, kind) in [("Jobs", SymbolType::Module), ("Worker", SymbolType::Class)] {
+        let Some(EntityMetadata::Code(code)) = test_metadata(named(entities, name)) else {
+            panic!("missing metadata for {name}");
+        };
+        assert_eq!(code.symbol_type, Some(kind));
+        assert_eq!(code.language, Some(CodeLanguage::Ruby));
+    }
+    assert_eq!(signature(entities, "Worker"), "class Queue::Worker < Base");
+    assert_eq!(signature(entities, "ready?"), "def ready?");
+    assert_eq!(signature(entities, "value="), "def value=(x)");
+    let runs = entities
+        .iter()
+        .filter_map(|entity| {
+            let Some(EntityMetadata::Code(code)) = test_metadata(entity) else {
+                return None;
+            };
+            if code.symbol_name.as_deref() != Some("run") {
+                return None;
+            }
+            assert_eq!(code.scope.as_deref(), Some("Jobs::Queue::Worker"));
+            assert_eq!(code.symbol_type, Some(SymbolType::Function));
+            code.signature.as_deref()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(runs, ["def run(job)", "def self.run(job)"]);
+
+    let graph = output.graph.expect("code graph");
+    assert!(graph.resolved.is_empty());
+    assert!(graph.pending.is_empty(), "{:?}", graph.pending);
+}
+
+#[test]
+fn ruby_adapters_preserve_scopes_ranges_and_top_level_code() {
+    let source = test_source(
+        &[FileFormat::Ruby],
+        "queue_adapters.rb",
+        r#"module ActiveJob
+  module QueueAdapters
+    class AsyncAdapter
+      def enqueue(job)
+        puts "async"
+      end
+    end
+
+    class InlineAdapter
+      def enqueue(job)
+        puts "inline"
+      end
+    end
+  end
+end
+
+puts "Queue adapters loaded""#,
+    );
+    let entities = extract_for_indexing(source, ChunkOptions::default())
+        .expect("Ruby extraction")
+        .fragments;
+    for entity in &entities {
+        assert_source_backed(&source, entity);
+    }
+
+    let methods = entities
+        .iter()
+        .filter_map(|entity| {
+            let Some(EntityMetadata::Code(code)) = test_metadata(entity) else {
+                return None;
+            };
+            (code.symbol_name.as_deref() == Some("enqueue")).then_some((code, entity))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(methods.len(), 2, "expected both enqueue definitions");
+    for (scope, line, marker) in [
+        ("ActiveJob::QueueAdapters::AsyncAdapter", 4, "async"),
+        ("ActiveJob::QueueAdapters::InlineAdapter", 10, "inline"),
+    ] {
+        let (code, entity) = methods
+            .iter()
+            .find(|(code, _)| code.scope.as_deref() == Some(scope))
+            .unwrap_or_else(|| panic!("missing enqueue in {scope}"));
+        assert_eq!(code.symbol_type, Some(SymbolType::Function));
+        let body = format!("def enqueue(job)\n        puts \"{marker}\"\n      end");
+        let start = source.text.find(&body).expect("method in fixture");
+        let range = TextRange::from_coordinates(start, start + body.len(), line, line + 2, 6, 9)
+            .expect("method coordinates");
+        assert_eq!(entity.source_range, Range::Text(range), "{scope}");
+    }
+
+    let statement = r#"puts "Queue adapters loaded""#;
+    assert_eq!(plain_chunks(&entities), [statement]);
+    let gap = entities
+        .iter()
+        .find(|entity| entity.metadata.is_none())
+        .expect("top-level statement");
+    let end = source.text.len();
+    let range = TextRange::from_coordinates(end - statement.len(), end, 17, 17, 0, statement.len())
+        .expect("statement coordinates");
+    assert_eq!(gap.source_range, Range::Text(range));
+}
+
+#[test]
 fn unsupported_and_declaration_free_code_fall_back_to_plain_text() {
     for source in [
+        test_source(&[FileFormat::Bash], "fixture.bash", "echo hello"),
         test_source(&[FileFormat::Ruby], "fixture.rb", "puts 'hello'"),
         test_source(&[FileFormat::TypeScript], "plain.ts", "// no declarations"),
     ] {

@@ -23,6 +23,21 @@ impl Fixture {
         })
     }
 
+    fn register_storage(&self, name: &str) -> Result<(), Box<dyn Error>> {
+        let root = self.root.path().canonicalize()?;
+        let storage = root.join(name).canonicalize()?;
+        let config = self.home.path().join(".zvec-grep");
+        fs::create_dir(&config)?;
+        fs::write(
+            config.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "workspaceStorage": {root.to_str().expect("UTF-8 root"): storage}
+            }))?,
+        )?;
+        Ok(())
+    }
+
     fn run(&self, program: &str, args: &[&str], status: i32) -> Output {
         self.run_in(self.root.path(), program, args, status)
     }
@@ -85,7 +100,29 @@ fn only_a_route_flag_selects_rg() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn directory_search_without_a_home_still_excludes_internal_files() -> Result<(), Box<dyn Error>> {
+fn embedded_help_and_version_use_the_release_number() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let short = String::from_utf8(fixture.run(ZG, &["--rg", "-V"], 0).stdout)?;
+    let version = short
+        .trim_end()
+        .strip_prefix("ripgrep ")
+        .expect("rg version");
+    assert_eq!(version.split('.').count(), 3);
+    assert!(version.split('.').all(|part| part.parse::<u32>().is_ok()));
+    for flag in ["--version", "-h", "--help"] {
+        let output = fixture.run(ZG, &["--rg", flag], 0);
+        assert!(output.stdout.starts_with(short.as_bytes()), "{flag}");
+        assert!(output.stderr.is_empty());
+    }
+    let man = String::from_utf8(fixture.run(ZG, &["--rg", "--generate", "man"], 0).stdout)?;
+    assert!(man.contains(&format!("\"{version}\"")));
+    assert!(!man.contains(" (rev "));
+    Ok(())
+}
+
+#[test]
+fn unrestricted_search_includes_git_but_excludes_storage_without_a_home()
+-> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
     let root = fixture.root.path();
     for name in [".git", ".zvec-grep"] {
@@ -97,10 +134,21 @@ fn directory_search_without_a_home_still_excludes_internal_files() -> Result<(),
         .current_dir(root)
         .env_remove("HOME")
         .env_remove("USERPROFILE")
-        .args(["--rg", "--no-config", "-uu", "-l", "needle"])
+        .args([
+            "--rg",
+            "--no-config",
+            "-uu",
+            "--sort",
+            "path",
+            "-l",
+            "needle",
+        ])
         .output()?;
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"visible\n");
+    assert_eq!(
+        String::from_utf8(output.stdout)?.replace('\\', "/"),
+        ".git/private\nvisible\n"
+    );
     assert!(output.stderr.is_empty());
 
     let config = fixture.home.path().join(".zvec-grep");
@@ -139,24 +187,65 @@ fn raw_pdf_search_uses_pcre2_without_opening_an_index() -> Result<(), Box<dyn Er
 #[test]
 fn hidden_files_do_not_expose_workspace_storage() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
-    let root = fixture.root.path().canonicalize()?;
+    let root = fixture.root.path();
     fs::write(root.join(".visible"), "needle")?;
     for name in [".git", ".zvec-grep", "store"] {
         fs::create_dir(root.join(name))?;
         fs::write(root.join(name).join("private"), "needle")?;
     }
-    let config = fixture.home.path().join(".zvec-grep");
-    fs::create_dir(&config)?;
-    fs::write(
-        config.join("config.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "workspaceStorage": {root.to_str().expect("UTF-8 root"): root.join("store")}
-        }))?,
-    )?;
-    let output = fixture.run(ZG, &["--rg", "--hidden", "--files"], 0);
-    assert_eq!(output.stdout, b".visible\n");
+    fixture.register_storage("store")?;
+    for mode in ["direct", "server"] {
+        let output = fixture.run(
+            ZG,
+            &[
+                "--mode", mode, "--rg", "--hidden", "--files", "--sort", "path",
+            ],
+            0,
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)?.replace('\\', "/"),
+            ".git/private\n.visible\n"
+        );
+        let ordinary = fixture.run(ZG, &["--mode", mode, "--rg", "--files"], 1);
+        assert!(ordinary.stdout.is_empty());
+    }
     let named = fixture.run(ZG, &["--rg", "needle", "store/private"], 0);
+    assert_eq!(named.stdout, b"needle\n");
+    Ok(())
+}
+
+#[test]
+fn git_aliases_still_exclude_registered_storage() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::create_dir_all(root.join(".git/store"))?;
+    fs::create_dir_all(root.join("src/store"))?;
+    fs::write(root.join(".git/HEAD"), "needle")?;
+    fs::write(root.join(".git/store/private"), "needle")?;
+    fs::write(root.join("src/store/public"), "needle")?;
+    fixture.register_storage(".git/store")?;
+
+    for threads in ["-j1", "-j4"] {
+        for args in [
+            &["--rg", threads, "--hidden", "--files", ".."][..],
+            &["--rg", threads, "--hidden", "-l", "needle", ".."],
+        ] {
+            let output = fixture.run_in(&root.join("src"), ZG, args, 0);
+            let stdout = String::from_utf8(output.stdout)?.replace('\\', "/");
+            let mut files = stdout.lines().collect::<Vec<_>>();
+            files.sort_unstable();
+            assert_eq!(files, ["../.git/HEAD", "../src/store/public"]);
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".git", root.join("vcs"))?;
+        let alias = fixture.run(ZG, &["--rg", "--files", "vcs"], 0);
+        assert_eq!(alias.stdout, b"vcs/HEAD\n");
+        let followed = fixture.run(ZG, &["--rg", "-L", "--files", "--sort", "path"], 0);
+        assert_eq!(followed.stdout, b"src/store/public\nvcs/HEAD\n");
+    }
+    let named = fixture.run(ZG, &["--rg", "needle", ".git/store/private"], 0);
     assert_eq!(named.stdout, b"needle\n");
     Ok(())
 }

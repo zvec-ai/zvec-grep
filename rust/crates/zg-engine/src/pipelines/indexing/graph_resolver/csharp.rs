@@ -16,9 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Outcome, Rule, RuleCaches, compatible_candidates, importing_dir, member_resolution};
 use super::{containing_entity, entry_by_id};
+use crate::domain::resolution::{NameIndexEntry, ResolutionSnapshot};
 use crate::domain::{FileFormat, GraphEdgeKind, SymbolType, formats_for_path};
-use crate::storage::graph::{NameIndexEntry, Resolution, StoredPendingRef};
-use crate::storage::{IndexStore, ResolutionSnapshot};
+use crate::storage::IndexStore;
+use crate::storage::graph::{Resolution, StoredPendingRef};
 
 const PROJECT_LAYOUT_KEY: &str = "csharp_projects";
 
