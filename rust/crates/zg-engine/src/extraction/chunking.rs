@@ -166,11 +166,12 @@ fn find_cut(text: &str, max_chars: usize, cjk_punctuation: bool) -> usize {
 mod tests {
     use super::text_fragments;
     use crate::domain::Range;
+    use crate::extraction::ExtractedFragment;
 
-    fn byte_spans(ranges: &[Range]) -> Vec<(u64, u64)> {
-        ranges
+    fn byte_spans(fragments: &[ExtractedFragment]) -> Vec<(u64, u64)> {
+        fragments
             .iter()
-            .map(|range| match range {
+            .map(|fragment| match &fragment.range {
                 Range::Byte(span) => (span.start_offset(), span.end_offset()),
                 other => panic!("expected byte fragment range, got {other:?}"),
             })
