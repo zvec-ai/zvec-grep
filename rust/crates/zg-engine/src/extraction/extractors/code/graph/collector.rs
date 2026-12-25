@@ -4903,7 +4903,7 @@ mod tests {
         parser.set_language(lang).expect("grammar loads");
         let tree = parser.parse(source, None).expect("parses");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
+        let owner = 0;
         scan_binding_declarations(
             tree.root_node(),
             owner,
@@ -5116,7 +5116,7 @@ mod tests {
         }
         let class_node = class_node.expect("class found");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
+        let owner = 0;
         // The class scan skips the method subtrees its members own, exactly as
         // the production walk bounds it.
         let boundary = |node: Node<'_>| {
@@ -5198,7 +5198,7 @@ class Char:
             .find(|child| child.kind() == "decorated_definition")
             .expect("decorated declaration");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
+        let owner = 0;
         let boundary = |node: Node<'_>| {
             matches!(
                 node.kind(),
@@ -5487,7 +5487,7 @@ class Char:
             let tree = parser.parse(source, None).expect("parses");
             let mut context = WalkContext::new();
             scan_return_types(tree.root_node(), source.as_bytes(), format, &mut context);
-            let owner = context.next_entity_index();
+            let owner = 0;
             scan_binding_declarations(
                 tree.root_node(),
                 owner,

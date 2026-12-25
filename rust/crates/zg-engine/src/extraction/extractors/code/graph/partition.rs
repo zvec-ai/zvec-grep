@@ -166,9 +166,8 @@ type RefSite = (GraphEdgeKind, usize, Option<String>, String, Option<usize>);
 /// name alone: the receiver's type is unknown at walk time, and any same-file
 /// `receiver.method` pair would be coincidental, so they stay pending.
 /// Imports never resolve in-file: their target is another file by definition.
-pub(crate) fn partition_walk(context: WalkContext) -> PartitionedGraph {
+pub(crate) fn partition_walk(context: WalkContext, entity_count: usize) -> PartitionedGraph {
     let WalkContext {
-        entity_counter,
         conditional_entities,
         resolved_edges,
         name_edges,
@@ -185,7 +184,7 @@ pub(crate) fn partition_walk(context: WalkContext) -> PartitionedGraph {
         contains: resolved_edges,
         resolved: Vec::new(),
         pending: Vec::new(),
-        entity_count: entity_counter,
+        entity_count,
         directives: preprocessor,
     };
     // Containment is the only record of which entity sits inside which, so it
@@ -617,20 +616,12 @@ mod tests {
     use super::super::FILE_SCOPE_INDEX;
     use super::*;
 
-    fn context_with_entities(count: usize) -> WalkContext {
-        let mut context = WalkContext::new();
-        for _ in 0..count {
-            context.next_entity_index();
-        }
-        context
-    }
-
     #[test]
     fn resolves_unique_in_file_symbols() {
-        let mut context = context_with_entities(2);
+        let mut context = WalkContext::new();
         context.register_symbol(Some("helper"), 1);
         context.add_call_edge(0, "helper", None, None, Some(0), 5, 2);
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 2);
         assert_eq!(
             graph.resolved,
             vec![ResolvedNameEdge {
@@ -653,10 +644,10 @@ mod tests {
     fn forward_references_resolve_after_the_walk() {
         // The definition (ordinal 1) appears after the call site textually;
         // partition runs post-walk, so it resolves anyway.
-        let mut context = context_with_entities(2);
+        let mut context = WalkContext::new();
         context.register_symbol(Some("later"), 1);
         context.add_call_edge(0, "later", None, None, None, 2, 0);
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 2);
         assert_eq!(graph.resolved.len(), 1);
         assert_eq!(graph.resolved[0].target_index, 1);
     }
@@ -664,11 +655,11 @@ mod tests {
     #[test]
     fn ambiguous_symbols_stay_pending() {
         // Two entities declare `helper`; picking one locally would be a guess.
-        let mut context = context_with_entities(3);
+        let mut context = WalkContext::new();
         context.register_symbol(Some("helper"), 1);
         context.register_symbol(Some("helper"), 2);
         context.add_call_edge(0, "helper", None, None, None, 4, 0);
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 3);
         assert!(graph.resolved.is_empty());
         assert_eq!(graph.pending.len(), 1);
         assert_eq!(graph.pending[0].ref_name, "helper");
@@ -676,10 +667,10 @@ mod tests {
 
     #[test]
     fn receiver_qualified_calls_stay_pending() {
-        let mut context = context_with_entities(2);
+        let mut context = WalkContext::new();
         context.register_symbol(Some("bark"), 1);
         context.add_call_edge(0, "bark", Some("dog"), None, None, 6, 4);
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 2);
         assert!(graph.resolved.is_empty());
         assert_eq!(graph.pending.len(), 1);
         assert_eq!(graph.pending[0].receiver_name.as_deref(), Some("dog"));
@@ -687,10 +678,10 @@ mod tests {
 
     #[test]
     fn imports_and_missing_names_stay_pending() {
-        let mut context = context_with_entities(1);
+        let mut context = WalkContext::new();
         context.add_import_edge("./utils.js", None, 1, 0);
         context.add_call_edge(0, "nowhere", None, None, None, 3, 8);
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 1);
         assert!(graph.resolved.is_empty());
         assert_eq!(graph.pending.len(), 2);
         assert_eq!(graph.pending[0].owner_index, FILE_SCOPE_INDEX);
@@ -701,12 +692,12 @@ mod tests {
     #[test]
     fn contains_edges_pass_through_unpartitioned() {
         let mut context = WalkContext::new();
-        let outer = context.next_entity_index();
+        let outer = 0;
         context.push_scope(outer);
-        let inner = context.next_entity_index();
+        let inner = 1;
         context.add_contains_edge(inner, 8, 2);
         context.pop_scope();
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 2);
         assert_eq!(
             graph.contains,
             vec![WalkEdge {
@@ -716,7 +707,6 @@ mod tests {
                 column: 2
             }]
         );
-        assert_eq!(graph.entity_count, 2);
     }
 
     #[test]
@@ -726,18 +716,18 @@ mod tests {
         // would claim an edge the resolver can no longer revisit, and the
         // import of the real `run` would lose its chance to bind.
         let mut context = WalkContext::new();
-        let caller = context.next_entity_index();
+        let caller = 0;
         context.register_symbol(Some("caller"), caller);
-        let container = context.next_entity_index();
+        let container = 1;
         context.register_symbol(Some("A"), container);
         context.push_scope(container);
-        let member = context.next_entity_index();
+        let member = 2;
         context.register_symbol(Some("run"), member);
         context.register_scoped_symbol(Some("run"), member);
         context.pop_scope();
         context.add_call_edge(caller, "run", None, None, Some(0), 4, 2);
 
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 3);
         assert!(
             graph.resolved.is_empty(),
             "a container member must not bind from file scope"
@@ -753,23 +743,23 @@ mod tests {
         // definition, and the top-level one keeps only the callers that name it
         // from the file scope.
         let mut context = WalkContext::new();
-        let normalize = context.next_entity_index();
+        let normalize = 0;
         context.register_symbol(Some("normalize"), normalize);
-        let file_save = context.next_entity_index();
+        let file_save = 1;
         context.register_symbol(Some("save"), file_save);
-        let import_record = context.next_entity_index();
+        let import_record = 2;
         context.register_symbol(Some("import_record"), import_record);
-        let export_record = context.next_entity_index();
+        let export_record = 3;
         context.register_symbol(Some("export_record"), export_record);
-        let storage = context.next_entity_index();
+        let storage = 4;
         context.register_symbol(Some("storage"), storage);
         context.register_module_scope(storage);
         context.push_scope(storage);
-        let module_save = context.next_entity_index();
+        let module_save = 5;
         context.register_symbol(Some("save"), module_save);
         context.register_scoped_symbol(Some("save"), module_save);
         context.add_contains_edge(module_save, 14, 4);
-        let flush = context.next_entity_index();
+        let flush = 6;
         context.register_symbol(Some("flush"), flush);
         context.register_scoped_symbol(Some("flush"), flush);
         context.add_contains_edge(flush, 16, 4);
@@ -779,7 +769,7 @@ mod tests {
         context.add_call_edge(export_record, "save", None, None, Some(1), 8, 43);
         context.add_call_edge(flush, "save", None, None, Some(1), 16, 39);
 
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 7);
         let calls: Vec<(usize, usize)> = graph
             .resolved
             .iter()
@@ -805,20 +795,20 @@ mod tests {
         // not fall through to `outer::save` — nor to a namesake outside the
         // module, which the call cannot reach either.
         let mut context = WalkContext::new();
-        let outer = context.next_entity_index();
+        let outer = 0;
         context.register_symbol(Some("outer"), outer);
         context.register_module_scope(outer);
         context.push_scope(outer);
-        let outer_save = context.next_entity_index();
+        let outer_save = 1;
         context.register_symbol(Some("save"), outer_save);
         context.register_scoped_symbol(Some("save"), outer_save);
-        let inner = context.next_entity_index();
+        let inner = 2;
         context.register_symbol(Some("inner"), inner);
         context.register_scoped_symbol(Some("inner"), inner);
         context.add_contains_edge(inner, 2, 4);
         context.register_module_scope(inner);
         context.push_scope(inner);
-        let flush = context.next_entity_index();
+        let flush = 3;
         context.register_symbol(Some("flush"), flush);
         context.register_scoped_symbol(Some("flush"), flush);
         context.add_contains_edge(flush, 3, 8);
@@ -827,7 +817,7 @@ mod tests {
 
         context.add_call_edge(flush, "save", None, None, Some(0), 3, 20);
 
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 4);
         assert!(
             graph.resolved.is_empty(),
             "an outer module's function must not answer a bare call in an inner module"
@@ -844,13 +834,13 @@ mod tests {
         // top-level `save`: the glob states that the file's names are in view
         // without spelling them, so the file-level namesake still answers.
         let mut context = WalkContext::new();
-        let file_save = context.next_entity_index();
+        let file_save = 0;
         context.register_symbol(Some("save"), file_save);
-        let inner = context.next_entity_index();
+        let inner = 1;
         context.register_symbol(Some("inner"), inner);
         context.register_module_scope(inner);
         context.push_scope(inner);
-        let flush = context.next_entity_index();
+        let flush = 2;
         context.register_symbol(Some("flush"), flush);
         context.register_scoped_symbol(Some("flush"), flush);
         context.add_contains_edge(flush, 3, 8);
@@ -859,7 +849,7 @@ mod tests {
 
         context.add_call_edge(flush, "save", None, None, Some(0), 3, 20);
 
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 3);
         assert_eq!(
             graph
                 .resolved
@@ -875,12 +865,12 @@ mod tests {
     fn different_arities_at_one_receiver_are_not_collapsed() {
         // `x.run()` and `x.run(1)` may name different overloads, so the call
         // shape carries the arity rather than collapsing to the first site.
-        let mut context = context_with_entities(2);
+        let mut context = WalkContext::new();
         context.register_symbol(Some("run"), 1);
         context.add_call_edge(0, "run", Some("x"), None, Some(0), 5, 2);
         context.add_call_edge(0, "run", Some("x"), None, Some(1), 5, 8);
 
-        let graph = partition_walk(context);
+        let graph = partition_walk(context, 2);
         assert!(graph.resolved.is_empty());
         assert_eq!(graph.pending.len(), 2);
         assert_eq!(graph.pending[0].arity, Some(0));

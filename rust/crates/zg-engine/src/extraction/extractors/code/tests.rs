@@ -1479,6 +1479,45 @@ fn a_local_objects_properties_do_not_shadow_the_files_own_function() {
 }
 
 #[test]
+fn object_members_and_nested_functions_keep_their_call_owners() {
+    use crate::domain::GraphEdgeKind;
+
+    let source = test_source(
+        &[FileFormat::TypeScript],
+        "members.ts",
+        r"function before() {}
+export const api = {
+    first() { start(); function nested() { work(); } },
+    second() { finish(); }
+};",
+    );
+    let output = extract_for_indexing(source, ChunkOptions::default()).expect("extraction");
+    let graph = output.graph.expect("code graph");
+    let name = |ordinal: usize| {
+        let Some(EntityMetadata::Code(code)) = test_metadata(&output.fragments[ordinal]) else {
+            panic!("expected a code entity")
+        };
+        code.symbol_name.as_deref().expect("named entity")
+    };
+    let calls = graph
+        .pending
+        .iter()
+        .filter(|edge| edge.ref_kind == GraphEdgeKind::Calls)
+        .map(|edge| (name(edge.owner_index), edge.ref_name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [("first", "start"), ("second", "finish"), ("nested", "work")]
+    );
+    assert_eq!(graph.contains.len(), 1);
+    let edge = &graph.contains[0];
+    assert_eq!(
+        (name(edge.source_index), name(edge.target_index)),
+        ("first", "nested")
+    );
+}
+
+#[test]
 fn object_literal_members_keep_last_property_wins_at_scale() {
     // Every key but the last is overwritten by a later property of its
     // name: one scan of the literal answers all of them.
