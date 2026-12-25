@@ -22,7 +22,9 @@ use zg_daemon::{DaemonStatus, ListenAddress, McpToolset as DaemonMcpToolset, Ser
 use zg_daemon_protocol::{DaemonCommand, DaemonReply};
 use zg_engine::{
     EngineError, ZvecGrep,
-    api::{context::ContextOptions, relationships::RelationshipOptions},
+    api::{
+        context::ContextOptions, definitions::DefinitionOptions, relationships::RelationshipOptions,
+    },
 };
 
 static DAEMON_LOGGING: AtomicBool = AtomicBool::new(false);
@@ -212,6 +214,20 @@ fn run_with_tracing(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
         );
     }
 
+    #[cfg(unix)]
+    match &plan {
+        CliPlan::Index { mode, .. }
+        | CliPlan::Query { mode, .. }
+        | CliPlan::Relationships { mode, .. }
+        | CliPlan::Status { mode, .. }
+            if *mode != ClientMode::Server =>
+        {
+            raise_open_file_limit();
+        }
+        CliPlan::Server(ServerPlan::Run(_)) => raise_open_file_limit(),
+        _ => {}
+    }
+
     let result = execute_plan_with_runtime(plan);
     if let Err(error) = &result
         && let Some(output) = error_presentation
@@ -228,6 +244,27 @@ fn run_with_tracing(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::FAILURE);
     }
     result
+}
+
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    // RocksDB can hold more than 256 descriptors while optimizing even a small image index.
+    let mut limit = getrlimit(Resource::Nofile);
+    if let Some(target) = higher_file_limit(limit.current, limit.maximum) {
+        limit.current = Some(target);
+        if let Err(error) = setrlimit(Resource::Nofile, limit) {
+            tracing::debug!(%error, target, "could not raise the open file limit");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn higher_file_limit(soft: Option<u64>, hard: Option<u64>) -> Option<u64> {
+    const TARGET: u64 = 4096;
+    let target = hard.unwrap_or(TARGET).min(TARGET);
+    (soft? < target).then_some(target)
 }
 
 fn execute_plan_with_runtime(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
@@ -281,6 +318,7 @@ fn may_initialize_metal(plan: &CliPlan) -> bool {
             ServerPlan::Stdio(_) | ServerPlan::On(_) | ServerPlan::Off(_) | ServerPlan::Status(_),
         )
         | CliPlan::Rg(_)
+        | CliPlan::FindDefinition { .. }
         | CliPlan::Relationships { .. }
         | CliPlan::Status { .. }
         | CliPlan::Auth(_)
@@ -314,6 +352,12 @@ fn install_darwin_metal_residency_mitigation() -> io::Result<()> {
 
 async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
     match plan {
+        CliPlan::FindDefinition {
+            color,
+            mode,
+            home,
+            request,
+        } => execute_find_definition(mode, home.as_deref(), request, color).await,
         CliPlan::Relationships {
             direction,
             color,
@@ -369,11 +413,7 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
                 return Ok(ExitCode::SUCCESS);
             }
             if matches!(args.action, zg_cli::AuthAction::Grant { .. }) {
-                zg_engine::authorization::grant(
-                    root,
-                    args.embedding.as_deref(),
-                    args.endpoint.as_deref(),
-                )?;
+                zg_engine::authorization::grant(root)?;
             }
             let status = zg_engine::authorization::status_snapshot(root)?;
             zg_cli::write_authorization_status(
@@ -577,6 +617,33 @@ async fn start_installed_server(outcome: &InstallOutcome) -> Result<DaemonStatus
     Ok(zg_daemon::start_server(&executable, &config).await?)
 }
 
+async fn execute_find_definition(
+    mode: ClientMode,
+    home: Option<&Path>,
+    request: DefinitionOptions,
+    color: zg_app::ColorMode,
+) -> Result<(), Box<dyn Error>> {
+    let result = if use_server(mode, home).await? {
+        let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
+        match zg_daemon::execute_command(&home, DaemonCommand::FindDefinition(request)).await? {
+            DaemonReply::FindDefinition(result) => result,
+            _ => return Err(protocol_mismatch("find_definition")),
+        }
+    } else {
+        let engine = ZvecGrep::new();
+        let result = engine.find_definition(request).await;
+        engine.close();
+        result?
+    };
+    zg_app::write_definitions(
+        zg_cli::stdout(),
+        &result,
+        color,
+        zg_cli::stdout_supports_ansi(),
+    )?;
+    Ok(())
+}
+
 async fn execute_relationships(
     direction: Direction,
     mode: ClientMode,
@@ -764,6 +831,9 @@ async fn ensure_query_index(
         )
         .into());
     }
+    if let Some(error) = zg_app::missing_image_index_error(request, &info.root) {
+        return Err(error.into());
+    }
     if !prompt_for_missing_index {
         return Err(EngineError::not_found(format!(
             "No index found in {}. Run `zg --index --embedding <model>` to build it, then retry the query. Run `zg --help models` to list supported models.",
@@ -886,8 +956,9 @@ async fn select_query_index(
             };
             let provider = model.reference.split('/').next().unwrap_or_default();
             zg_engine::config::set_provider(provider, &api_key)?;
+            // Re-selection can switch providers. Resolve the saved credential for
+            // the chosen destination just like any other provider key.
             selection.set_provider_credential_available(provider);
-            request.api_key = Some(api_key);
         }
         let mut index_request = IndexOptions {
             root: Some(root.to_path_buf()),
@@ -981,6 +1052,7 @@ async fn authorize_query_with_io(
     mut output: impl io::Write,
 ) -> Result<(), Box<dyn Error>> {
     use zg_cli::QueryAuthorizationDecision;
+    request.snapshot_query_image().await?;
     let server_home = if server {
         Some(zg_daemon::resolve_home(home.map(Path::to_owned))?)
     } else {
@@ -990,51 +1062,34 @@ async fn authorize_query_with_io(
     if targets.is_empty() {
         return Ok(());
     }
-    let mut decisions = Vec::new();
-    for authorization in &targets {
-        let decision = zg_cli::prompt_query_authorization(
-            &authorization.target,
-            authorization.query_text,
-            authorization.workspace_content,
-            &mut input,
-            &mut output,
-        )?;
-        match decision {
-            QueryAuthorizationDecision::Cancel => {
-                return Err(io::Error::other(
-                    "Remote Embedding authorization was declined. No remote data was sent.",
-                )
-                .into());
-            }
-            QueryAuthorizationDecision::FtsOnly => {
-                zg_app::use_fts_only(request);
-                return Ok(());
-            }
-            QueryAuthorizationDecision::Once | QueryAuthorizationDecision::Workspace => {
-                decisions.push(decision);
-            }
+    let decision = zg_cli::prompt_query_authorization(
+        &targets,
+        request.can_use_fts_only(),
+        &mut input,
+        &mut output,
+    )?;
+    match decision {
+        QueryAuthorizationDecision::Cancel => {
+            return Err(io::Error::other(
+                "Remote Embedding authorization was declined. No remote data was sent.",
+            )
+            .into());
         }
+        QueryAuthorizationDecision::FtsOnly => {
+            zg_app::use_fts_only(request);
+            return Ok(());
+        }
+        QueryAuthorizationDecision::Once | QueryAuthorizationDecision::Workspace => {}
     }
     if query_authorization_targets(request, server_home.as_deref()).await? != targets {
         return Err(io::Error::other("Workspace authorization scope changed while awaiting consent; retry to review all destinations").into());
     }
-    for (authorization, decision) in targets.iter().zip(decisions) {
-        match decision {
-            QueryAuthorizationDecision::Once => {
-                request.authorized_remote.push(authorization.target.clone());
-            }
-            QueryAuthorizationDecision::Workspace => {
-                grant_authorization(&authorization.target, server_home.as_deref()).await?;
-            }
-            QueryAuthorizationDecision::Cancel | QueryAuthorizationDecision::FtsOnly => {
-                unreachable!()
-            }
+    if decision == QueryAuthorizationDecision::Workspace {
+        grant_authorization(&targets[0].target, server_home.as_deref()).await?;
+    } else {
+        for target in &targets {
+            request.authorize_once(target);
         }
-    }
-    // A single remote query destination can retain the legacy binding. Multiple
-    // models keep their individual saved endpoints instead of a global override.
-    if targets.len() == 1 {
-        request.authorization_model = Some(targets[0].target.model.clone());
     }
     Ok(())
 }
@@ -1052,7 +1107,7 @@ async fn query_authorization_targets(
         };
         Ok(targets)
     } else {
-        Ok(zg_engine::authorization::query_authorizations(request)?)
+        Ok(zg_engine::authorization::preflight_query(request.clone()).await?)
     }
 }
 
@@ -1266,31 +1321,25 @@ async fn authorize_index(
     if targets.is_empty() {
         return Ok(());
     }
-    let mut decisions = Vec::new();
-    for target in &targets {
-        let decision =
-            zg_cli::prompt_index_authorization(target, io::stdin().lock(), io::stderr().lock())?;
-        if decision == zg_cli::AuthorizationDecision::Cancel {
-            return Err(io::Error::other(
-                "Remote Embedding authorization was declined. No remote data was sent.",
-            )
-            .into());
-        }
-        decisions.push(decision);
+    let decision =
+        zg_cli::prompt_index_authorization(&targets, io::stdin().lock(), io::stderr().lock())?;
+    if decision == zg_cli::AuthorizationDecision::Cancel {
+        return Err(io::Error::other(
+            "Remote Embedding authorization was declined. No remote data was sent.",
+        )
+        .into());
     }
     if index_authorization_targets(request, server_home.as_deref()).await? != targets {
         return Err(io::Error::other("Workspace authorization scope changed while awaiting consent; retry to review all destinations").into());
     }
-    for (target, decision) in targets.iter().zip(decisions) {
-        match decision {
-            zg_cli::AuthorizationDecision::Once => request.authorized_remote.push(target.clone()),
-            zg_cli::AuthorizationDecision::Workspace => {
-                grant_authorization(target, server_home.as_deref()).await?;
-            }
-            zg_cli::AuthorizationDecision::Cancel => unreachable!(),
-        }
-    }
     request.root = Some(targets[0].root.clone());
+    let workspace = decision == zg_cli::AuthorizationDecision::Workspace;
+    if workspace && request.index_dir.is_none() {
+        grant_authorization(&targets[0], server_home.as_deref()).await?;
+    } else {
+        request.save_workspace_grant = workspace;
+        request.authorized_remote.extend(targets);
+    }
     Ok(())
 }
 
@@ -1586,6 +1635,17 @@ fn init_daemon_tracing(log: zg_daemon::rolling_log::RollingLog, debug: bool) {
         .try_init();
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn open_file_limit_respects_hard_and_unlimited_limits() {
+    assert_eq!(higher_file_limit(Some(256), None), Some(4096));
+    assert_eq!(higher_file_limit(Some(256), Some(1024)), Some(1024));
+    assert_eq!(higher_file_limit(Some(256), Some(256)), None);
+    assert_eq!(higher_file_limit(Some(4096), None), None);
+    assert_eq!(higher_file_limit(Some(8192), None), None);
+    assert_eq!(higher_file_limit(None, None), None);
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn metal_startup_follows_the_process_that_runs_the_model() {
@@ -1630,6 +1690,8 @@ mod status_diagnostics_tests {
             index_path: "/workspace/.zvec-grep/index".into(),
             source: InfoSource::Index,
             workspace_index: Some(WorkspaceIndexInfo {
+                image_indexing: zg_engine::api::index::options::ImageIndexing::Auto,
+                image_embedding: None,
                 path: "/workspace/.zvec-grep".into(),
                 root: "/workspace".into(),
                 scan: zg_engine::api::index::options::ScanRules::default(),
@@ -1787,6 +1849,10 @@ mod error_tests {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/embedding.rs"]
+mod embedding_server;
+
+#[cfg(test)]
 mod query_authorization_tests {
     use super::*;
 
@@ -1813,6 +1879,9 @@ mod query_authorization_tests {
             return;
         };
         let root = std::path::PathBuf::from(root);
+        std::fs::write(root.join("guide.txt"), "bookstore").expect("document");
+        let provider = embedding_server::EmbeddingServer::start().expect("embedding provider");
+        let endpoint = format!("http://{}/embeddings", provider.address);
         let engine = ZvecGrep::new();
         engine
             .index(zg_engine::api::index::IndexOptions {
@@ -1826,11 +1895,15 @@ mod query_authorization_tests {
                     endpoint: None,
                     device: zg_engine::api::index::options::Device::Auto,
                 }),
-                endpoint: Some("https://query.test/embeddings".into()),
+                endpoint: Some(endpoint.clone()),
                 ..zg_engine::api::index::IndexOptions::default()
             })
             .await
-            .expect("empty remote index without network");
+            .expect("remote index");
+        assert_eq!(
+            provider.requests.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
         let make = || ContextOptions {
             root: Some(root.clone()),
             query: Some("bookstore".into()),
@@ -1848,10 +1921,7 @@ mod query_authorization_tests {
         );
         assert_eq!(once.authorized_remote.len(), 1);
         assert_eq!(once.authorized_remote[0].model, "qwen/text-embedding-v4");
-        assert_eq!(
-            once.authorization_model.as_deref(),
-            Some("qwen/text-embedding-v4")
-        );
+        assert_eq!(once.authorized_remote[0].endpoint, endpoint);
         assert!(!root.join(".zvec-grep/authorization.json").exists());
         assert!(
             String::from_utf8(prompt)

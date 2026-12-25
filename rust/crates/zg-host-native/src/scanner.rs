@@ -141,7 +141,14 @@ struct ScanDomain {
     identity: Handle,
 }
 
-fn discover_sync(request: &ScanRequest, control: &TaskControl) -> Result<ScanSnapshot, HostError> {
+/// Synchronous discovery for callers that cannot await the scanner port.
+///
+/// # Errors
+/// Returns an error for invalid roots, failed filesystem operations, or cancellation.
+pub fn discover_sync(
+    request: &ScanRequest,
+    control: &TaskControl,
+) -> Result<ScanSnapshot, HostError> {
     control_check(control)?;
     let domains = validate_domains(&request.roots)?;
     let scope = ScanScope::new(&request.scope_paths)?;
@@ -503,7 +510,11 @@ fn read_file_info(
     }))
 }
 
-fn read_batch_sync(
+/// Reads the same source snapshots as the asynchronous scanner.
+///
+/// # Errors
+/// Returns an error for invalid paths, changed sources, I/O errors, or cancellation.
+pub fn read_batch_sync(
     request: &ReadBatchRequest,
     control: &TaskControl,
 ) -> Result<Vec<SourceFile>, HostError> {

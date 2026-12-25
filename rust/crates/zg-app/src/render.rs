@@ -1,7 +1,9 @@
 mod compact;
 mod context;
+mod definitions;
 mod relationships;
 
+pub use definitions::write_definitions;
 pub use relationships::write_relationships;
 
 #[cfg(test)]
@@ -24,7 +26,26 @@ use zg_engine::api::context::{
 };
 use zg_engine::api::info::DropResult;
 
-use crate::{WorkspaceStatus, highlight::highlight_ranges, output_path, theme::StatusTheme};
+use crate::{
+    WorkspaceStatus,
+    highlight::highlight_ranges,
+    output_path,
+    theme::{StatusTheme, clean},
+};
+use zg_engine::api::symbols::SymbolDefinition;
+
+fn definition(symbol: &SymbolDefinition, theme: StatusTheme) -> String {
+    definition_at(symbol, symbol.start_line, theme)
+}
+
+fn definition_at(
+    symbol: &SymbolDefinition,
+    lines: impl std::fmt::Display,
+    theme: StatusTheme,
+) -> String {
+    let location = format!("{}:{lines}", output_path(&symbol.file_path).display());
+    format!("{}  {}", clean(&symbol.name), theme.path(&clean(&location)))
+}
 
 /// Builds a human-readable summary when dropping an index cleans up a
 /// registered external mapping with a missing source or missing storage.
@@ -319,17 +340,55 @@ pub fn write_context_status_with_options(
 /// # Errors
 /// Returns the underlying writer error.
 pub fn write_context_with_options(
-    mut writer: impl Write,
+    writer: impl Write,
     result: &ContextResult,
     options: crate::OutputOptions,
     terminal: bool,
 ) -> io::Result<()> {
+    write_context(writer, result, options, ContextTarget::Cli { terminal })
+}
+
+/// Writes indexed content with file ranges and image summaries for MCP clients.
+///
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_mcp_context(
+    writer: impl Write,
+    result: &ContextResult,
+    preview: crate::PreviewMode,
+) -> io::Result<()> {
+    let options = crate::OutputOptions {
+        preview,
+        color: crate::ColorMode::Never,
+        ..Default::default()
+    };
+    write_context(writer, result, options, ContextTarget::Mcp)
+}
+
+#[derive(Clone, Copy)]
+enum ContextTarget {
+    Cli { terminal: bool },
+    Mcp,
+}
+
+impl ContextTarget {
+    fn terminal(self) -> bool {
+        matches!(self, Self::Cli { terminal: true })
+    }
+}
+
+fn write_context(
+    mut writer: impl Write,
+    result: &ContextResult,
+    options: crate::OutputOptions,
+    target: ContextTarget,
+) -> io::Result<()> {
     use zg_engine::api::context::result::ContextSource;
-    let theme = StatusTheme::new(options.color, terminal);
+    let theme = StatusTheme::new(options.color, target.terminal());
     if result.source == ContextSource::Rg {
         return write_rg_context_result(writer, result, theme.color);
     }
-    context::write(&mut writer, result, options, terminal)
+    context::write(&mut writer, result, options, target)
 }
 
 #[cfg(test)]

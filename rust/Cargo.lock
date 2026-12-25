@@ -2264,7 +2264,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "globset"
 version = "0.4.22"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "aho-corasick",
  "bstr",
@@ -2276,7 +2276,7 @@ dependencies = [
 [[package]]
 name = "grep"
 version = "0.4.2"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "grep-cli",
  "grep-matcher",
@@ -2289,7 +2289,7 @@ dependencies = [
 [[package]]
 name = "grep-cli"
 version = "0.1.13"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "bstr",
  "globset",
@@ -2302,7 +2302,7 @@ dependencies = [
 [[package]]
 name = "grep-matcher"
 version = "0.1.10"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "memchr",
 ]
@@ -2310,7 +2310,7 @@ dependencies = [
 [[package]]
 name = "grep-pcre2"
 version = "0.1.11"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "grep-matcher",
  "log",
@@ -2320,7 +2320,7 @@ dependencies = [
 [[package]]
 name = "grep-printer"
 version = "0.3.2"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "bstr",
  "grep-matcher",
@@ -2334,7 +2334,7 @@ dependencies = [
 [[package]]
 name = "grep-regex"
 version = "0.1.15"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "bstr",
  "grep-matcher",
@@ -2346,7 +2346,7 @@ dependencies = [
 [[package]]
 name = "grep-searcher"
 version = "0.1.18"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "bstr",
  "encoding_rs",
@@ -2670,7 +2670,7 @@ dependencies = [
 [[package]]
 name = "ignore"
 version = "0.4.35"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "crossbeam-deque",
  "globset",
@@ -4438,7 +4438,7 @@ dependencies = [
 [[package]]
 name = "ripgrep"
 version = "16.0.0"
-source = "git+https://github.com/zvec-ai/ripgrep.git?rev=d4036f6bc1a8eb72c86f138aca0d0e781b03b8be#d4036f6bc1a8eb72c86f138aca0d0e781b03b8be"
+source = "git+https://github.com/zvec-ai/ripgrep.git?rev=933f73f0d4426b9422784cab550f11e561452680#933f73f0d4426b9422784cab550f11e561452680"
 dependencies = [
  "anyhow",
  "bstr",
@@ -5725,6 +5725,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-kotlin-ng"
+version = "1.1.0"
+source = "git+https://github.com/tree-sitter-grammars/tree-sitter-kotlin.git?rev=dbefdc7727b0fa8981749d519e725f7033f2d4c9#dbefdc7727b0fa8981749d519e725f7033f2d4c9"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-language"
 version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5745,6 +5754,16 @@ name = "tree-sitter-python"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bf85fd39652e740bf60f46f4cda9492c3a9ad75880575bf14960f775cb74a1c"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-ruby"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be0484ea4ef6bb9c575b4fdabde7e31340a8d2dbc7d52b321ac83da703249f95"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6780,6 +6799,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-width",
+ "url",
  "zg-engine",
 ]
 
@@ -6793,6 +6813,7 @@ dependencies = [
  "llama-cpp-sys-2",
  "ripgrep",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -6804,8 +6825,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
+ "url",
  "uuid",
  "winapi-util",
+ "windows-sys 0.61.2",
  "zg-app",
  "zg-daemon",
  "zg-daemon-protocol",
@@ -6872,6 +6895,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "image",
  "jsonc-parser",
  "liteparse",
  "llama-cpp-2",
@@ -6906,11 +6930,15 @@ dependencies = [
  "tree-sitter-go",
  "tree-sitter-java",
  "tree-sitter-javascript",
+ "tree-sitter-kotlin-ng",
  "tree-sitter-php",
  "tree-sitter-python",
+ "tree-sitter-ruby",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-segmentation",
  "uuid",
+ "windows-sys 0.61.2",
  "zg-engine-macros",
  "zg-host-native",
  "zg-llama-native",
@@ -6956,8 +6984,14 @@ dependencies = [
 name = "zg-llama-native"
 version = "0.3.1"
 dependencies = [
+ "cc",
+ "flate2",
  "libloading 0.8.9",
+ "llama-cpp-2",
  "llama-cpp-sys-2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
 ]
 

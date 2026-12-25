@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     EngineResult,
     domain::FileId,
-    pipelines::relationships::{pipeline::query_symbols, storage::RelationshipStorage},
+    pipelines::{relationships::pipeline::query_symbols, symbols::storage::SymbolStorage},
     storage::{ReadView, graph::Direction},
 };
 use std::{
@@ -37,7 +37,7 @@ impl<'a> ObservedStore<'a> {
     }
 }
 
-impl RelationshipStorage for ObservedStore<'_> {
+impl SymbolStorage for ObservedStore<'_> {
     fn list_file_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>> {
         self.store.list_file_paths()
     }
@@ -101,14 +101,8 @@ fn roots_changed_after_selection_are_skipped_including_same_id_rewrites() {
             }
         };
         let observed = ObservedStore::new(&store, &update, &|_| {});
-        let result = query_symbols(
-            &observed,
-            "run",
-            Some(""),
-            &fixture.options("::run"),
-            Direction::In,
-        )
-        .expect("query");
+        let result =
+            query_symbols(&observed, &fixture.options("::run"), Direction::In).expect("query");
         assert!(result.matches.is_empty(), "{change}");
         store.close().expect("close store");
     }
@@ -148,24 +142,17 @@ fn writers_run_between_definitions_without_reusing_old_endpoint_descriptions() {
             caller.id(),
             "metadata changes preserve identity"
         );
-        for target in [&first, &second] {
+        for target in [first.id(), second.id()] {
             insert_call(
                 &fixture,
                 caller.file_id().get(),
                 caller.id().as_str(),
-                target.id().as_str(),
+                target.as_str(),
             );
         }
     };
     let observed = ObservedStore::new(&store, &update, &after_edge);
-    let result = query_symbols(
-        &observed,
-        "run",
-        Some(""),
-        &fixture.options("::run"),
-        Direction::In,
-    )
-    .expect("query");
+    let result = query_symbols(&observed, &fixture.options("::run"), Direction::In).expect("query");
     assert!(changed.get(), "writer completed between definitions");
     assert_eq!(result.matches.len(), 2);
     let old_path = if first_id.borrow().as_deref() == Some(first.id().as_str()) {
@@ -262,8 +249,7 @@ fn writer_waits_for_all_endpoint_batches_and_next_snapshot_drops_removed_calls()
         limit: Some(1),
         ..fixture.options("::run")
     };
-    let result = query_symbols(&observed, "run", Some(""), &options, Direction::In)
-        .expect("coherent old snapshot");
+    let result = query_symbols(&observed, &options, Direction::In).expect("coherent old snapshot");
     writer.join().expect("writer thread");
     assert!(
         observed.endpoint_batches.get() > 1,
@@ -278,8 +264,7 @@ fn writer_waits_for_all_endpoint_batches_and_next_snapshot_drops_removed_calls()
             .name,
         "invoke"
     );
-    let updated = query_symbols(store.as_ref(), "run", Some(""), &options, Direction::In)
-        .expect("new snapshot");
+    let updated = query_symbols(store.as_ref(), &options, Direction::In).expect("new snapshot");
     assert!(
         updated.matches[0].edges.is_empty(),
         "completed replacement must remove the old call site"
@@ -324,9 +309,10 @@ fn cancellation_stops_sqlite_traversal_and_hydration_and_releases_the_snapshot()
             signal: Some(signal.clone()),
             ..fixture.options("::run")
         };
-        let error = query_symbols(&observed, "run", Some(""), &options, Direction::In)
+        let error = query_symbols(&observed, &options, Direction::In)
             .expect_err("cancel within a definition");
         assert_eq!(error.code(), EngineError::CANCELLED);
+        assert_eq!(error.message(), "relationship query was cancelled");
         assert_eq!(observed.endpoint_batches.get(), usize::from(!after_edge));
         store
             .delete_file(target.file_id())

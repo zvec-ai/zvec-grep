@@ -9,6 +9,8 @@ mod storage_concurrency;
 #[path = "server_lifecycle/workspaces.rs"]
 mod workspaces;
 
+#[path = "support/embedding.rs"]
+mod embedding;
 #[path = "server_lifecycle/full_entity_preview.rs"]
 mod full_entity_preview;
 #[path = "server_lifecycle/outline_context.rs"]
@@ -18,8 +20,11 @@ mod positional_queries;
 #[path = "server_lifecycle/protocol_upgrade.rs"]
 mod protocol_upgrade;
 
+use embedding::{EmbeddingServer, read_embedding_request, write_embedding_response};
+
 use std::{
     error::Error,
+    ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -35,6 +40,19 @@ use std::{
 
 use serde_json::json;
 use tempfile::{NamedTempFile, TempDir};
+
+// Keep the provider endpoint and its credential in the same isolated local configuration.
+fn qwen_env(home: &TempDir, server: &EmbeddingServer) -> [(&'static str, OsString); 4] {
+    [
+        ("HOME", home.path().into()),
+        ("USERPROFILE", home.path().into()),
+        (
+            "ZVEC_GREP_ENDPOINT",
+            format!("http://{}/embeddings", server.address).into(),
+        ),
+        ("ZVEC_GREP_API_KEY", "local-test-key".into()),
+    ]
+}
 
 const SERVER_START_ATTEMPTS: usize = 5;
 // Each test can start several daemons and embedding servers. Keep unrelated
@@ -739,15 +757,11 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
-            "--endpoint",
-            &format!("http://{}/embeddings", embedding.address),
         ])
         .output()?;
     assert_command_success(&consent);
     let (mut guard, output) = start_server(&binary, &home, "full", None, |command| {
-        command.env("ZVEC_GREP_API_KEY", "local-test-key");
+        command.envs(qwen_env(&home, &embedding));
     })?;
     let port = guard.listen.parse::<SocketAddr>()?.port();
     assert!(String::from_utf8_lossy(&output.stdout).contains("MCP toolset: full"));
@@ -786,6 +800,7 @@ fn full_toolset_exposes_lifecycle_tools_and_runs_managed_rg() -> Result<(), Box<
     });
     let response = post_json(port, Some(&session), &list.to_string())?;
     for name in [
+        "zvec_grep_find_definition",
         "zvec_grep_callers",
         "zvec_grep_callees",
         "zvec_grep_search",
@@ -1096,7 +1111,7 @@ fn default_connections_reuse_either_toolset_and_explicit_conflicts_fail()
                 .as_array()
                 .ok_or("tool list")?
                 .len(),
-            if profile == "agent" { 3 } else { 8 }
+            if profile == "agent" { 4 } else { 9 }
         );
         bridge.close()?;
         let current: serde_json::Value =
@@ -1139,7 +1154,7 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
     let indexed = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
-        .env("ZVEC_GREP_API_KEY", "local-test-key")
+        .envs(qwen_env(&home, &embedding))
         .args([
             "--index",
             "--mode",
@@ -1163,15 +1178,11 @@ fn search_uses_workspace_runtime(toolset: &str) -> Result<(), Box<dyn Error>> {
             "embedding",
             "--scope",
             "workspace",
-            "--embedding",
-            "qwen/text-embedding-v4",
-            "--endpoint",
-            &endpoint,
         ])
         .output()?;
     assert_command_success(&consent);
     let (mut guard, _) = start_server(&binary, &home, toolset, None, |command| {
-        command.env("ZVEC_GREP_API_KEY", "local-test-key");
+        command.envs(qwen_env(&home, &embedding));
     })?;
     let port = guard.listen.parse::<SocketAddr>()?.port();
     let response = post_json(
@@ -1416,7 +1427,7 @@ fn concurrent_stdio_bootstraps_share_one_resident_daemon() -> Result<(), Box<dyn
     let tools = list["result"]["tools"]
         .as_array()
         .ok_or("tools/list did not return an array")?;
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
 
     for bridge in bridges {
         bridge.close()?;
@@ -1450,7 +1461,7 @@ fn direct_writes_retire_daemon_read_sessions() -> Result<(), Box<dyn Error>> {
         command
             .current_dir(workspace.path())
             .env("ZVEC_GREP_HOME", home.path())
-            .env("ZVEC_GREP_API_KEY", "local-test-key")
+            .envs(qwen_env(&home, &embedding))
             .args(["--index", "--mode", "direct"])
             .args(extra);
         if !extra.contains(&"--drop") {
@@ -1577,13 +1588,16 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
     let home = TempDir::new()?;
     let workspace = TempDir::new()?;
     let embedding = EmbeddingServer::start()?;
-    // Exceed the configured model's input budget while keeping only two source lines.
-    let source = format!("# Heading\n{} linenumberprobe\n", "x".repeat(20_000));
+    // Split line 2 at the space. Its continuation exceeds the model's dense-text
+    // fragment budget, so the hit starts mid-line in both entity and source coordinates.
+    // The overlap would start inside the long word, so only the space is shared.
+    let continuation = format!(" {} linenumberprobe", "界".repeat(12_000));
+    let source = format!("# Heading\n{}{continuation}\n", "x".repeat(13_000));
     std::fs::write(workspace.path().join("sample.md"), source)?;
     let index = Command::new(&binary)
         .current_dir(workspace.path())
         .env("ZVEC_GREP_HOME", home.path())
-        .env("ZVEC_GREP_API_KEY", "local-test-key")
+        .envs(qwen_env(&home, &embedding))
         .args([
             "--index",
             "--mode",
@@ -1591,9 +1605,7 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
             "--allow-remote",
             "--embedding",
             "qwen/text-embedding-v4",
-            "--endpoint",
         ])
-        .arg(format!("http://{}/embeddings", embedding.address))
         .output()?;
     assert_command_success(&index);
     let (mut guard, _) = start_server(&binary, &home, "full", None, |_| {})?;
@@ -1625,14 +1637,17 @@ fn indexed_fragment_coordinates_survive_direct_server_and_mcp() -> Result<(), Bo
                 .output()?;
             assert_command_success(&reply);
             let text = String::from_utf8(reply.stdout)?;
-            let line_prefix = match preview {
-                "none" => "\n2\t...xxx",
-                "short" => "\n  2: ...xxx",
-                _ => "\n  2: xxx",
-            };
-            assert!(text.contains(line_prefix), "{mode} {preview}: {text}");
-            assert!(!text.contains("\n  1: xxx"), "{mode} {preview}: {text}");
-            assert!(!text.contains("\n1\txxx"), "{mode} {preview}: {text}");
+            if preview == "full" {
+                let displayed = text.lines().find_map(|line| line.strip_prefix("  2: "));
+                assert_eq!(displayed, Some(continuation.as_str()), "{mode}");
+            } else {
+                let line_prefix = if preview == "none" {
+                    "\n2\t...界"
+                } else {
+                    "\n  2: ...界"
+                };
+                assert!(text.contains(line_prefix), "{mode} {preview}: {text}");
+            }
             outputs.push((text, String::from_utf8(reply.stderr)?));
         }
         assert_eq!(outputs[0], outputs[1], "direct/server {preview}");
@@ -1687,12 +1702,10 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     let authorization = workspace.path().join(".zvec-grep/authorization.json");
     let (mut guard, _) = start_server(&binary, &home, "full", None, |command| {
         command
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
+            .envs(qwen_env(&home, &embedding))
             .env("ZVEC_GREP_HOME", home.path())
             .env("USER", "consent-user")
-            .env("USERNAME", "consent-user")
-            .env("ZVEC_GREP_API_KEY", "test-key");
+            .env("USERNAME", "consent-user");
     })?;
     let mut bridge = StdioBridge::spawn(&binary, home.path(), &guard.listen)?;
     bridge.request(
@@ -1711,11 +1724,12 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
             "_meta": metadata, "name": "zvec_grep_index", "arguments": {
                 "root": workspace.path(), "embedding": "qwen/text-embedding-v4",
-                "endpoint": format!("http://{}/embeddings", embedding.address), "apiKey": "test-key",
-                "wait": true, "debug": true
+                "endpoint": format!("http://{}/embeddings", embedding.address), "wait": true, "debug": true
             }
         }})
     };
+    check_invalid_device_before_consent(&mut bridge, index(8))?;
+    assert!(!authorization.exists());
     let (declined, prompts) = bridge.request_with_consent(&index(2), "cancel")?;
     assert_eq!(prompts, 1);
     assert_eq!(declined["result"]["isError"], true);
@@ -1744,13 +1758,21 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(prompts, 1);
     assert_eq!(fts["result"]["isError"], false, "{fts}");
     assert_eq!(embedding.requests.load(Ordering::SeqCst), indexed_requests);
+    std::fs::write(workspace.path().join("pending.txt"), "new document")?;
     let (persisted, prompts) = bridge.request_with_consent(&index(5), "workspace")?;
     assert_eq!(prompts, 1);
     assert_eq!(persisted["result"]["isError"], false, "{persisted}");
-    let grants: serde_json::Value = serde_json::from_slice(&std::fs::read(&authorization)?)?;
-    assert_eq!(grants.as_array().map(Vec::len), Some(1));
-    assert_eq!(grants[0]["root"], json!(workspace.path().canonicalize()?));
-    assert_eq!(grants[0]["username"], "consent-user");
+    let grant: serde_json::Value = serde_json::from_slice(&std::fs::read(&authorization)?)?;
+    assert_eq!(
+        grant,
+        json!({
+            "version": 2,
+            "root": workspace.path().canonicalize()?,
+            "username": "consent-user",
+            "capability": "embedding",
+            "scope": "workspace"
+        })
+    );
     assert!(!home.path().join("authorization.key").exists());
     // Configuration lock lives under ~/.zvec-grep/locks; authorization and credentials must remain workspace-scoped.
     for entry in std::fs::read_dir(home.path().join(".zvec-grep"))? {
@@ -1762,8 +1784,48 @@ fn stdio_remote_consent(protocol: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(prompts, 0, "valid workspace grants must skip elicitation");
     assert_eq!(queried["result"]["isError"], false, "{queried}");
     assert!(embedding.requests.load(Ordering::SeqCst) > indexed_requests);
+    check_unconfigured_endpoint_after_grant(&mut bridge, index(7))?;
     bridge.close()?;
     assert_command_success(&guard.stop()?);
+    Ok(())
+}
+
+fn check_invalid_device_before_consent(
+    bridge: &mut StdioBridge,
+    mut request: serde_json::Value,
+) -> Result<(), Box<dyn Error>> {
+    let arguments = &mut request["params"]["arguments"];
+    arguments["device"] = json!("cpu");
+    arguments["wait"] = json!(false);
+    let (reply, prompts) = bridge.request_with_consent(&request, "workspace")?;
+    assert_eq!(prompts, 0, "{reply}");
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let message = reply["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing error")?;
+    assert!(
+        message.contains("device requires a local model"),
+        "{message}"
+    );
+    Ok(())
+}
+
+fn check_unconfigured_endpoint_after_grant(
+    bridge: &mut StdioBridge,
+    mut request: serde_json::Value,
+) -> Result<(), Box<dyn Error>> {
+    let unconfigured = EmbeddingServer::start()?;
+    let arguments = &mut request["params"]["arguments"];
+    arguments["endpoint"] = json!(format!("http://{}/embeddings", unconfigured.address));
+    arguments["rebuild"] = json!(true);
+    let (denied, prompts) = bridge.request_with_consent(&request, "cancel")?;
+    assert_eq!(prompts, 0, "{denied}");
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let message = denied["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing error")?;
+    assert!(message.contains("unconfigured endpoint"), "{message}");
+    assert_eq!(unconfigured.requests.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -1923,14 +1985,6 @@ fn status_after_index(
     }
 }
 
-struct EmbeddingServer {
-    address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-    requests: Arc<AtomicUsize>,
-    fail: Arc<AtomicBool>,
-}
-
 impl EmbeddingServer {
     fn wait_for_request_after(&self, previous: usize, stage: &str, home: &Path) {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1943,132 +1997,6 @@ impl EmbeddingServer {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-
-    fn start() -> std::io::Result<Self> {
-        Self::start_with_failure_status(401)
-    }
-
-    fn start_with_failure_status(failure_status: u16) -> std::io::Result<Self> {
-        Self::start_with_handler(move |stream, fail| {
-            respond_embedding(stream, fail, failure_status)
-        })
-    }
-
-    fn start_with_handler(
-        handler: impl Fn(TcpStream, bool) -> std::io::Result<()> + Send + 'static,
-    ) -> std::io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let address = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let requests = Arc::new(AtomicUsize::new(0));
-        let fail = Arc::new(AtomicBool::new(false));
-        let worker = std::thread::spawn({
-            let stop = Arc::clone(&stop);
-            let requests = Arc::clone(&requests);
-            let fail = Arc::clone(&fail);
-            move || {
-                for stream in listener.incoming() {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    requests.fetch_add(1, Ordering::SeqCst);
-                    handler(
-                        stream.expect("mock embedding connection"),
-                        fail.load(Ordering::Acquire),
-                    )
-                    .expect("mock embedding response");
-                }
-            }
-        });
-        Ok(Self {
-            address,
-            stop,
-            worker: Some(worker),
-            requests,
-            fail,
-        })
-    }
-}
-
-impl Drop for EmbeddingServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(self.address);
-        if let Some(worker) = self.worker.take() {
-            let result = worker.join();
-            if !std::thread::panicking() {
-                assert!(result.is_ok(), "mock embedding server failed");
-            }
-        }
-    }
-}
-
-fn read_embedding_request(stream: &TcpStream) -> std::io::Result<(String, serde_json::Value)> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut headers = String::new();
-    let mut content_length = None;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        if line == "\r\n" {
-            break;
-        }
-        if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            content_length = Some(length.trim().parse::<usize>().expect("content length"));
-        }
-        headers.push_str(&line);
-    }
-    let mut body = vec![0; content_length.expect("request body length")];
-    reader.read_exact(&mut body)?;
-    Ok((headers, serde_json::from_slice(&body)?))
-}
-
-fn respond_embedding(
-    mut stream: TcpStream,
-    fail: bool,
-    failure_status: u16,
-) -> std::io::Result<()> {
-    let (_, request) = read_embedding_request(&stream)?;
-    if fail {
-        return write!(
-            stream,
-            "HTTP/1.1 {failure_status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            if failure_status == 401 {
-                "Unauthorized"
-            } else {
-                "Bad Request"
-            }
-        );
-    }
-    let dimension = usize::try_from(request["dimensions"].as_u64().expect("dimension"))
-        .expect("usize dimension");
-    let mut vector = vec![0.0_f32; dimension];
-    vector[0] = 1.0;
-    let data = request["input"]
-        .as_array()
-        .expect("text inputs")
-        .iter()
-        .enumerate()
-        .map(|(index, _)| json!({ "index": index, "embedding": vector }))
-        .collect::<Vec<_>>();
-    write_embedding_response(&mut stream, &json!({ "data": data }))
-}
-
-fn write_embedding_response(
-    stream: &mut TcpStream,
-    response: &serde_json::Value,
-) -> std::io::Result<()> {
-    let response = serde_json::to_vec(response)?;
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        response.len()
-    )?;
-    stream.write_all(&response)
 }
 
 fn available_port() -> Result<u16, std::io::Error> {

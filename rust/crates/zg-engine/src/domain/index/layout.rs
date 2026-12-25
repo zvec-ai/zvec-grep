@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{domain::EmbeddingModelInfo, utils::sha256_hex_parts};
+use super::{CollectionKind, ContentIndex};
 
 /// Paths within one published, staged, or backup index directory.
 #[derive(Clone, Copy, Debug)]
@@ -53,27 +53,12 @@ impl<'a> IndexLayout<'a> {
         self.graph_dir().join("graph.sqlite")
     }
 
-    pub(crate) fn fragment_collection_name(embedding: &EmbeddingModelInfo) -> String {
-        let space = format!(
-            "{}\0{}\0{}\0{:?}",
-            embedding.model().provider(),
-            embedding.model().name(),
-            embedding.dimension(),
-            embedding.metric()
-        );
-        let hash = sha256_hex_parts([b"space\0".as_slice(), space.as_bytes()]);
-        format!("fragments_{hash:.4}")
-    }
-
-    pub(crate) fn fragments_dir(self, embedding: &EmbeddingModelInfo) -> PathBuf {
-        self.root.join(Self::fragment_collection_name(embedding))
+    pub(crate) fn content_dir(self, kind: CollectionKind) -> PathBuf {
+        self.root.join(kind.as_str())
     }
 
     /// Every native zvec collection that must exist and participate in WAL recovery.
-    pub(crate) fn collection_dirs(
-        self,
-        embeddings: &[EmbeddingModelInfo],
-    ) -> impl Iterator<Item = PathBuf> {
+    pub(crate) fn collection_dirs(self, indexes: &[ContentIndex]) -> impl Iterator<Item = PathBuf> {
         [
             self.files_dir(),
             self.directories_dir(),
@@ -81,9 +66,9 @@ impl<'a> IndexLayout<'a> {
         ]
         .into_iter()
         .chain(
-            embeddings
+            indexes
                 .iter()
-                .map(move |model| self.fragments_dir(model)),
+                .map(move |index| self.content_dir(index.kind)),
         )
     }
 }

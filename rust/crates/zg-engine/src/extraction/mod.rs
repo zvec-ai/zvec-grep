@@ -3,6 +3,7 @@
 mod chunking;
 mod embedding_input;
 mod extractors;
+pub(crate) mod image;
 mod service;
 mod source_map;
 #[cfg(test)]
@@ -13,10 +14,12 @@ mod types;
 pub(crate) use service::ExtractionOperation;
 pub(crate) use service::ExtractionRequest;
 pub(crate) use service::ExtractionService;
+pub(crate) use service::Preparation;
+pub(crate) use service::preview_fragments;
 pub(crate) use service::supports;
 
 // Extraction inputs and results.
-pub(crate) use extractors::extract;
+pub(crate) use extractors::{MAX_SECTION_ENTITY_CHARS, extract};
 pub(crate) use types::ChunkOptions;
 pub(crate) use types::ExtractedEntity;
 pub(crate) use types::ExtractionOutput;
@@ -27,8 +30,8 @@ pub(crate) use types::TextSource;
 pub(crate) use embedding_input::vector_content_for_fragment;
 pub(crate) use embedding_input::{normalized_code_path, vector_content_for_fragment_with_path};
 
-// Code outlines.
-pub(crate) use extractors::code::code_outline;
+// Code outlines and file modules.
+pub(crate) use extractors::code::{code_outline, rust_file_modules, supports_symbol_extraction};
 
 // File-local graphs and name resolution.
 pub(crate) use extractors::code::graph::FILE_SCOPE_INDEX;

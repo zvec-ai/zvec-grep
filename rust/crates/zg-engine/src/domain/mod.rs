@@ -7,6 +7,7 @@ mod graph;
 mod index;
 mod metadata;
 pub(crate) mod model;
+pub(crate) mod resolution;
 mod source;
 mod workspace;
 
@@ -14,9 +15,12 @@ mod workspace;
 pub use content::Content;
 pub use content::ContentKind;
 pub use content::ImageContent;
+pub(crate) use content::ImageSummary;
 
 // Entities.
 pub(crate) use entity::Entity;
+/// Standalone images resolve through the file record. Only embedding inputs carry bytes.
+pub(crate) type IndexedEntity = Entity<ImageSummary>;
 pub(crate) use entity::EntityFragment;
 pub(crate) use entity::EntityId;
 pub(crate) use entity::FragmentId;
@@ -26,9 +30,11 @@ pub(crate) use entity::content_has_value;
 pub use glob::GlobRule;
 
 // Indexes.
+pub(crate) use index::ContentIndex;
 pub(crate) use index::IndexDescriptor;
 pub(crate) use index::IndexLayout;
 pub(crate) use index::IndexState;
+pub use index::{CollectionKind, ImageIndexing};
 pub use index::{FtsConfig, FtsConfigUpdate};
 
 // Metadata.

@@ -28,6 +28,219 @@ fn signature<'a>(fragments: &'a [super::ExtractedEntity], name: &str) -> &'a str
 }
 
 #[test]
+fn kotlin_declarations_keep_source_metadata_and_documentation() {
+    let source = test_source(
+        &[FileFormat::Kotlin],
+        "模型.kt",
+        r#"package demo.model
+typealias Key = String
+enum class Mode { FAST, SLOW }
+interface Store { fun fetch(key: Key): String }
+object Registry { val current = load() }
+/** Holds the result. */
+@Deprecated("old")
+data class Result<T>(private val value: T, var key: Key = "默认") {
+    companion object { fun create() = Result(1) }
+    constructor(key: Key) : this(1, key)
+    val display: String get() = key
+    fun run(input: T) {
+        val local = compute(input)
+        fun nested() = save(local)
+        nested()
+    }
+}
+suspend fun <T> Result<T>.`read value`(fallback: T, n: Int = 2): T = fallback
+"#,
+    );
+    let with_graph = extract_for_indexing(source, ChunkOptions::default()).expect("graph");
+    let without = crate::extraction::extract_without_graph(source, ChunkOptions::default())
+        .expect("retrieval");
+    let entities = &with_graph.fragments;
+    assert_eq!(entities.len(), without.fragments.len());
+    for (a, b) in entities.iter().zip(&without.fragments) {
+        assert_source_backed(&source, a);
+        assert_eq!(a.content, b.content);
+        assert_eq!(a.source_range, b.source_range);
+        assert_eq!(a.fragments, b.fragments);
+        assert_eq!(graph_facts_cleared(test_metadata(a)), b.metadata);
+    }
+    for (name, kind, scope, arity) in [
+        ("Key", SymbolType::Alias, None, None),
+        ("Mode", SymbolType::Enum, None, None),
+        ("FAST", SymbolType::Value, Some("Mode"), None),
+        ("Store", SymbolType::Interface, None, None),
+        ("fetch", SymbolType::Function, Some("Store"), Some(1)),
+        ("Registry", SymbolType::Class, None, None),
+        ("current", SymbolType::Value, Some("Registry"), None),
+        ("Result", SymbolType::Class, None, Some(2)),
+        ("value", SymbolType::Value, Some("Result"), None),
+        ("constructor", SymbolType::Function, Some("Result"), Some(1)),
+        (
+            "create",
+            SymbolType::Function,
+            Some("Result.Companion"),
+            Some(0),
+        ),
+        ("nested", SymbolType::Function, Some("Result.run"), Some(0)),
+        ("read value", SymbolType::Function, None, Some(2)),
+    ] {
+        let Some(EntityMetadata::Code(code)) = test_metadata(named(entities, name)) else {
+            panic!("missing metadata")
+        };
+        assert_eq!(code.language, Some(CodeLanguage::Kotlin));
+        assert_eq!(code.package.as_deref(), Some("demo.model"));
+        assert_eq!(
+            (code.symbol_type, code.scope.as_deref(), code.arity),
+            (Some(kind), scope, arity),
+            "{name}"
+        );
+    }
+    assert!(
+        matches!(test_metadata(named(entities, "Result")), Some(EntityMetadata::Code(code)) if code.documentation.as_deref() == Some("Holds the result."))
+    );
+    assert!(
+        matches!(test_metadata(named(entities, "value")), Some(EntityMetadata::Code(code)) if !code.is_exported && code.visibility == Some(crate::domain::Visibility::Private))
+    );
+    assert_eq!(signature(entities, "display"), "val display: String");
+    assert_eq!(
+        signature(entities, "Result"),
+        r#"data class Result<T>(private val value: T, var key: Key = "默认")"#
+    );
+    assert_eq!(
+        signature(entities, "read value"),
+        "suspend fun <T> Result<T>.`read value`(fallback: T, n: Int = 2): T"
+    );
+    assert!(!entities.iter().any(|entity| matches!(test_metadata(entity),Some(EntityMetadata::Code(code)) if code.symbol_name.as_deref() == Some("local"))));
+    assert_eq!(
+        serde_json::to_value(CodeLanguage::Kotlin).expect("serialize"),
+        "kotlin"
+    );
+}
+
+#[test]
+fn kotlin_imports_bases_and_calls_retain_their_owners() {
+    use crate::domain::GraphEdgeKind;
+    let source = test_source(
+        &[FileFormat::Kotlin],
+        "service.kt",
+        r"import api.Worker as Client
+import tools.*
+class Service(val client: Client?) : Base<Int>(), Handler {
+    val first = build()
+    @Marker()
+    fun run() {
+        client?.save<Int>(1)
+        launch(42) { finish() }
+        fun inner() = localOnly()
+        inner()
+    }
+}
+",
+    );
+    let output = extract_for_indexing(source, ChunkOptions::default()).expect("graph");
+    let graph = output.graph.expect("Kotlin graph");
+    let edges = |kind| {
+        graph
+            .pending
+            .iter()
+            .filter(move |e| e.ref_kind == kind)
+            .map(|e| e.ref_name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        edges(GraphEdgeKind::Imports),
+        ["Client=api.Worker", "tools.*"]
+    );
+    assert_eq!(edges(GraphEdgeKind::Extends), ["Base"]);
+    assert_eq!(edges(GraphEdgeKind::Implements), ["Handler"]);
+    let calls = graph
+        .pending
+        .iter()
+        .filter(|e| e.ref_kind == GraphEdgeKind::Calls)
+        .map(|e| {
+            let Some(EntityMetadata::Code(owner)) = test_metadata(&output.fragments[e.owner_index])
+            else {
+                panic!("owner")
+            };
+            (
+                owner.symbol_name.as_deref().expect("name"),
+                e.ref_name.as_str(),
+                e.receiver_name.as_deref(),
+                e.arity,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            ("first", "build", None, Some(0)),
+            ("run", "save", Some("client"), Some(1)),
+            ("run", "launch", None, Some(2)),
+            ("run", "finish", None, Some(0)),
+            ("run", "inner", None, Some(0)),
+            ("inner", "localOnly", None, Some(0)),
+        ]
+    );
+}
+
+#[test]
+fn go_constants_and_variables_keep_whole_file_chunks() {
+    let source = test_source(
+        &[FileFormat::Go],
+        "sys_bsd.go",
+        "package ipv4\n// Socket options.\nconst (\n Alpha = iota\n Beta\n X, Y = 1, 2\n)\nconst Solo = 3\nvar ctlOpts = []int{Alpha, Beta}",
+    );
+    for output in [
+        extract_for_indexing(source, ChunkOptions::default()).expect("code extraction"),
+        crate::extraction::extract_without_graph(source, ChunkOptions::default())
+            .expect("code extraction"),
+    ] {
+        assert_eq!(output.fragments.len(), 1);
+        assert!(test_metadata(&output.fragments[0]).is_none());
+        assert_eq!(
+            test_content(&output.fragments[0]),
+            Content::Code(source.text.into())
+        );
+    }
+}
+
+#[test]
+fn cpp_alternative_signatures_share_calls_and_ranges() {
+    // One shared body leaves an error below the root. Several can flatten the whole class.
+    assert_cpp_shared_bodies(&["A"]);
+    assert_cpp_shared_bodies(&["A", "B", "C"]);
+}
+
+fn assert_cpp_shared_bodies(suffixes: &[&str]) {
+    use std::fmt::Write;
+    let mut header = String::from(
+        "namespace DB {\nclass ColumnConst final {\npublic:\n    int getDataAt(int) const { return 1; }\n",
+    );
+    for suffix in suffixes {
+        writeln!(header, "#if !defined(DEBUG)\n    void insert{suffix}(int)\n#else\n    void doInsert{suffix}(int)\n#endif\n    {{ notify(); }}").expect("write header");
+    }
+    header.push_str("};\nint other() { return 1; }\n}\n");
+    let output = extract_for_indexing(
+        test_source(&[FileFormat::Cpp], "column.h", &header),
+        ChunkOptions::default(),
+    )
+    .expect("code extraction");
+    let graph = output.graph.expect("C++ graph");
+    for name in ["insertA", "doInsertA"] {
+        let item = named(&output.fragments, name);
+        assert!(
+            matches!(test_content(item), Content::Code(text) if text.ends_with("{ notify(); }"))
+        );
+        assert!(
+            graph.pending.iter().any(
+                |edge| edge.ref_name == "notify" && &output.fragments[edge.owner_index] == item
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one fixture verifies C# declaration metadata together"
@@ -691,6 +904,7 @@ fn preserves_php_symbols_scopes_properties_and_constants() {
                 is_exported: false,
                 is_declaration: false,
                 is_conditional: false,
+                has_rust_path_override: false,
                 package: None,
                 has_internal_linkage: false,
                 // A PHP class, interface or enum introduces the type's
@@ -903,6 +1117,7 @@ fn preserves_c_go_and_python_language_specific_metadata() {
             is_exported: false,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -946,6 +1161,7 @@ fn preserves_c_go_and_python_language_specific_metadata() {
             is_exported: false,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -987,6 +1203,7 @@ fn preserves_c_go_and_python_language_specific_metadata() {
             is_exported: false,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -2809,8 +3026,239 @@ fn reports_utf8_byte_offsets_before_structured_entities() {
 }
 
 #[test]
+fn ruby_keeps_reopened_classes_and_singleton_class_members_in_scope() {
+    let source = test_source(
+        &[FileFormat::Ruby],
+        "jobs.rb",
+        r#"require "jobs"
+# First declaration
+class Job
+  # Process one job.
+  def run; end
+end
+$!
+class Job
+  class << self
+    def build = new
+  end
+end
+puts "loaded""#,
+    );
+    let entities = extract_for_indexing(source, ChunkOptions::default())
+        .expect("Ruby extraction")
+        .fragments;
+    let without = crate::extraction::extract_without_graph(source, ChunkOptions::default())
+        .expect("graph-free extraction");
+    assert_eq!(entities, without.fragments);
+    let classes = entities
+        .iter()
+        .filter(|entity| {
+            matches!(test_metadata(entity), Some(EntityMetadata::Code(code))
+            if code.symbol_name.as_deref() == Some("Job"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(classes.len(), 2);
+    assert_ne!(classes[0].source_range, classes[1].source_range);
+    for name in ["run", "build"] {
+        assert!(matches!(test_metadata(named(&entities, name)),
+            Some(EntityMetadata::Code(code)) if code.scope.as_deref() == Some("Job")));
+    }
+    assert!(
+        matches!(test_metadata(classes[0]), Some(EntityMetadata::Code(code))
+        if code.documentation.as_deref() == Some("First declaration"))
+    );
+    assert!(
+        matches!(test_metadata(named(&entities, "run")), Some(EntityMetadata::Code(code))
+        if code.documentation.as_deref() == Some("Process one job."))
+    );
+    assert_eq!(
+        plain_chunks(&entities),
+        [r#"require "jobs""#, "$!", r#"puts "loaded""#]
+    );
+}
+
+#[test]
+fn ruby_maps_unicode_and_crlf_gaps_to_source_bytes() {
+    let prefix = "puts '前'; ";
+    let method = "def run = '🚀'";
+    let tail = "puts '完成'";
+    let text = format!("{prefix}{method}\r\n  {tail}\r\n");
+    let source = test_source(&[FileFormat::Ruby], "unicode.rb", &text);
+    let entities = extract(source, ChunkOptions::default()).expect("Ruby extraction");
+    for entity in &entities {
+        assert_source_backed(&source, entity);
+    }
+    assert_eq!(plain_chunks(&entities), [prefix.trim_end(), tail]);
+    let start = prefix.len();
+    let end = start + method.len();
+    assert_eq!(
+        named(&entities, "run").source_range,
+        Range::Text(TextRange::from_coordinates(start, end, 1, 1, start, end).expect("fixture"))
+    );
+    let offset = text.find(tail).expect("fixture");
+    assert_eq!(
+        entities
+            .iter()
+            .find(|e| e.content == Content::Code(tail.to_owned()))
+            .expect("trailing statement")
+            .source_range,
+        Range::Text(
+            TextRange::from_coordinates(offset, offset + tail.len(), 2, 2, 2, 2 + tail.len())
+                .expect("fixture")
+        )
+    );
+}
+
+#[test]
+fn ruby_keeps_unparsed_text_between_and_after_definitions() {
+    for broken in [
+        "broken = )",
+        "broken = (",
+        "class Broken\n  def valid; end",
+        ")",
+    ] {
+        let text = format!("def ok; end\n{broken}\nputs 'tail'\ndef after; end\n$/");
+        let source = test_source(&[FileFormat::Ruby], "partial.rb", &text);
+        let entities = extract(source, ChunkOptions::default()).expect("Ruby extraction");
+        assert_eq!(signature(&entities, "ok"), "def ok");
+        let mut covered = vec![false; text.len()];
+        for entity in &entities {
+            assert_source_backed(&source, entity);
+            let Range::Text(range) = entity.source_range else {
+                panic!("expected a source range");
+            };
+            covered[range.start_byte_offset()..range.end_byte_offset()].fill(true);
+        }
+        for (i, byte) in text.bytes().enumerate() {
+            assert!(
+                byte.is_ascii_whitespace() || covered[i],
+                "missing byte {i} in {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ruby_preserves_qualified_names_and_method_signatures() {
+    let source = test_source(
+        &[FileFormat::Ruby],
+        "worker.rb",
+        r"module Jobs
+  class Queue::Worker < Base
+    def run(job)
+      queue.push(job)
+    end
+    def self.run(job) = new.run(job)
+    def ready? = true
+    def value=(x); end
+  end
+end",
+    );
+    let output = extract_for_indexing(source, ChunkOptions::default()).expect("Ruby extraction");
+    let entities = &output.fragments;
+    for (name, kind) in [("Jobs", SymbolType::Module), ("Worker", SymbolType::Class)] {
+        let Some(EntityMetadata::Code(code)) = test_metadata(named(entities, name)) else {
+            panic!("missing metadata for {name}");
+        };
+        assert_eq!(code.symbol_type, Some(kind));
+        assert_eq!(code.language, Some(CodeLanguage::Ruby));
+    }
+    assert_eq!(signature(entities, "Worker"), "class Queue::Worker < Base");
+    assert_eq!(signature(entities, "ready?"), "def ready?");
+    assert_eq!(signature(entities, "value="), "def value=(x)");
+    let runs = entities
+        .iter()
+        .filter_map(|entity| {
+            let Some(EntityMetadata::Code(code)) = test_metadata(entity) else {
+                return None;
+            };
+            if code.symbol_name.as_deref() != Some("run") {
+                return None;
+            }
+            assert_eq!(code.scope.as_deref(), Some("Jobs::Queue::Worker"));
+            assert_eq!(code.symbol_type, Some(SymbolType::Function));
+            code.signature.as_deref()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(runs, ["def run(job)", "def self.run(job)"]);
+
+    let graph = output.graph.expect("code graph");
+    assert!(graph.resolved.is_empty());
+    assert!(graph.pending.is_empty(), "{:?}", graph.pending);
+}
+
+#[test]
+fn ruby_adapters_preserve_scopes_ranges_and_top_level_code() {
+    let source = test_source(
+        &[FileFormat::Ruby],
+        "queue_adapters.rb",
+        r#"module ActiveJob
+  module QueueAdapters
+    class AsyncAdapter
+      def enqueue(job)
+        puts "async"
+      end
+    end
+
+    class InlineAdapter
+      def enqueue(job)
+        puts "inline"
+      end
+    end
+  end
+end
+
+puts "Queue adapters loaded""#,
+    );
+    let entities = extract_for_indexing(source, ChunkOptions::default())
+        .expect("Ruby extraction")
+        .fragments;
+    for entity in &entities {
+        assert_source_backed(&source, entity);
+    }
+
+    let methods = entities
+        .iter()
+        .filter_map(|entity| {
+            let Some(EntityMetadata::Code(code)) = test_metadata(entity) else {
+                return None;
+            };
+            (code.symbol_name.as_deref() == Some("enqueue")).then_some((code, entity))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(methods.len(), 2, "expected both enqueue definitions");
+    for (scope, line, marker) in [
+        ("ActiveJob::QueueAdapters::AsyncAdapter", 4, "async"),
+        ("ActiveJob::QueueAdapters::InlineAdapter", 10, "inline"),
+    ] {
+        let (code, entity) = methods
+            .iter()
+            .find(|(code, _)| code.scope.as_deref() == Some(scope))
+            .unwrap_or_else(|| panic!("missing enqueue in {scope}"));
+        assert_eq!(code.symbol_type, Some(SymbolType::Function));
+        let body = format!("def enqueue(job)\n        puts \"{marker}\"\n      end");
+        let start = source.text.find(&body).expect("method in fixture");
+        let range = TextRange::from_coordinates(start, start + body.len(), line, line + 2, 6, 9)
+            .expect("method coordinates");
+        assert_eq!(entity.source_range, Range::Text(range), "{scope}");
+    }
+
+    let statement = r#"puts "Queue adapters loaded""#;
+    assert_eq!(plain_chunks(&entities), [statement]);
+    let gap = entities
+        .iter()
+        .find(|entity| entity.metadata.is_none())
+        .expect("top-level statement");
+    let end = source.text.len();
+    let range = TextRange::from_coordinates(end - statement.len(), end, 17, 17, 0, statement.len())
+        .expect("statement coordinates");
+    assert_eq!(gap.source_range, Range::Text(range));
+}
+
+#[test]
 fn unsupported_and_declaration_free_code_fall_back_to_plain_text() {
     for source in [
+        test_source(&[FileFormat::Bash], "fixture.bash", "echo hello"),
         test_source(&[FileFormat::Ruby], "fixture.rb", "puts 'hello'"),
         test_source(&[FileFormat::TypeScript], "plain.ts", "// no declarations"),
     ] {
