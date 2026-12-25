@@ -973,9 +973,10 @@ mod tests {
     #[test]
     fn buffers_call_import_and_inheritance_references() {
         let mut context = WalkContext::new();
-        let owner = 0;
+        let class = 1;
+        let method = 2;
         context.add_call_edge(
-            owner,
+            method,
             "bark",
             Some("dog"),
             Some("dog.bark()"),
@@ -984,15 +985,15 @@ mod tests {
             11,
         );
         context.add_import_edge("./utils.js", Some("import './utils.js'"), 1, 0);
-        context.add_inheritance_edge(GraphEdgeKind::Extends, owner, "Animal", None, 2, 5);
-        context.add_inheritance_edge(GraphEdgeKind::Implements, owner, "Runnable", None, 2, 5);
+        context.add_inheritance_edge(GraphEdgeKind::Extends, class, "Animal", None, 2, 5);
+        context.add_inheritance_edge(GraphEdgeKind::Implements, class, "Runnable", None, 2, 5);
 
         let edges = context.name_edges();
         assert_eq!(
             edges[0],
             NameEdge {
                 ref_kind: GraphEdgeKind::Calls,
-                owner_index: owner,
+                owner_index: method,
                 ref_name: "bark".to_owned(),
                 receiver_name: Some("dog".to_owned()),
                 raw_text: Some("dog.bark()".to_owned()),
@@ -1010,6 +1011,8 @@ mod tests {
         assert_eq!(edges[1].owner_index, FILE_SCOPE_INDEX);
         assert_eq!(edges[1].ref_name, "./utils.js");
         assert_eq!(edges[2].ref_kind, GraphEdgeKind::Extends);
+        assert_eq!(edges[2].owner_index, class);
         assert_eq!(edges[3].ref_kind, GraphEdgeKind::Implements);
+        assert_eq!(edges[3].owner_index, class);
     }
 }
