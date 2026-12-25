@@ -30,6 +30,70 @@ async fn search(
 }
 
 #[tokio::test]
+async fn candidate_hints_merge_matching_lines_and_reset_between_files() {
+    let dir = TempDir::new().expect("workspace");
+    let root = dir.path();
+    for (file, text) in [
+        ("a.rs", "target();\r\nfn target() {}\r\n"),
+        ("b.rs", "target();\ntarget();\nfn target() {}"),
+        ("c.rs", "fn target() {}\ntarget();"),
+        ("d.rs", "unrelated"),
+        ("e.rs", "target();"),
+    ] {
+        fs::write(root.join(file), text).expect("source");
+    }
+    // A long use must not hide the next matching line or leave text in the next file's hint.
+    fs::write(
+        root.join("long.rs"),
+        format!("// target {}\nfn target() {{}}\n", "x".repeat(1024 * 1024)),
+    )
+    .expect("long matching line");
+    let mut request = request("target");
+    request.options.matching.fixed_strings = true;
+    request.options.matching.max_count = Some(2);
+    let (files, _) = PatternSearchService::new()
+        .with_worker_threads(1)
+        .search_candidates(root, request, |line, _| line == "fn target() {}")
+        .await
+        .expect("collect candidates");
+    let hints: Vec<_> = files
+        .iter()
+        .map(|file| (file.relative_path.as_path(), file.preferred))
+        .collect();
+    assert_eq!(
+        hints,
+        [
+            (Path::new("a.rs"), true),
+            (Path::new("b.rs"), false),
+            (Path::new("c.rs"), true),
+            (Path::new("e.rs"), false),
+            (Path::new("long.rs"), true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn file_filter_excludes_both_text_matches_and_deferred_documents() {
+    let dir = TempDir::new().expect("workspace");
+    let root = dir.path();
+    fs::write(root.join("test.py"), "def known(): pass").expect("source");
+    fs::write(root.join("asset.json"), r#"{"known":1}"#).expect("JSON");
+    fs::write(root.join("asset.pdf"), "known").expect("PDF");
+
+    let service = PatternSearchService::new();
+    let mut request = request("known");
+    let all = search(&service, root, &request).await;
+    assert_eq!(all.matches.len(), 2);
+    assert_eq!(all.deferred.expect("deferred PDF").paths.len(), 1);
+
+    request.file_filter = Some(|path| path.extension().is_some_and(|ext| ext == "py"));
+    let filtered = search(&service, root, &request).await;
+    assert_eq!(filtered.matches.len(), 1);
+    assert_eq!(filtered.matches[0].relative_path(), Path::new("test.py"));
+    assert!(filtered.deferred.is_none());
+}
+
+#[tokio::test]
 async fn deferred_documents_use_the_pattern_file_from_the_original_walk() {
     use super::extracted::{ExtractedFileState, ExtractedMatcher};
     let dir = TempDir::new().expect("workspace");

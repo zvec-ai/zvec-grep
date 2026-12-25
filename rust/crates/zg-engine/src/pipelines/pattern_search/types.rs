@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::api::context::result::RgDiagnostics;
 
@@ -13,6 +16,8 @@ pub(crate) struct PatternSearchRequest {
     pub paths: Vec<PathBuf>,
     /// An empty preselected file list means no files, rather than the whole root.
     pub paths_selected: bool,
+    /// Restrict workspace files before reading text or deferring document extraction.
+    pub file_filter: Option<fn(&Path) -> bool>,
     pub limit: Option<usize>,
     pub options: ScanOptions,
 }
