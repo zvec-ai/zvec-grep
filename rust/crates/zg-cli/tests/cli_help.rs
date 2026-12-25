@@ -83,11 +83,16 @@ fn auth_help_describes_workspace_and_command_permissions() {
 #[test]
 fn integration_help_documents_pi_and_its_configuration_directory() {
     for topic in ["install", "uninstall"] {
-        assert!(stdout(&["--help", topic]).contains("|pi|"));
+        let help = stdout(&["--help", topic]);
+        assert!(help.contains("|pi|"));
+        assert!(help.contains("|omp|"));
+        assert!(help.contains("ohmypi"));
     }
     let install = stdout(&["--help", "install"]);
     assert!(install.contains("PI_CODING_AGENT_DIR"));
     assert!(install.contains("timeout in seconds"));
+    assert!(install.contains("~/.omp/agent/mcp.json"));
+    assert!(install.contains("milliseconds"));
     assert!(install.contains("zg --auth grant"));
     assert!(stdout(&["--help", "environment"]).contains("PI_CODING_AGENT_DIR"));
 }

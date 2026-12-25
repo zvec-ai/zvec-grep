@@ -40,6 +40,9 @@ impl Fixture {
             "CURSOR_CONFIG_DIR",
             "OPENCODE_CONFIG",
             "PI_CODING_AGENT_DIR",
+            "PI_CONFIG_DIR",
+            "OMP_PROFILE",
+            "PI_PROFILE",
             "VSCODE_PORTABLE",
             "ZVEC_GREP_HOME",
             "ZVEC_GREP_INSTALL_SKIP_SERVER",
@@ -400,6 +403,7 @@ fn covers_json_locations_and_preserves_http_entries_byte_for_byte() {
         (".copilot/mcp-config.json", "mcpServers"),
         ("vscode/User/mcp.json", "servers"),
         (".pi/agent/mcp.json", "mcpServers"),
+        (".omp/agent/mcp.json", "mcpServers"),
         (".gemini/config/mcp_config.json", "mcpServers"),
     ] {
         fixture.write(
@@ -410,12 +414,12 @@ fn covers_json_locations_and_preserves_http_entries_byte_for_byte() {
     }
     let http = "{\"mcpServers\": {\"zvec_grep\": {\"httpUrl\": \"https://custom.example/mcp\", \"headers\": {\"Authorization\": \"${TOKEN}\"}, \"enabled\": false}}}\n";
     let path = fixture.write(".qoder/mcp.json", http);
-    assert!(success(&fixture.run(false)).contains("Upgraded: 7, compatible: 1"));
+    assert!(success(&fixture.run(false)).contains("Upgraded: 8, compatible: 1"));
     assert_eq!(fs::read_to_string(&path).expect("http"), http);
     assert!(backups(&path).is_empty());
     let http = http.replace("httpUrl", "serverUrl");
     let path = fixture.write(".gemini/config/mcp_config.json", &http);
-    assert!(success(&fixture.run(false)).contains("Upgraded: 0, compatible: 8"));
+    assert!(success(&fixture.run(false)).contains("Upgraded: 0, compatible: 9"));
     assert_eq!(fs::read_to_string(&path).expect("http"), http);
     assert!(!fixture.path(".claude/settings.json").exists());
     assert!(!fixture.path(".copilot/instructions").exists());

@@ -6810,6 +6810,7 @@ dependencies = [
  "cc",
  "clap",
  "crossterm",
+ "hex",
  "llama-cpp-sys-2",
  "ripgrep",
  "rustix",

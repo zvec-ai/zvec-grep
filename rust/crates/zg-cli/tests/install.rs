@@ -27,6 +27,237 @@ fn json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).expect("read JSON")).expect("valid JSON")
 }
 
+fn omp_command(home: &Path, action: &str, target: &str) -> Command {
+    let mut command = zg();
+    command
+        .args([action, "--target", target, "--yes"])
+        .current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("ZVEC_GREP_HOME", home.join("runtime"))
+        .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9912/mcp")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CONFIG_DIR")
+        .env_remove("PI_PROFILE")
+        .env_remove("OMP_PROFILE");
+    command
+}
+
+#[test]
+fn omp_installs_native_tools_and_preserves_user_settings_across_transports() {
+    let root = TempDir::new().expect("tempdir");
+    let home = root.path();
+    let agent = home.join(".omp/agent");
+    let config = agent.join("mcp.json");
+    let guidance = agent.join("AGENTS.md");
+    fs::create_dir_all(&agent).expect("agent dir");
+    let original = json!({
+        "$schema": "https://example.test/mcp-schema.json",
+        "disabledServers": ["other"],
+        "mcpServers": {"other": {"command": "custom"}}
+    });
+    fs::write(&config, original.to_string()).expect("config");
+    fs::write(&guidance, "# My instructions\n").expect("guidance");
+    for name in ["omp", "ohmypi", "13"] {
+        let output = run_ok(omp_command(home, "--install", name).args(["--mcp-toolset", "full"]));
+        assert!(output.contains("Oh My Pi"));
+        assert_eq!(
+            json(&config)["mcpServers"]["zvec_grep"],
+            json!({"command":"zg","args":["--server","--stdio","--mcp-toolset","full"],"enabled":true,"timeout":600_000})
+        );
+    }
+    assert!(!home.join(".pi").exists());
+    let rules = fs::read_to_string(&guidance).expect("guidance");
+    assert_eq!(rules.matches("ZVEC_GREP_OMP_START").count(), 1);
+    for tool in ["search", "rg", "callers", "callees"] {
+        assert!(rules.contains(&format!("mcp__zvec_grep_{tool}")));
+    }
+    assert!(!rules.contains("mcp__zvec_grep__"));
+
+    let mut custom = json(&config);
+    custom["mcpServers"]["zvec_grep"]["enabled"] = json!(false);
+    custom["mcpServers"]["zvec_grep"]["instructions"] = json!(false);
+    fs::write(&config, custom.to_string()).expect("disable server");
+    let http = || {
+        let mut command = omp_command(home, "--install", "omp");
+        command.args(["--mcp-transport", "http", "--mcp-tool-timeout", "41"]);
+        command
+    };
+    run_ok(
+        http()
+            .args(["--mcp-token-env", "TEST_TOKEN"])
+            .env_remove("TEST_TOKEN"),
+    );
+    let saved = json(&config);
+    assert_eq!(
+        saved["mcpServers"]["zvec_grep"],
+        json!({"type":"http","url":"http://127.0.0.1:9912/mcp","enabled":false,
+            "instructions":false,"timeout":41000,"headers":{"Authorization":"Bearer ${TEST_TOKEN}"}})
+    );
+    run_ok(&mut http());
+    assert_eq!(json(&config), saved);
+    run_ok(http().env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9913/mcp"));
+    assert!(
+        json(&config)["mcpServers"]["zvec_grep"]
+            .get("headers")
+            .is_none()
+    );
+    for name in ["ohmypi", "omp"] {
+        run_ok(&mut omp_command(home, "--uninstall", name));
+        assert_eq!(json(&config), original);
+        assert_eq!(
+            fs::read_to_string(&guidance).expect("rules"),
+            "# My instructions\n"
+        );
+    }
+}
+
+#[test]
+fn invalid_omp_guidance_prevents_partial_updates_across_targets() {
+    let root = TempDir::new().expect("tempdir");
+    let home = root.path();
+    let agent = home.join(".omp/agent");
+    let guidance = agent.join("AGENTS.md");
+    fs::create_dir_all(&agent).expect("agent dir");
+    let broken = "User notes\n<!-- ZVEC_GREP_OMP_START -->\n";
+    fs::write(&guidance, broken).expect("incomplete guidance");
+
+    let output = omp_command(home, "--install", "kiro,omp")
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Unpaired"));
+    assert!(!home.join(".kiro").exists());
+    assert!(!agent.join("mcp.json").exists());
+    assert_eq!(fs::read_to_string(guidance).expect("user notes"), broken);
+}
+
+#[test]
+fn omp_and_pi_cannot_claim_each_others_shared_agent_directory() {
+    let root = TempDir::new().expect("tempdir");
+    let home = root.path();
+    let agent = home.join("shared");
+    let command = |action, target| {
+        let mut command = omp_command(home, action, target);
+        command.env("PI_CODING_AGENT_DIR", &agent);
+        command
+    };
+    let fail = |command: &mut Command| {
+        let output = command.output().expect("zg");
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).expect("stderr")
+    };
+    assert!(fail(command("--install", "pi,omp").arg("--force")).contains("PI_CODING_AGENT_DIR"));
+    assert!(!agent.exists());
+    for (owner, other) in [("pi", "omp"), ("omp", "pi")] {
+        run_ok(&mut command("--install", owner));
+        let config = agent.join("mcp.json");
+        let guidance = agent.join("AGENTS.md");
+        let server = json(&config);
+        let rules = fs::read(&guidance).expect("rules");
+        assert!(fail(command("--install", other).arg("--force")).contains("--uninstall"));
+        run_ok(&mut command("--uninstall", other));
+        assert_eq!(json(&config), server);
+        assert_eq!(fs::read(&guidance).expect("preserved"), rules);
+        run_ok(&mut command("--uninstall", owner));
+    }
+}
+
+#[test]
+fn omp_preserves_unmanaged_servers_even_if_the_guidance_is_still_present() {
+    let root = TempDir::new().expect("tempdir");
+    let home = root.path();
+    let agent = home.join(".omp/agent");
+    let config = agent.join("mcp.json");
+    fs::create_dir_all(&agent).expect("agent dir");
+    let custom = json!({"mcpServers":{"zvec_grep":{
+        "type":"http", "url":"http://127.0.0.1:9912/mcp", "headers":{"X-Custom":"preserve"}
+    }}});
+    fs::write(&config, custom.to_string()).expect("config");
+    let install = || omp_command(home, "--install", "omp");
+    let result = install().output().expect("conflict");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--force"));
+    assert!(!agent.join("AGENTS.md").exists());
+    run_ok(&mut omp_command(home, "--uninstall", "omp"));
+    assert_eq!(json(&config), custom);
+    run_ok(install().args(["--force", "--mcp-transport", "http"]));
+    assert!(
+        json(&config)["mcpServers"]["zvec_grep"]
+            .get("headers")
+            .is_none()
+    );
+    run_ok(&mut install());
+    assert_eq!(
+        json(&config)["mcpServers"]["zvec_grep"],
+        json!({"command":"zg","args":["--server","--stdio"],"enabled":true,"timeout":600_000})
+    );
+    run_ok(
+        install()
+            .args(["--mcp-transport", "http"])
+            .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9913/mcp"),
+    );
+    fs::write(&config, custom.to_string()).expect("user replaced server");
+    run_ok(&mut omp_command(home, "--uninstall", "omp"));
+    assert_eq!(json(&config), custom);
+    assert!(
+        fs::read_to_string(agent.join("AGENTS.md"))
+            .expect("rules")
+            .is_empty()
+    );
+}
+
+#[test]
+fn omp_detects_the_executable_and_respects_profile_precedence() {
+    let root = TempDir::new().expect("tempdir");
+    let home = root.path();
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let executable = bin.join(if cfg!(windows) { "omp.cmd" } else { "omp" });
+    fs::write(&executable, "unused fixture").expect("executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("permissions");
+    }
+    let shared = home.join("custom");
+    fs::create_dir(&shared).expect("existing agent dir");
+    let output = run_ok(
+        omp_command(home, "--install", "auto")
+            .env("PI_CODING_AGENT_DIR", &shared)
+            .env("PATH", bin)
+            .env("PATHEXT", ".CMD;.EXE")
+            .env("QODER_IDE_EXECUTABLE", home.join("missing"))
+            .env("VSCODE_USER_DIR", home.join("missing-profile"))
+            .env("GROK_HOME", home.join("missing-home")),
+    );
+    assert!(output.contains("Oh My Pi"));
+    assert_eq!(
+        json(&shared.join("mcp.json"))["mcpServers"]["zvec_grep"]["timeout"],
+        600_000
+    );
+    let profile = |name: &str| {
+        let mut command = omp_command(home, "--install", "omp");
+        command
+            .env("PI_CODING_AGENT_DIR", &shared)
+            .env("PI_CONFIG_DIR", ".custom")
+            .env("PI_PROFILE", "old")
+            .env("OMP_PROFILE", name);
+        command
+    };
+    run_ok(&mut profile("work"));
+    assert!(home.join(".custom/profiles/work/agent/mcp.json").is_file());
+    assert!(!home.join(".custom/profiles/old").exists());
+    assert!(!profile("../bad").output().expect("zg").status.success());
+    run_ok(profile("default").env(
+        "PI_CODING_AGENT_DIR",
+        home.join(".custom/profiles/old/agent"),
+    ));
+    assert!(home.join(".custom/agent/mcp.json").is_file());
+    run_ok(profile("").env("PI_CODING_AGENT_DIR", "~/literal"));
+    assert!(home.join("~/literal/mcp.json").is_file());
+}
+
 fn kiro_command(home: &Path, action: &str, target: &str) -> Command {
     let mut command = zg();
     command

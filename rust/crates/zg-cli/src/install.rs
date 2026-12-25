@@ -24,6 +24,7 @@ mod antigravity;
 mod file_plan;
 mod kiro;
 mod managed_mcp;
+mod omp;
 mod upgrade;
 
 use file_plan::{FileUpdatePlan, Kind};
@@ -122,10 +123,11 @@ enum Agent {
     Pi,
     Antigravity,
     Kiro,
+    Omp,
 }
 
 impl Agent {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Claude,
         Self::Codex,
         Self::OpenCode,
@@ -138,6 +140,7 @@ impl Agent {
         Self::Pi,
         Self::Antigravity,
         Self::Kiro,
+        Self::Omp,
     ];
 
     const fn label(self) -> &'static str {
@@ -154,6 +157,7 @@ impl Agent {
             Self::Pi => "Pi",
             Self::Antigravity => "Antigravity",
             Self::Kiro => "Kiro",
+            Self::Omp => "Oh My Pi",
         }
     }
 
@@ -171,6 +175,7 @@ impl Agent {
             Self::Pi => "pi",
             Self::Antigravity => "antigravity",
             Self::Kiro => "kiro",
+            Self::Omp => "omp",
         }
     }
 }
@@ -225,6 +230,14 @@ pub fn execute_install(args: &InstallArgs) -> Result<InstallOutcome, InstallErro
             mcp_toolset: args.mcp_toolset,
             claude_guidance: None,
         });
+    }
+    if agents.contains(&Agent::Omp)
+        && agents.contains(&Agent::Pi)
+        && omp::same_directory(&resolve_pi_home()?, &omp::home()?)
+    {
+        return Err(InstallError::Message(
+            "Pi and Oh My Pi need separate agent directories. Unset PI_CODING_AGENT_DIR or select only one target.".to_owned(),
+        ));
     }
     let transport = resolve_transport(args.transport, args.yes)?;
     if agents.contains(&Agent::Antigravity) && args.mcp_token_env.is_some() {
@@ -651,6 +664,9 @@ fn agents_from_tokens(
             "12" | "kiro" | "kiro-cli" | "kiro-ide" => {
                 selected.insert(Agent::Kiro);
             }
+            "13" | "omp" | "ohmypi" | "oh-my-pi" => {
+                selected.insert(Agent::Omp);
+            }
             _ => {
                 return Err(InstallError::Message(format!(
                     "Unknown install target: {token}"
@@ -665,6 +681,21 @@ fn agents_from_tokens(
 }
 
 fn detect_agents() -> BTreeSet<Agent> {
+    let pi_home = resolve_pi_home().ok();
+    let omp_home = omp::home().ok();
+    let shared = pi_home
+        .as_deref()
+        .zip(omp_home.as_deref())
+        .is_some_and(|(pi, omp)| omp::same_directory(pi, omp));
+    // A shared override alone does not identify which host is installed.
+    let omp_detected = executable_available("omp")
+        || omp_home.is_some_and(|home| {
+            if shared {
+                omp::has_guidance(&home)
+            } else {
+                home.is_dir()
+            }
+        });
     Agent::ALL
         .into_iter()
         .filter(|agent| match agent {
@@ -687,8 +718,10 @@ fn detect_agents() -> BTreeSet<Agent> {
             }
             Agent::Grok => executable_available("grok") || grok_home().exists(),
             Agent::Pi => {
-                executable_available("pi") || resolve_pi_home().is_ok_and(|home| home.is_dir())
+                executable_available("pi")
+                    || (!(shared && omp_detected) && pi_home.as_deref().is_some_and(Path::is_dir))
             }
+            Agent::Omp => omp_detected,
             Agent::Antigravity => {
                 executable_available("agy")
                     || executable_available("antigravity")
@@ -832,6 +865,7 @@ fn install_agent(
         Agent::Pi => return install_pi(plan, options),
         Agent::Antigravity => return antigravity::install(plan, options),
         Agent::Kiro => return kiro::install(plan, options),
+        Agent::Omp => return omp::install(plan, options),
     }?;
     Ok(AgentInstallResult::default())
 }
@@ -850,15 +884,25 @@ fn uninstall_agent(plan: &mut FileUpdatePlan, agent: Agent) -> Result<(), Instal
         Agent::Pi => uninstall_pi(plan),
         Agent::Antigravity => antigravity::uninstall(plan),
         Agent::Kiro => kiro::uninstall(plan),
+        Agent::Omp => omp::uninstall(plan),
     }
 }
 
 fn resolve_pi_home() -> Result<PathBuf, InstallError> {
+    let Some(path) = pi_agent_dir_override()? else {
+        return Ok(home_dir().join(".pi/agent"));
+    };
+    Ok(path
+        .to_str()
+        .map_or_else(|| absolute_path(&path), expand_home))
+}
+
+fn pi_agent_dir_override() -> Result<Option<PathBuf>, InstallError> {
     let Some(value) = env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty()) else {
-        return Ok(home_dir().join(".pi").join("agent"));
+        return Ok(None);
     };
     let Some(value) = value.to_str() else {
-        return Ok(absolute_path(PathBuf::from(value)));
+        return Ok(Some(PathBuf::from(value)));
     };
     if value.to_ascii_lowercase().starts_with("file://") {
         return Err(InstallError::Message(
@@ -871,7 +915,7 @@ fn resolve_pi_home() -> Result<PathBuf, InstallError> {
             "PI_CODING_AGENT_DIR must use a native Windows path, not a shell drive path".to_owned(),
         ));
     }
-    Ok(expand_home(value))
+    Ok(Some(PathBuf::from(value)))
 }
 
 #[cfg(any(windows, test))]
@@ -936,24 +980,49 @@ fn pi_server(
         .filter(|server| is_managed_pi_server(server))
         .and_then(Value::as_object);
     let mut server = existing.cloned().unwrap_or_default();
+    configure_pi_transport(&mut server, options, path, Agent::Pi)?;
+    server.insert("timeout".to_owned(), json!(options.timeout_seconds));
+    // A missing exposure field on an existing entry selects the host's default mode.
+    if existing.is_none() {
+        server.insert("exposure".to_owned(), json!("direct"));
+    }
+    server.insert("description".to_owned(), json!(PI_DESCRIPTION));
+    Ok(Value::Object(server))
+}
+
+fn configure_pi_transport(
+    server: &mut Map<String, Value>,
+    options: &AgentOptions,
+    path: &Path,
+    host: Agent,
+) -> Result<(), InstallError> {
     match options.transport {
         McpInstallTransport::Stdio => {
             for key in ["url", "headers", "oauth", "auth"] {
                 server.shift_remove(key);
             }
-            server.insert("type".to_owned(), json!("stdio"));
+            if host == Agent::Omp {
+                server.shift_remove("type");
+            } else {
+                server.insert("type".to_owned(), json!("stdio"));
+            }
             server.insert("command".to_owned(), json!(options.command()));
             server.insert("args".to_owned(), json!(stdio_args(options.toolset)));
         }
         McpInstallTransport::Http => {
             let url = resolve_server_url()?;
+            if host == Agent::Omp && server.get("url").and_then(Value::as_str) != Some(&url) {
+                for key in ["headers", "oauth", "auth"] {
+                    server.shift_remove(key);
+                }
+            }
             for key in ["command", "args", "env", "cwd"] {
                 server.shift_remove(key);
             }
             server.insert("type".to_owned(), json!("http"));
             server.insert("url".to_owned(), json!(url));
             if let Some(token) = &options.token_env {
-                let headers = object_field_mut(&mut server, "headers", false, path)?;
+                let headers = object_field_mut(server, "headers", false, path)?;
                 headers.retain(|key, _| !key.eq_ignore_ascii_case("Authorization"));
                 headers.insert(
                     "Authorization".to_owned(),
@@ -965,13 +1034,7 @@ fn pi_server(
             }
         }
     }
-    server.insert("timeout".to_owned(), json!(options.timeout_seconds));
-    // A missing exposure field on an existing entry selects the host's default mode.
-    if existing.is_none() {
-        server.insert("exposure".to_owned(), json!("direct"));
-    }
-    server.insert("description".to_owned(), json!(PI_DESCRIPTION));
-    Ok(Value::Object(server))
+    Ok(())
 }
 
 fn install_pi(
@@ -991,6 +1054,12 @@ fn install_pi(
         )));
     }
     let existing = servers.get("zvec_grep");
+    if existing.is_some_and(|server| !is_managed_pi_server(server)) && omp::has_guidance(&home) {
+        return Err(InstallError::Message(format!(
+            "Oh My Pi already uses {}. Choose a separate directory or run zg --uninstall --target omp first.",
+            config.display()
+        )));
+    }
     if existing.is_some_and(|server| !is_managed_pi_server(server)) && !options.force {
         return Err(InstallError::Message(format!(
             "Existing unmanaged zvec_grep MCP server found in {}. Re-run with --force to replace it for Pi.",
@@ -3659,6 +3728,11 @@ mod tests {
         assert_eq!(
             agents_from_tokens(&["PI,10,9,1".to_owned()], &detected).expect("targets"),
             vec![Agent::Claude, Agent::Grok, Agent::Pi]
+        );
+        assert_eq!(
+            agents_from_tokens(&["13,12,11,10,OMP,ohmypi,oh-my-pi".to_owned()], &detected)
+                .expect("targets"),
+            vec![Agent::Pi, Agent::Antigravity, Agent::Kiro, Agent::Omp]
         );
         assert_eq!(
             agents_from_tokens(&["auto".to_owned()], &detected).expect("auto"),
