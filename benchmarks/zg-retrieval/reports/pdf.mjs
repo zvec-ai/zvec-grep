@@ -24,7 +24,7 @@ export const PDF_METRIC_LABELS = Object.freeze([
 export const PDF_METRICS = Object.freeze(
   PDF_METRIC_LABELS.map(([, key]) => key),
 );
-export const PDF_PROTOCOL = "vidore-v3-hr-retrieval-only-v3";
+export const PDF_PROTOCOL = "vidore-v3-hr-retrieval-only-v4";
 export const PDF_REPETITIONS = 1;
 export const PDF_MODEL = "local/bekko-256-int8";
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -34,7 +34,7 @@ export const PDF_SCORING = Object.freeze({
     readFileSync(new URL("../pdf/page-score.py", import.meta.url)),
   ),
   file_scorer_sha256: hash(
-    readFileSync(new URL("../metrics/files.mjs", import.meta.url)),
+    readFileSync(new URL("../pdf/file-ranking.mjs", import.meta.url)),
   ),
 });
 const trustedBytes = (name) =>
@@ -186,8 +186,14 @@ export function pdfComparisonIdentity(report) {
   };
 }
 
-export function validatePdfIdentity(value) {
-  assert.equal(value.protocol, PDF_PROTOCOL, "PDF suite protocol changed");
+// Only the PR publisher can opt into the pinned v3 identity for historical
+// workflow reruns. New reports and comparisons always require v4.
+export function validatePdfIdentity(value, { legacyNativeRanks = false } = {}) {
+  assert.equal(
+    value.protocol,
+    legacyNativeRanks ? "vidore-v3-hr-retrieval-only-v3" : PDF_PROTOCOL,
+    "PDF suite protocol changed",
+  );
   assert.ok(
     ["small", "full"].includes(value.profile),
     "Missing or unknown PDF profile",
@@ -231,7 +237,13 @@ export function validatePdfIdentity(value) {
   checksum(value.scoring.file_scorer_sha256, "file scorer");
   assert.deepEqual(
     value.scoring,
-    PDF_SCORING,
+    legacyNativeRanks
+      ? {
+          ...PDF_SCORING,
+          file_scorer_sha256:
+            "055ad3204d69605fd5ae4437261b1e24f826ca2c3affc50059c3cfeb6e1987c4",
+        }
+      : PDF_SCORING,
     "PDF scorer source differs from this harness",
   );
   assert.ok(
@@ -269,6 +281,55 @@ export function validatePdfIdentity(value) {
     }
   }
   return pdfComparisonIdentity(value);
+}
+
+// Native hits and exported pages each verify a prefix of the distinct files.
+// Neither cutoff bounds how far a search may go to find the tenth file.
+function validateFileRanking(call, documentPaths, pages, gold) {
+  assert.ok(Array.isArray(call.file_ranking), "Missing PDF file ranking");
+  const firstNative = new Map();
+  let previous = 0;
+  for (const { path, native_rank } of call.file_ranking) {
+    assert.ok(documentPaths.has(path), "Unknown PDF file");
+    assert.ok(!firstNative.has(path), "Duplicate PDF file");
+    assert.ok(
+      Number.isSafeInteger(native_rank) &&
+        native_rank > previous &&
+        native_rank <= PAGE_PROTOCOL.entity_limit,
+      "Invalid PDF file order",
+    );
+    firstNative.set(path, native_rank);
+    previous = native_rank;
+  }
+  const prefix = new Map();
+  for (const { path, rank } of call.native_top10)
+    if (!prefix.has(path)) prefix.set(path, rank);
+  assert.deepEqual(
+    [...firstNative].filter(
+      ([, rank]) => call.native_top10.length < 10 || rank <= 10,
+    ),
+    [...prefix],
+    "PDF files differ from native Top 10",
+  );
+  const pageFiles = new Set(
+    call.ordered_page_ids.map((id) => pages.get(id).path),
+  );
+  const files = [...firstNative.keys()];
+  assert.deepEqual(
+    call.ordered_page_ids.length < PAGE_PROTOCOL.page_limit
+      ? files
+      : files.slice(0, pageFiles.size),
+    [...pageFiles],
+    "PDF file order differs from page evidence",
+  );
+  const relevant = new Set(gold.map((target) => target.path));
+  const first = files.findIndex((path) => relevant.has(path));
+  assert.equal(
+    call.file_first_hit_rank,
+    first < 0 ? null : first + 1,
+    "PDF first file rank differs from distinct files",
+  );
+  return firstNative;
 }
 
 /** Validate fixed inputs and all saved per-call scores; never trust cached means. */
@@ -392,7 +453,6 @@ export function validatePdfReport(
         [...gold].sort((a, b) => a.id.localeCompare(b.id)),
         "PDF Gold differs from frozen qrels",
       );
-      rank(call.file_first_hit_rank, "first file rank");
       assert.ok(
         Array.isArray(call.native_top10) && call.native_top10.length <= 10,
         "Missing or invalid PDF native Top 10",
@@ -408,33 +468,14 @@ export function validatePdfReport(
           "Unknown PDF native result file",
         );
       }
-      const goldFiles = new Set(gold.map((target) => target.path));
-      const firstFileTop10 =
-        call.native_top10.find((item) => goldFiles.has(item.path))?.rank ??
-        null;
-      assert.equal(
-        call.file_first_hit_rank !== null && call.file_first_hit_rank <= 10
-          ? call.file_first_hit_rank
-          : null,
-        firstFileTop10,
-        "PDF first file rank differs from native Top 10",
-      );
-      // Beyond Top 10, this field is a diagnostic from the full raw acquisition.
-      // The compact evidence proves its cutoff and bounds, not its exact deeper rank.
-      if (call.native_top10.length < 10)
-        assert.ok(
-          call.file_first_hit_rank === null ||
-            call.file_first_hit_rank <= call.native_top10.length,
-          "PDF first file rank exceeds the complete native result list",
-        );
+      const firstNative = validateFileRanking(call, documentPaths, pages, gold);
       for (const target of call.gold) {
         rank(target.page_rank, "page rank", 100);
         rank(target.native_entity_rank, "native rank");
         rank(target.selected_entity_rank, "selected native rank");
         if (target.native_entity_rank !== null) {
           assert.ok(
-            call.file_first_hit_rank !== null &&
-              call.file_first_hit_rank <= target.native_entity_rank,
+            firstNative.get(target.path) <= target.native_entity_rank,
             "PDF first file rank follows a retrieved Gold page",
           );
           if (target.native_entity_rank <= 10)
@@ -474,7 +515,10 @@ export function validatePdfReport(
         .slice(0, 10)
         .reduce((sum, g, i) => sum + g.grade / Math.log2(i + 2), 0);
       const expected = {
-        file_mrr_at_10: firstFileTop10 === null ? 0 : 1 / firstFileTop10,
+        file_mrr_at_10:
+          call.file_first_hit_rank !== null && call.file_first_hit_rank <= 10
+            ? 1 / call.file_first_hit_rank
+            : 0,
         page_recall_at_10: top10.length / gold.length,
         page_mrr_at_10: first !== null && first <= 10 ? 1 / first : 0,
         page_ndcg_at_10:
@@ -587,7 +631,7 @@ export function markdownPdfReport(report) {
     );
   lines.push(
     "",
-    "File MRR keeps native entity positions. Page scores use distinct pages selected by Matched, with whole-entity fallback when absent; 1,000 native entities project to at most 100 pages. Page nDCG uses linear grades. Page MRR@100 averages reciprocal ranks across queries using the first 100 returned pages; Page MRR@10 uses the first ten. Score one call per question and give questions equal weight. Stable page Top 10 is N/A: a single call cannot assess repeatability. Mean output and latency use successful single calls. Invalid or missing evidence is N/A; confirmed product failures retain zero credit and fail CI. Partial scores are diagnostic only.",
+    "File MRR@10 uses the first ten distinct paths in native order. Page scores independently use up to 100 distinct pages from the same 1,000-result limit, preferring Matched over Pages. Page nDCG uses linear grades. Page MRR@100 averages reciprocal ranks across queries using the first 100 returned pages; Page MRR@10 uses the first ten. Score one call per question and give questions equal weight. Stable page Top 10 is N/A: a single call cannot assess repeatability. Mean output and latency use successful single calls. Invalid or missing evidence is N/A; confirmed product failures retain zero credit and fail CI. Partial scores are diagnostic only.",
     "",
     "PDF CLI detail is distinct from the other suites' MCP full presentation. Latency includes CLI/process startup and excludes indexing. Internal retrieval stages are unavailable; the shared trace shows the observed native-to-page projection. Raw responses, commands and hashes are in the PDF evidence artifact.",
   );

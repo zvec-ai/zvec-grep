@@ -181,7 +181,8 @@ impl StageTraceCollector {
         self.capture.sizes.selected = hits.len();
         for hit in hits {
             if let Some(stages) = self.stages(hit.file.id(), hit.entity.id()) {
-                stages.final_rank = Some(hit.rank);
+                // One PDF entity may contribute several pages. Record its best rank.
+                stages.final_rank.get_or_insert(hit.rank);
             }
         }
         self.capture

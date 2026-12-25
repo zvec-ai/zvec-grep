@@ -992,21 +992,23 @@ pub mod result {
         /// without changing the source coordinates. Empty means all content.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub content_windows: Vec<ContentRange>,
-        /// Entity block geometry for detailed PDF presentation.
+        /// Block geometry for the returned PDF source.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub pdf_boxes: Vec<PdfBox>,
-        /// Complete stored entity for indexed hits; context window for lexical matches.
+        /// Indexed entity text (one page-local slice for PDFs) or lexical context.
         pub content: String,
         /// Optional structural context supplied with the retrieved source.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub outline: Option<String>,
         pub content_role: Option<ContextContentRole>,
         pub status: ContextItemStatus,
-        /// Indexed code hits carry their rule-ranking score. Other indexed hits carry their
-        /// raw reciprocal rank fusion (RRF) score. Use `rank` to order mixed results.
+        /// Indexed code hits carry their rule-ranking score. Reranked PDF pages fuse the
+        /// first contributing entity rank with the page's BM25 rank. Other indexed hits
+        /// carry their raw reciprocal rank fusion score. Use `rank` to order mixed results.
         pub score: Option<f64>,
         pub matched_by: MatchedBy,
         pub metadata: Option<EntityMetadata>,
+        /// Source entity. Two PDF pages can come from the same entity.
         pub entity_id: Option<String>,
         pub container: Option<ContextContainer>,
         pub trace: Option<SearchHitTrace>,
