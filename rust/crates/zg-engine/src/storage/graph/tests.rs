@@ -2030,3 +2030,326 @@ fn pending_call_names_lists_only_bare_pending_calls() {
         vec!["TRACE".to_owned()]
     );
 }
+
+#[test]
+fn clear_stale_resolutions_empties_table_without_requeuing_resolved_edges() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("graph.sqlite");
+    let mut db = create(&path);
+    db.write_file_graph(
+        1,
+        None,
+        &graph(&["foo", "bar"], vec![], vec![reference("foo", "target")]),
+        &[],
+        true,
+    )
+    .expect("write");
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("resolve");
+
+    let raw = Connection::open(&path).expect("inspect");
+    let stale_before: i64 = raw
+        .query_row("SELECT count(*) FROM zg_stale_names", [], |row| row.get(0))
+        .expect("count before clear");
+    assert!(stale_before > 0, "writes record stale names before clear");
+
+    db.clear_stale_resolutions().expect("clear stale names");
+    let stale_after: i64 = raw
+        .query_row("SELECT count(*) FROM zg_stale_names", [], |row| row.get(0))
+        .expect("count after clear");
+    assert_eq!(stale_after, 0);
+    assert_eq!(
+        db.requeue_stale_resolutions().expect("requeue after clear"),
+        0
+    );
+    assert_eq!(
+        db.list_pending_refs(100, 0).expect("pending").refs.len(),
+        0,
+        "resolved edge stays resolved"
+    );
+}
+
+#[test]
+fn sweep_completion_marker_clears_on_graph_writes_and_requeues() {
+    let mut db = SqliteGraphStorage::in_memory().expect("open");
+    assert!(!db.has_completed_sweep().expect("initial"));
+
+    db.write_file_graph(
+        1,
+        Some("csharp"),
+        &graph(&["a"], vec![], vec![reference("a", "target")]),
+        &[],
+        false,
+    )
+    .expect("write");
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("resolve");
+    db.clear_stale_resolutions().expect("clear stale");
+    db.mark_sweep_complete().expect("mark complete");
+    assert!(db.has_completed_sweep().expect("marked complete"));
+
+    // An empty requeue keeps the completed marker intact.
+    assert_eq!(db.requeue_stale_resolutions().expect("empty requeue"), 0);
+    assert!(db.has_completed_sweep().expect("still complete"));
+
+    // Writing any file invalidates the marker atomically.
+    db.write_file_graph(2, None, &graph(&["module"], vec![], vec![]), &[], false)
+        .expect("second write");
+    assert!(!db.has_completed_sweep().expect("cleared by write"));
+
+    // Requeuing edges also clears a previously marked sweep.
+    db.mark_sweep_complete().expect("mark before requeue");
+    assert_eq!(db.requeue_stale_resolutions().expect("requeue"), 1);
+    assert!(!db.has_completed_sweep().expect("cleared by requeue"));
+
+    // Re-resolve and verify atomic layout update requeues resolved language
+    // references (`requeued > 0`) and clears the completion marker.
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("re-resolve");
+    db.mark_sweep_complete()
+        .expect("mark before layout requeue");
+    assert_eq!(
+        db.update_language_layout_state("csharp", "csharp_projects", r#"{"App":"v1"}"#, true)
+            .expect("layout requeue"),
+        1
+    );
+    assert!(!db.has_completed_sweep().expect("cleared by layout requeue"));
+    assert_eq!(
+        db.resolver_state("csharp_projects")
+            .expect("layout value")
+            .as_deref(),
+        Some(r#"{"App":"v1"}"#)
+    );
+
+    // Re-resolve and verify direct language-wide requeue clears the marker too.
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("re-resolve");
+    db.mark_sweep_complete()
+        .expect("mark before language requeue");
+    assert_eq!(
+        db.requeue_language_resolutions("csharp")
+            .expect("language requeue"),
+        1
+    );
+    assert!(
+        !db.has_completed_sweep()
+            .expect("cleared by language requeue")
+    );
+
+    // Deleting a file clears the marker too.
+    db.mark_sweep_complete().expect("mark before delete");
+    db.delete_file_graph(2, &["module".into()]).expect("delete");
+    assert!(!db.has_completed_sweep().expect("cleared by delete"));
+}
+
+#[test]
+fn sweep_completion_watermark_detects_older_binary_writes_and_zero_requeue_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("graph.sqlite");
+    let mut db = create(&path);
+    db.write_file_graph(
+        1,
+        Some("csharp"),
+        &graph(&["a"], vec![], vec![reference("a", "target")]),
+        &[],
+        false,
+    )
+    .expect("write");
+    db.clear_stale_resolutions().expect("clear stale");
+    db.mark_sweep_complete().expect("mark complete");
+    assert!(db.has_completed_sweep().expect("marked"));
+
+    // Updating a language layout atomically clears `sweep_complete` even when
+    // every reference is still pending (`requeued == 0`).
+    let requeued = db
+        .update_language_layout_state("csharp", "csharp_projects", r#"{"App":"v2"}"#, true)
+        .expect("update layout");
+    assert_eq!(requeued, 0);
+    assert_eq!(
+        db.resolver_state("csharp_projects")
+            .expect("layout persisted")
+            .as_deref(),
+        Some(r#"{"App":"v2"}"#)
+    );
+    assert!(
+        !db.has_completed_sweep().expect("marker invalidated"),
+        "layout update must invalidate sweep_complete even when requeued == 0"
+    );
+
+    // Simulate an older binary writing a new pending edge directly without
+    // touching `zg_resolver_state`: the edge watermark must reject the stale marker.
+    db.mark_sweep_complete().expect("re-mark complete");
+    assert!(db.has_completed_sweep().expect("re-marked"));
+    let raw = Connection::open(&path).expect("raw sqlite");
+    raw.execute(
+        "INSERT INTO edges (file_id, source, reference_name, kind, line, col, language, name_tail, status, metadata)
+         VALUES (2, 'caller', 'target', 'calls', 1, 0, 'rust', 'target', 'pending', '{}')",
+        [],
+    )
+    .expect("legacy insert");
+    assert!(
+        !db.has_completed_sweep().expect("watermark mismatch"),
+        "older-binary pending insert must invalidate cached completion watermark"
+    );
+
+    // Re-marking and then simulating an older binary leaving stale-name rows
+    // (e.g. deleting a 0-edge candidate file) and consuming them before cancel
+    // must still leave `sweep_complete` cleared via SQLite trigger.
+    db.mark_sweep_complete().expect("mark before stale");
+    raw.execute("INSERT INTO zg_stale_names (kind, name) VALUES (1, '')", [])
+        .expect("legacy stale path");
+    raw.execute("DELETE FROM zg_stale_names", [])
+        .expect("legacy consume stale before cancel");
+    assert!(
+        !db.has_completed_sweep()
+            .expect("cleared by trigger on stale insert"),
+        "older-binary stale insert must clear sweep_complete even after stale rows are consumed"
+    );
+
+    // Simulating an older binary updating `csharp_projects` directly (with 0
+    // edge changes) must also invalidate `sweep_complete` via SQLite trigger.
+    db.mark_sweep_complete().expect("mark before legacy csproj");
+    raw.execute(
+        "INSERT INTO zg_resolver_state (key, value) VALUES ('csharp_projects', '{\"App\":\"v3\"}')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [],
+    )
+    .expect("legacy csproj update");
+    assert!(
+        !db.has_completed_sweep()
+            .expect("cleared by trigger on csproj update"),
+        "older-binary csharp_projects update must invalidate sweep_complete"
+    );
+
+    // Changing the canonical file-store digest must also invalidate the watermark
+    // even when SQLite edges and `zg_stale_names` did not change at all.
+    db.mark_sweep_complete_with_state("digest-v1", None)
+        .expect("mark with digest");
+    assert!(
+        db.has_completed_sweep_with_files_digest("digest-v1")
+            .expect("matching digest")
+    );
+    assert!(
+        !db.has_completed_sweep_with_files_digest("digest-v2")
+            .expect("mismatched digest"),
+        "canonical file-store change must invalidate sweep_complete watermark"
+    );
+}
+
+#[test]
+fn clear_stale_resolutions_handles_overflow_sized_rebuild_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("graph.sqlite");
+    let mut db = create(&path);
+    let names: Vec<String> = (0..4_097).map(|index| format!("sym_{index}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    db.write_file_graph(
+        1,
+        Some("rust"),
+        &graph(&refs, vec![], vec![reference("sym_0", "target")]),
+        &[],
+        true,
+    )
+    .expect("write 4097 names");
+    let resolution = proposal(&db, "b");
+    db.apply_resolutions(&[resolution]).expect("resolve");
+
+    db.clear_stale_resolutions().expect("clear 4097+ stale");
+    assert_eq!(
+        db.requeue_stale_resolutions().expect("post-clear requeue"),
+        0
+    );
+    assert_eq!(
+        db.list_pending_refs(100, 0).expect("pending").refs.len(),
+        0,
+        "resolved edges stay resolved after clearing >4096 rebuild stale names"
+    );
+}
+
+#[test]
+fn requeue_languages_and_update_state_targets_selected_languages_atomically() {
+    let mut db = SqliteGraphStorage::in_memory().expect("open");
+    for (file_id, lang, owner, target) in [
+        (1, "typescript", "ts_fn", "ts_target"),
+        (2, "javascript", "js_fn", "js_target"),
+        (3, "go", "go_fn", "go_target"),
+        (4, "python", "py_fn", "py_target"),
+    ] {
+        db.write_file_graph(
+            file_id,
+            Some(lang),
+            &graph(&[owner], vec![], vec![reference(owner, target)]),
+            &[],
+            false,
+        )
+        .expect("write");
+    }
+
+    let pending = db.list_pending_refs(100, 0).expect("list pending").refs;
+    assert_eq!(pending.len(), 4);
+    let ref_id = |lang: &str| pending.iter().find(|r| r.language == lang).expect(lang).id;
+    db.apply_resolutions(&[
+        Resolution {
+            ref_id: ref_id("typescript"),
+            target_id: "target_ts".into(),
+            provenance: EdgeProvenance::WorkspaceUnique,
+        },
+        Resolution {
+            ref_id: ref_id("go"),
+            target_id: "target_go".into(),
+            provenance: EdgeProvenance::WorkspaceUnique,
+        },
+        Resolution {
+            ref_id: ref_id("python"),
+            target_id: "target_py".into(),
+            provenance: EdgeProvenance::WorkspaceUnique,
+        },
+    ])
+    .expect("resolve ts/go/py");
+    db.apply_failures(&[ref_id("javascript")]).expect("fail js");
+    db.clear_stale_resolutions().expect("clear stale");
+    db.mark_sweep_complete().expect("mark complete");
+    assert!(db.has_completed_sweep().expect("marked complete"));
+
+    let requeued = db
+        .requeue_languages_and_update_state(
+            &["typescript", "javascript"],
+            "config_dependencies",
+            Some(r#"{"js_ts":"dirty"}"#),
+        )
+        .expect("requeue js_ts");
+    assert_eq!(requeued, 2, "must requeue both resolved TS and failed JS");
+    assert!(!db.has_completed_sweep().expect("cleared sweep_complete"));
+    assert_eq!(
+        db.resolver_state("config_dependencies")
+            .expect("read state")
+            .as_deref(),
+        Some(r#"{"js_ts":"dirty"}"#)
+    );
+    let remaining_pending: Vec<String> = db
+        .list_pending_refs(100, 0)
+        .expect("list pending")
+        .refs
+        .into_iter()
+        .map(|r| r.language)
+        .collect();
+    assert_eq!(
+        remaining_pending,
+        vec!["typescript".to_owned(), "javascript".to_owned()],
+        "unrelated go/python edges must stay resolved"
+    );
+
+    // Passing `None` deletes the state key atomically and clears `sweep_complete`.
+    db.mark_sweep_complete().expect("re-mark");
+    assert_eq!(
+        db.requeue_languages_and_update_state(&[], "config_dependencies", None)
+            .expect("delete state"),
+        0
+    );
+    assert!(!db.has_completed_sweep().expect("cleared again"));
+    assert_eq!(
+        db.resolver_state("config_dependencies")
+            .expect("deleted state"),
+        None
+    );
+}

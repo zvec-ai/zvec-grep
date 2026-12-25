@@ -24,12 +24,12 @@ mod module_config;
 mod rust_types;
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::pipeline::throw_if_cancelled;
@@ -66,6 +66,345 @@ pub(crate) struct ResolutionSweep {
     pub failed: usize,
     /// Ambiguous references whose candidate sets `record_candidates` stored.
     pub candidates_recorded: usize,
+}
+
+const CONFIG_DEPENDENCIES_KEY: &str = "config_dependencies";
+const MAX_CONVERGENCE_PASSES: usize = 64;
+
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ConfigScope {
+    Go,
+    JsTs,
+    Rust,
+}
+
+impl ConfigScope {
+    const ALL: [Self; 3] = [Self::Go, Self::JsTs, Self::Rust];
+
+    const fn edge_languages(self) -> &'static [&'static str] {
+        match self {
+            Self::Go => &["go"],
+            Self::JsTs => &["typescript", "javascript"],
+            Self::Rust => &["rust"],
+        }
+    }
+
+    fn matches_formats(self, formats: &[FileFormat]) -> bool {
+        match self {
+            Self::Go => formats.contains(&FileFormat::Go),
+            Self::JsTs => {
+                !formats.contains(&FileFormat::Json)
+                    && (formats.contains(&FileFormat::TypeScript)
+                        || formats.contains(&FileFormat::JavaScript))
+            }
+            Self::Rust => formats.contains(&FileFormat::Rust),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigFingerprint {
+    Missing,
+    Exists,
+    Content(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ScopeConfigState {
+    /// Requeued after a config change or mid-sweep drift and awaiting a
+    /// converged sweep against the current on-disk configuration.
+    Dirty,
+    /// External config paths consulted for this scope as of the last converged
+    /// sweep.
+    Tracked(BTreeMap<String, ConfigFingerprint>),
+}
+
+type PersistedConfigDependencies = BTreeMap<ConfigScope, ScopeConfigState>;
+
+#[derive(Default)]
+struct ConfigSyncPlan {
+    preserved: PersistedConfigDependencies,
+    changed_scopes: BTreeSet<ConfigScope>,
+}
+
+/// Disk-read external configuration files consulted during a resolution sweep
+/// (`tsconfig.json`, inherited bases, `jsconfig.json`, `package.json`,
+/// `go.mod`, `Cargo.toml`), grouped by affected language scope.
+#[derive(Default)]
+pub(super) struct ConfigDependencies {
+    entries: BTreeMap<ConfigScope, BTreeMap<String, ConfigFingerprint>>,
+    had_io_error: bool,
+}
+
+impl ConfigDependencies {
+    pub(super) fn record_missing(&mut self, scope: ConfigScope, path: &str) {
+        self.entries
+            .entry(scope)
+            .or_default()
+            .entry(path.to_owned())
+            .or_insert(ConfigFingerprint::Missing);
+    }
+
+    pub(super) fn record_exists(&mut self, scope: ConfigScope, path: &str) {
+        self.entries
+            .entry(scope)
+            .or_default()
+            .insert(path.to_owned(), ConfigFingerprint::Exists);
+    }
+
+    pub(super) fn record_content(&mut self, scope: ConfigScope, path: &str, contents: &str) {
+        let digest = hex::encode(Sha256::digest(contents.as_bytes()));
+        self.entries
+            .entry(scope)
+            .or_default()
+            .insert(path.to_owned(), ConfigFingerprint::Content(digest));
+    }
+
+    pub(super) fn record_io_error(&mut self) {
+        self.had_io_error = true;
+    }
+}
+
+fn config_fingerprint_changed(root: &Path, relative: &str, expected: &ConfigFingerprint) -> bool {
+    let full_path = root.join(relative);
+    match expected {
+        ConfigFingerprint::Missing => match std::fs::metadata(&full_path) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        },
+        ConfigFingerprint::Exists => match std::fs::metadata(&full_path) {
+            Ok(metadata) => !metadata.is_file(),
+            Err(_) => true,
+        },
+        ConfigFingerprint::Content(expected_digest) => match std::fs::read_to_string(&full_path) {
+            Ok(source) => hex::encode(Sha256::digest(source.as_bytes())) != *expected_digest,
+            Err(_) => true,
+        },
+    }
+}
+
+fn config_dependencies_changed(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<bool> {
+    let Some(root) = source_root else {
+        return Ok(false);
+    };
+    let Some(raw) = store.resolver_state(CONFIG_DEPENDENCIES_KEY)? else {
+        return Ok(false);
+    };
+    let Ok(recorded) = serde_json::from_str::<PersistedConfigDependencies>(&raw) else {
+        return Ok(true);
+    };
+    for state in recorded.values() {
+        match state {
+            ScopeConfigState::Dirty => return Ok(true),
+            ScopeConfigState::Tracked(entries) => {
+                for (relative, expected) in entries {
+                    throw_if_cancelled(signal)?;
+                    if config_fingerprint_changed(root, relative, expected) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn inspect_config_dependencies(
+    store: &IndexStore,
+    root: &Path,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<ConfigSyncPlan> {
+    let Some(raw) = store.resolver_state(CONFIG_DEPENDENCIES_KEY)? else {
+        return Ok(ConfigSyncPlan::default());
+    };
+    let Ok(recorded) = serde_json::from_str::<PersistedConfigDependencies>(&raw) else {
+        // Malformed or unreadable persisted config state: requeue every
+        // config-dependent language scope safely so the sweep rebuilds it.
+        return Ok(ConfigSyncPlan {
+            preserved: PersistedConfigDependencies::new(),
+            changed_scopes: ConfigScope::ALL.into_iter().collect(),
+        });
+    };
+    let mut changed_scopes = BTreeSet::new();
+    for (&scope, state) in &recorded {
+        match state {
+            ScopeConfigState::Dirty => {
+                changed_scopes.insert(scope);
+            }
+            ScopeConfigState::Tracked(entries) => {
+                for (relative, expected) in entries {
+                    throw_if_cancelled(signal)?;
+                    if config_fingerprint_changed(root, relative, expected) {
+                        changed_scopes.insert(scope);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ConfigSyncPlan {
+        preserved: recorded,
+        changed_scopes,
+    })
+}
+
+/// Inspects persisted external config dependencies against disk and atomically
+/// requeues resolved/failed references for every scope whose config changed,
+/// marking those scopes `Dirty` until a full sweep converges.
+fn sync_config_dependencies(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<Option<ConfigSyncPlan>> {
+    let Some(root) = source_root else {
+        return Ok(None);
+    };
+    let mut plan = inspect_config_dependencies(store, root, signal)?;
+    if !plan.changed_scopes.is_empty() {
+        let mut languages = Vec::new();
+        for &scope in &plan.changed_scopes {
+            languages.extend_from_slice(scope.edge_languages());
+            plan.preserved.insert(scope, ScopeConfigState::Dirty);
+        }
+        let dirty_json = serde_json::to_string(&plan.preserved).ok();
+        store.requeue_languages_and_update_state(
+            &languages,
+            CONFIG_DEPENDENCIES_KEY,
+            dirty_json.as_deref(),
+        )?;
+    }
+    Ok(Some(plan))
+}
+
+fn active_config_scopes(snapshot: &ResolutionSnapshot) -> BTreeSet<ConfigScope> {
+    let mut active = BTreeSet::new();
+    for (file_id, _) in snapshot.indexed_paths() {
+        let Some(formats) = snapshot.file_formats(file_id) else {
+            continue;
+        };
+        for scope in ConfigScope::ALL {
+            if scope.matches_formats(formats) {
+                active.insert(scope);
+            }
+        }
+        if active.len() == ConfigScope::ALL.len() {
+            break;
+        }
+    }
+    active
+}
+
+/// Combines previously preserved config dependencies with entries observed in
+/// the current sweep.
+///
+/// Unchanged active scopes keep their prior entries and absorb newly consulted
+/// paths from incremental file edits; requeued scopes replace their prior
+/// entries with only the fresh paths observed during this sweep. Returns
+/// `(serialized_json, mid_sweep_drift)` where `mid_sweep_drift` signals that an
+/// un-requeued scope's previously recorded config file changed on disk mid-sweep.
+fn merge_config_dependencies(
+    plan: &ConfigSyncPlan,
+    observed: &ConfigDependencies,
+    snapshot: &ResolutionSnapshot,
+) -> (Option<String>, bool) {
+    let active_scopes = active_config_scopes(snapshot);
+    let mut merged = PersistedConfigDependencies::new();
+    for (&scope, state) in &plan.preserved {
+        if !active_scopes.contains(&scope) || plan.changed_scopes.contains(&scope) {
+            continue;
+        }
+        if let ScopeConfigState::Tracked(entries) = state
+            && !entries.is_empty()
+        {
+            merged.insert(scope, ScopeConfigState::Tracked(entries.clone()));
+        }
+    }
+    let mut mid_sweep_drift = false;
+    for (&scope, fresh_entries) in &observed.entries {
+        if fresh_entries.is_empty() {
+            continue;
+        }
+        match merged.entry(scope) {
+            std::collections::btree_map::Entry::Occupied(mut existing) => {
+                let drifted = match existing.get_mut() {
+                    ScopeConfigState::Tracked(entries) => {
+                        let mut changed = false;
+                        for (path, fingerprint) in fresh_entries {
+                            match entries.entry(path.clone()) {
+                                std::collections::btree_map::Entry::Vacant(slot) => {
+                                    slot.insert(fingerprint.clone());
+                                }
+                                std::collections::btree_map::Entry::Occupied(slot) => {
+                                    if slot.get() != fingerprint {
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        changed
+                    }
+                    ScopeConfigState::Dirty => false,
+                };
+                if drifted {
+                    mid_sweep_drift = true;
+                    existing.insert(ScopeConfigState::Dirty);
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(ScopeConfigState::Tracked(fresh_entries.clone()));
+            }
+        }
+    }
+    let json = (!merged.is_empty())
+        .then(|| serde_json::to_string(&merged).ok())
+        .flatten();
+    (json, mid_sweep_drift)
+}
+
+/// Returns whether an incremental pass with no file mutations or requeued
+/// stale references still needs a resolution sweep (either because an earlier
+/// sweep did not finish, the graph/file watermark changed, or out-of-band
+/// build/module configuration files changed on disk).
+///
+/// # Errors
+/// Propagates storage errors or [`EngineError::CANCELLED`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn needs_resolution_sweep(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<bool> {
+    needs_resolution_sweep_with_files_digest(store, source_root, None, signal)
+}
+
+pub(crate) fn needs_resolution_sweep_with_files_digest(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    files_digest: Option<&str>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<bool> {
+    if !store.graph_enabled() {
+        return Ok(false);
+    }
+    throw_if_cancelled(signal)?;
+    if !store.has_completed_sweep(files_digest, signal)? {
+        return Ok(true);
+    }
+    if csharp::project_layout_changed_for_unchanged_index(store, source_root, signal)? {
+        return Ok(true);
+    }
+    config_dependencies_changed(store, source_root, signal)
 }
 
 /// Resolves pending references each sweep: relative import specifiers onto
@@ -118,16 +457,79 @@ pub(crate) fn resolve_pending(
     // cancellation during either step ends here instead of growing an index the
     // pass will discard.
     throw_if_cancelled(signal)?;
-    let snapshot = store.resolution_snapshot(signal)?;
+    // Requeue any language whose external config dependencies changed before
+    // projecting `ResolutionSnapshot` so `snapshot.imports` immediately reflects
+    // reset import edges without a redundant import refresh.
+    let config_plan = sync_config_dependencies(store, source_root, signal)?;
+    let mut snapshot = store.resolution_snapshot(signal)?;
     let mut sweep = ResolutionSweep::default();
     let mut caches = RuleCaches {
         source_root: source_root.map(Path::to_path_buf),
         ..RuleCaches::default()
     };
+    // Clear any prior completion marker before sweeping so cancellation or
+    // failure mid-sweep always leaves the next pass aware it must resume.
+    store.clear_sweep_complete()?;
     csharp::sync_project_layout(store, &snapshot, &mut caches, signal)?;
+    let mut converged = false;
+    for pass in 0..MAX_CONVERGENCE_PASSES {
+        if pass > 0 {
+            throw_if_cancelled(signal)?;
+            store.refresh_snapshot_imports(&mut snapshot)?;
+            caches.reset_for_next_pass();
+        }
+        let (pass_resolved, unresolved_refs) =
+            sweep_pending_pass(store, &snapshot, &mut caches, &mut sweep, signal)?;
+        if pass_resolved == 0 || unresolved_refs == 0 {
+            converged = true;
+            break;
+        }
+    }
+    if converged && !caches.config_deps.had_io_error {
+        match config_plan.as_ref() {
+            Some(plan) => {
+                let (config_json, mid_sweep_drift) =
+                    merge_config_dependencies(plan, &caches.config_deps, &snapshot);
+                if mid_sweep_drift {
+                    // A config file for an un-requeued scope changed on disk
+                    // mid-sweep: persist the dirty scope marker and leave
+                    // `sweep_complete` cleared so the next pass requeues it.
+                    store.requeue_languages_and_update_state(
+                        &[],
+                        CONFIG_DEPENDENCIES_KEY,
+                        config_json.as_deref(),
+                    )?;
+                } else {
+                    store.mark_sweep_complete_with_state(
+                        Some((CONFIG_DEPENDENCIES_KEY, config_json.as_deref())),
+                        signal,
+                    )?;
+                }
+            }
+            None => {
+                store.mark_sweep_complete_with_state(None, signal)?;
+            }
+        }
+    }
+    Ok(sweep)
+}
+
+/// Runs one full pending-queue pass and returns `(pass_resolved, unresolved_refs)`:
+/// the count of references resolved and committed in this pass (across all edge
+/// kinds, including `Calls`) and the count of non-`Declares` references left
+/// unresolved.
+fn sweep_pending_pass(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    sweep: &mut ResolutionSweep,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<(usize, usize)> {
+    let mut pass_resolved = 0;
+    let mut unresolved_refs = 0;
     let mut cursor = 0;
     loop {
-        let page = store.list_pending_refs(PENDING_PAGE, cursor, &snapshot)?;
+        let page = store.list_pending_refs(PENDING_PAGE, cursor, snapshot)?;
         sweep.scanned += page.refs.len();
         let mut batch = QueuedBatch::default();
         for stored in &page.refs {
@@ -135,16 +537,21 @@ pub(crate) fn resolve_pending(
             // a full page is not a short step; check between references rather
             // than only at the page boundary.
             throw_if_cancelled(signal)?;
-            match classify(store, &snapshot, stored, &mut caches)? {
+            match classify(store, snapshot, stored, caches)? {
                 // Declares edges stay pending as receiver-typed evidence, and
                 // refs no rule reaches wait for a later sweep.
-                Outcome::Deferred => {}
+                Outcome::Deferred => {
+                    if stored.reference.ref_kind != GraphEdgeKind::Declares {
+                        unresolved_refs += 1;
+                    }
+                }
                 Outcome::Failed => batch.failures.push(stored.id),
                 Outcome::Resolved { resolution, rule } => {
                     sweep.record(rule);
                     batch.resolutions.push(resolution);
                 }
                 Outcome::Ambiguous(candidates) => {
+                    unresolved_refs += 1;
                     // An unchanged candidate set is already durable evidence:
                     // rewriting the same JSON every sweep only burns WAL writes.
                     if stored.candidates.as_deref() != Some(candidates.as_slice()) {
@@ -156,14 +563,16 @@ pub(crate) fn resolve_pending(
         // Write back at the page boundary: everything decided so far is
         // durable, so a cancelled or failing later page leaves its references
         // pending without discarding the work already done.
-        batch.write_back(store, &snapshot, &mut sweep)?;
+        let (batch_resolved, batch_stale) = batch.write_back(store, snapshot, sweep)?;
+        pass_resolved += batch_resolved;
+        unresolved_refs += batch_stale;
         let Some(next) = page.next_cursor else {
             break;
         };
         throw_if_cancelled(signal)?;
         cursor = next;
     }
-    Ok(sweep)
+    Ok((pass_resolved, unresolved_refs))
 }
 
 /// References per queue page: large enough to amortize the cursor query and
@@ -180,7 +589,8 @@ struct QueuedBatch {
 }
 
 impl QueuedBatch {
-    /// Applies this page's decisions and folds their counts into `sweep`.
+    /// Applies this page's decisions and folds their counts into `sweep`,
+    /// returning `(resolved, stale)` for this batch.
     /// Storage revalidates every row, so proposals whose reference or endpoint
     /// a concurrent write hid are dropped into the stale count instead of
     /// binding.
@@ -189,11 +599,15 @@ impl QueuedBatch {
         store: &IndexStore,
         snapshot: &ResolutionSnapshot,
         sweep: &mut ResolutionSweep,
-    ) -> crate::EngineResult<()> {
+    ) -> crate::EngineResult<(usize, usize)> {
+        let mut resolved = 0;
+        let mut stale = 0;
         if !self.resolutions.is_empty() {
             let stats = store.apply_resolutions(&self.resolutions, snapshot)?;
             sweep.resolved += stats.resolved;
             sweep.stale += stats.stale;
+            resolved = stats.resolved;
+            stale = stats.stale;
         }
         if !self.failures.is_empty() {
             sweep.failed += store.apply_failures(&self.failures, snapshot)?;
@@ -201,7 +615,7 @@ impl QueuedBatch {
         if !self.candidates.is_empty() {
             sweep.candidates_recorded += store.record_candidates(&self.candidates, snapshot)?;
         }
-        Ok(())
+        Ok((resolved, stale))
     }
 }
 
@@ -245,6 +659,7 @@ enum Rule {
 #[derive(Default)]
 struct RuleCaches {
     source_root: Option<std::path::PathBuf>,
+    config_deps: ConfigDependencies,
     module_configs: HashMap<String, Result<Option<Arc<serde_json::Value>>, ()>>,
     tsconfigs: HashMap<String, Result<Option<Arc<module_config::TsConfig>>, ()>>,
     go_modules: HashMap<String, Option<String>>,
@@ -297,6 +712,25 @@ struct RuleCaches {
 }
 
 impl RuleCaches {
+    /// Clears graph-derived per-pass memos between convergence passes while
+    /// preserving disk-read project/config layout snapshots so every pass uses
+    /// the same filesystem view recorded in `csharp_projects` and `config_deps`.
+    fn reset_for_next_pass(&mut self) {
+        let mut csharp = std::mem::take(&mut self.csharp);
+        csharp.reset_for_next_pass();
+        let mut rust_types = std::mem::take(&mut self.rust_types);
+        rust_types.reset_for_next_pass();
+        *self = Self {
+            source_root: self.source_root.take(),
+            config_deps: std::mem::take(&mut self.config_deps),
+            module_configs: std::mem::take(&mut self.module_configs),
+            go_modules: std::mem::take(&mut self.go_modules),
+            rust_types,
+            csharp,
+            ..Self::default()
+        };
+    }
+
     // The workspace writer serializes the sweep, so imports cannot change
     // until it finishes. Drop this cache before the next indexing pass.
     fn imports(
@@ -5351,6 +5785,73 @@ mod member_evidence_tests {
         assert_eq!(
             member_binding_type(&bindings, "service", "python"),
             MemberBinding::Known("Right".to_owned())
+        );
+    }
+
+    #[test]
+    fn reset_for_next_pass_preserves_csharp_project_layout_snapshot_when_csproj_flickers() {
+        use super::super::resolution_tests::{index_source, open};
+        use super::{Outcome, RuleCaches, classify, csharp};
+
+        let home = tempfile::tempdir().expect("csharp layout flicker workspace");
+        std::fs::create_dir(home.path().join("Lib")).expect("lib dir");
+        std::fs::write(home.path().join("App.csproj"), "<Project/>").expect("app csproj");
+        let lib_csproj = home.path().join("Lib/Lib.csproj");
+        std::fs::write(&lib_csproj, "<Project/>").expect("lib csproj");
+
+        let store = open(&home.path().join("index"));
+        index_source(
+            &store,
+            "Lib/Worker.cs",
+            "class Worker { public static void Run() {} }",
+        );
+        let caller = index_source(
+            &store,
+            "Caller.cs",
+            "class Caller { void Go() { Worker.Run(); } }",
+        );
+
+        let snapshot = store.resolution_snapshot(None).expect("snapshot");
+        let mut caches = RuleCaches {
+            source_root: Some(home.path().to_path_buf()),
+            ..RuleCaches::default()
+        };
+        csharp::sync_project_layout(&store, &snapshot, &mut caches, None)
+            .expect("sync project layout");
+        let pending = store
+            .list_pending_refs(64, 0, &snapshot)
+            .expect("pending refs");
+        let call_ref = pending
+            .refs
+            .iter()
+            .find(|r| r.file_id == caller.get() && r.name_tail == "Run")
+            .expect("Worker.Run pending ref");
+
+        // Pass 0 sees two separate projects and keeps Worker.Run() pending.
+        assert!(matches!(
+            classify(&store, &snapshot, call_ref, &mut caches).expect("pass 0 classify"),
+            Outcome::Deferred
+        ));
+
+        // Simulate `Lib/Lib.csproj` briefly disappearing during atomic replace
+        // before Pass 1; resetting caches must retain the Pass-0 project layout
+        // snapshot instead of re-probing disk and folding Lib/Worker.cs into App.
+        let hidden = home.path().join("Lib/Lib.csproj.tmp");
+        std::fs::rename(&lib_csproj, &hidden).expect("hide lib csproj");
+        caches.reset_for_next_pass();
+        assert!(
+            matches!(
+                classify(&store, &snapshot, call_ref, &mut caches).expect("pass 1 classify"),
+                Outcome::Deferred
+            ),
+            "Pass 1 must keep using the synced C# project layout snapshot"
+        );
+
+        // Once Lib/Lib.csproj is back, disk matches the persisted fingerprint.
+        std::fs::rename(&hidden, &lib_csproj).expect("restore lib csproj");
+        assert!(
+            !csharp::project_layout_changed_for_unchanged_index(&store, Some(home.path()), None)
+                .expect("layout check")
         );
     }
 }

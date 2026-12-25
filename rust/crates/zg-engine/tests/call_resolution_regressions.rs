@@ -177,20 +177,8 @@ async fn check_indexed_queries(root: &Path, rebuild: bool, case: &str, queries: 
     let indexed = indexed.expect("index sources");
     assert_eq!(indexed.files_failed, 0, "{case}: {indexed:?}");
 
-    if rebuild {
-        // Rebuilds retain stale-name evidence. Consume it without edits so a
-        // later single-file mutation cannot pass through unrelated invalidation.
-        let engine = ZvecGrep::new();
-        let mut options = index_options(root);
-        options.graph_indexing = Some(true);
-        let refreshed = engine.index(options).await.expect("settle rebuilt index");
-        engine.close();
-        assert_eq!(refreshed.files_failed, 0, "{case}: {refreshed:?}");
-        assert_eq!(refreshed.files_added, 0, "{case}: {refreshed:?}");
-        assert_eq!(refreshed.files_modified, 0, "{case}: {refreshed:?}");
-    }
-
-    // Query a reopened store so the assertions cover persisted relationships.
+    // Query a reopened store directly so the assertions cover the rebuilt
+    // relationships without relying on a follow-up settle pass.
     let engine = ZvecGrep::new();
     let mut errors = Vec::new();
     for query in queries {
@@ -3258,4 +3246,90 @@ async fn csharp_captured_parameter_shadows_members_when_the_outer_method_is_over
         }],
     })
     .await;
+}
+
+#[tokio::test]
+async fn external_config_refresh_matches_rebuild_after_unrelated_edit() {
+    let directory = tempfile::tempdir().expect("workspace");
+    let root = directory.path().canonicalize().expect("canonical root");
+    let server = EmbeddingServer::start().expect("local embedding server");
+    configure_remote_model(&root, server.address).expect("embedding configuration");
+
+    for (path, content) in [
+        ("go.mod", "module example.com/app/v1\n"),
+        ("lib/lib.go", "package lib\nfunc Work() {}\n"),
+        ("v1/lib/lib.go", "package lib\nfunc Work() {}\n"),
+        (
+            "cmd/main.go",
+            "package main\nimport \"example.com/app/v1/lib\"\nfunc runGo() { lib.Work() }\n",
+        ),
+        (
+            "app/tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        ),
+        ("app/src/foo.ts", "export class Foo { run() {} }\n"),
+        ("app/other/foo.ts", "export class Foo { run() {} }\n"),
+        (
+            "app/src/u.ts",
+            "import { Foo } from '@/foo';\nexport function runTs(x: Foo) { x.run(); }\n",
+        ),
+        ("py/script.py", "def ping():\n    pass\n"),
+    ] {
+        let full = root.join(path);
+        fs::create_dir_all(full.parent().expect("parent")).expect("dir");
+        fs::write(full, content).expect("write fixture");
+    }
+    let callees = |symbol, edges| Query {
+        operation: "callees",
+        symbol,
+        expected: json!([{"name": symbol, "edges": edges}]),
+        ..Query::default()
+    };
+
+    let initial_queries = [
+        callees(
+            "runGo",
+            json!([{"symbol": {"name": "Work", "filePath": Path::new("lib").join("lib.go")}}]),
+        ),
+        callees(
+            "runTs",
+            json!([{"symbol": {"name": "Foo::run", "filePath": Path::new("app").join("src").join("foo.ts")}}]),
+        ),
+    ];
+    check_indexed_queries(&root, true, "initial config build", &initial_queries).await;
+
+    // Unrelated Python edit must preserve Go and TS external config dependencies.
+    fs::write(root.join("py/script.py"), "def ping():\n    return 1\n").expect("edit script.py");
+    check_indexed_queries(&root, false, "unrelated python edit", &initial_queries).await;
+
+    // Rename Go module (unresolvable) and switch TS alias to `other/*`.
+    fs::write(root.join("go.mod"), "module example.com/wrong\n").expect("rename go.mod");
+    fs::write(
+        root.join("app/tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["other/*"]}}}"#,
+    )
+    .expect("retarget tsconfig.json");
+    let step2_queries = [
+        callees("runGo", json!([])),
+        callees(
+            "runTs",
+            json!([{"symbol": {"name": "Foo::run", "filePath": Path::new("app").join("other").join("foo.ts")}}]),
+        ),
+    ];
+    check_indexed_queries(&root, false, "config change refresh 1", &step2_queries).await;
+    check_indexed_queries(&root, true, "config change rebuild 1", &step2_queries).await;
+
+    // Switch Go module prefix (`v1/lib/lib.go`) and remove TS alias.
+    fs::write(root.join("go.mod"), "module example.com/app\n").expect("rebind go.mod");
+    fs::write(root.join("app/tsconfig.json"), r#"{"compilerOptions":{}}"#)
+        .expect("clear tsconfig paths");
+    let step3_queries = [
+        callees(
+            "runGo",
+            json!([{"symbol": {"name": "Work", "filePath": Path::new("v1").join("lib").join("lib.go")}}]),
+        ),
+        callees("runTs", json!([])),
+    ];
+    check_indexed_queries(&root, false, "config change refresh 2", &step3_queries).await;
+    check_indexed_queries(&root, true, "config change rebuild 2", &step3_queries).await;
 }

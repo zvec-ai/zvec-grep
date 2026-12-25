@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::{RuleCaches, importing_dir, join_specifier};
+use super::{ConfigScope, RuleCaches, importing_dir, join_specifier};
 
 #[derive(Clone, Default)]
 pub(super) struct TsConfig {
@@ -18,21 +18,17 @@ pub(super) struct TsConfig {
 }
 
 pub(super) fn read(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<Value>>, ()> {
-    let Some(root) = &caches.source_root else {
+    let Some(root) = caches.source_root.clone() else {
         return Ok(None);
     };
-    caches
-        .module_configs
-        .entry(path.to_owned())
-        .or_insert_with(|| {
-            let source = match std::fs::read_to_string(root.join(path)) {
-                Ok(source) => source,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    tracing::warn!(path, %error, "cannot read module configuration");
-                    return Err(());
-                }
-            };
+    if let Some(cached) = caches.module_configs.get(path) {
+        return cached.clone();
+    }
+    let loaded = match std::fs::read_to_string(root.join(path)) {
+        Ok(source) => {
+            caches
+                .config_deps
+                .record_content(ConfigScope::JsTs, path, &source);
             let options = jsonc_parser::ParseOptions {
                 allow_comments: true,
                 allow_trailing_commas: true,
@@ -56,8 +52,21 @@ pub(super) fn read(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<Val
                     Err(())
                 }
             }
-        })
-        .clone()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            caches.config_deps.record_missing(ConfigScope::JsTs, path);
+            Ok(None)
+        }
+        Err(error) => {
+            caches.config_deps.record_io_error();
+            tracing::warn!(path, %error, "cannot read module configuration");
+            Err(())
+        }
+    };
+    caches
+        .module_configs
+        .insert(path.to_owned(), loaded.clone());
+    loaded
 }
 
 pub(super) fn typescript(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<TsConfig>>, ()> {
