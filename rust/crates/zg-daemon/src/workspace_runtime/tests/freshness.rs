@@ -7,7 +7,7 @@ use zg_engine::{
             ContextOptions,
             options::{ContextRoute, ContextRouteMode, RefreshPolicy},
         },
-        index::options::{Device, EmbeddingModelSpec},
+        index::options::{Device, EmbeddingModelSpec, ScanRulesUpdate},
         info::result::IndexStats,
     },
 };
@@ -33,25 +33,6 @@ fn fixture(
         ),
         sender,
     )
-}
-
-async fn deliver(
-    manager: &WorkspaceRuntimeManager,
-    sender: &mpsc::Sender<WorkspaceChangeBatch>,
-    root: &std::path::Path,
-    change: WorkspaceChange,
-) {
-    sender
-        .send(WorkspaceChangeBatch {
-            changes: vec![change],
-        })
-        .await
-        .expect("event");
-    let runtime = manager
-        .runtime(root.to_path_buf(), &IndexOptions::default())
-        .expect("runtime");
-    manager.flush_watcher(&runtime).await.expect("flush");
-    runtime.settle_jobs(&manager.inner.scheduler, None).await;
 }
 
 async fn empty_search_engine(root: &Path) -> Arc<ZvecGrep> {
@@ -374,7 +355,7 @@ async fn only_unindexed_file_notifications_make_unmatched_searches_stale() {
         .await
         .expect("initial reconciliation");
     jobs.recv().await.expect("initial job");
-    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     for (change, expected_freshness, expected_state) in [
         (WorkspaceChange::Rescan, "fresh", None),
         (
@@ -551,7 +532,7 @@ async fn a_new_recovery_epoch_cannot_be_cleared_by_an_older_full_refresh() {
     });
     jobs.recv().await.expect("first refresh");
     manager
-        .runtime(root, &IndexOptions::default())
+        .runtime(root)
         .expect("runtime")
         .require_reconciliation();
     executor.release.add_permits(1);
@@ -623,7 +604,7 @@ async fn a_successful_narrow_job_does_not_cover_an_earlier_failed_batch() {
     );
     assert!(
         !manager
-            .runtime(root.clone(), &options)
+            .runtime(root.clone())
             .expect("runtime")
             .is_reconciled()
     );
@@ -669,7 +650,7 @@ async fn a_read_retains_changes_discovered_and_indexed_during_reconciliation() {
         root: Some(root.clone()),
         ..Default::default()
     };
-    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     let before = runtime.search_freshness();
     let mut read = engine
         .context(lexical_search(&root, RefreshPolicy::Off))
@@ -709,7 +690,7 @@ async fn inspected_drift_is_evidence_but_pending_or_failed_counts_alone_are_not(
         .refresh_index(options.clone(), true)
         .await
         .expect("initial reconciliation");
-    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     let mut info = engine
         .info(InfoOptions {
             root: Some(root.clone()),
@@ -776,7 +757,7 @@ async fn inspected_drift_is_evidence_but_pending_or_failed_counts_alone_are_not(
 
 fn simulate_previous_scan_rules(runtime: &super::super::WorkspaceRuntime) {
     // Model a watcher still registered under the previous manifest's rules.
-    let previous_scan = super::super::ScanRulesUpdate {
+    let previous_scan = ScanRulesUpdate {
         include_hidden: Some(true),
         ..Default::default()
     }
@@ -881,7 +862,7 @@ async fn background_scan_repair_limits_remote_consent_to_one_job() {
         .await
         .expect("warm watcher");
     jobs.recv().await.expect("initial scan");
-    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     simulate_previous_scan_rules(&runtime);
     options.allow_remote = true;
     options
@@ -913,6 +894,8 @@ async fn background_scan_repair_limits_remote_consent_to_one_job() {
     executor.release.add_permits(1);
     assert!(!next.allow_remote);
     assert!(next.authorized_remote.is_empty());
+    assert!(next.configured_endpoints_only);
+    assert_eq!(next.expected_index_dir, first.expected_index_dir);
     manager.shutdown_all().await.expect("shutdown");
 }
 
@@ -991,7 +974,7 @@ async fn restarting_a_watcher_requires_a_new_reconciliation() {
         .refresh_index(options.clone(), true)
         .await
         .expect("initial refresh");
-    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     let before = runtime.search_freshness();
     assert!(before.watcher_reconciled_since(before, &root));
     manager.stop_watching(&root).await.expect("watcher stopped");
@@ -1105,7 +1088,7 @@ async fn failed_health_repairs_keep_cli_warnings_until_full_repair() {
         .refresh_index(options.clone(), true)
         .await
         .expect("initial reconciliation");
-    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     let mut info = inspected_info();
     info.status = Some(IndexStats {
         files_scanned: 10,
@@ -1182,11 +1165,11 @@ async fn watcher_updates_do_not_reuse_previous_ready_completion_counts() {
         ..Default::default()
     };
     manager
-        .refresh_index(options.clone(), true)
+        .refresh_index(options, true)
         .await
         .expect("initial reconciliation");
     jobs.recv().await.expect("initial job");
-    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     for path in ["added.rs", "modified.rs"] {
         let mut info = inspected_info();
         info.status = Some(IndexStats {
@@ -1250,20 +1233,12 @@ async fn partial_index_failure_is_not_cached_as_fresh_or_retried_forever() {
         root: Some(root.clone()),
         ..IndexOptions::default()
     };
-    let error = tokio::time::timeout(
-        Duration::from_secs(2),
-        manager.refresh_index(options.clone(), true),
-    )
-    .await
-    .expect("bounded failure")
-    .expect_err("not fresh");
+    let error = tokio::time::timeout(Duration::from_secs(2), manager.refresh_index(options, true))
+        .await
+        .expect("bounded failure")
+        .expect_err("not fresh");
     assert_eq!(error.code(), EngineError::STORAGE_FAILURE);
-    assert!(
-        !manager
-            .runtime(root, &options)
-            .expect("runtime")
-            .is_reconciled()
-    );
+    assert!(!manager.runtime(root).expect("runtime").is_reconciled());
     manager.shutdown_all().await.expect("shutdown");
 }
 
@@ -1392,12 +1367,7 @@ async fn rejected_watcher_batches_require_full_repair_after_queue_pressure_ends(
         WorkspaceChange::Upsert("lost.rs".into()),
     )
     .await;
-    assert!(
-        !manager
-            .runtime(root, &options)
-            .expect("runtime")
-            .is_reconciled()
-    );
+    assert!(!manager.runtime(root).expect("runtime").is_reconciled());
     executor.release.add_permits(1);
     manager
         .inner
@@ -1452,7 +1422,7 @@ async fn background_refresh_accounts_for_late_watcher_notifications() {
         })
         .await
         .expect("late notification");
-    let runtime = manager.runtime(root, &options).expect("runtime");
+    let runtime = manager.runtime(root).expect("runtime");
     manager
         .flush_watcher(&runtime)
         .await
@@ -1859,9 +1829,7 @@ async fn scan_repair_keeps_a_repeated_observation_during_registration() {
         factory.clone(),
         SchedulerConfig::default(),
     );
-    let runtime = manager
-        .runtime(root, &IndexOptions::default())
-        .expect("runtime");
+    let runtime = manager.runtime(root).expect("runtime");
     let register = |observed: WatchSelection| async {
         let (result, ()) = tokio::join!(manager.ensure_watching(Arc::clone(&runtime)), async {
             factory.registering.notified().await;
@@ -1871,7 +1839,7 @@ async fn scan_repair_keeps_a_repeated_observation_during_registration() {
         result.expect("register watcher");
     };
     let a = WatchSelection::default();
-    let hidden = super::super::ScanRulesUpdate {
+    let hidden = ScanRulesUpdate {
         include_hidden: Some(true),
         ..Default::default()
     }
@@ -1918,9 +1886,7 @@ async fn first_flush_failure_keeps_the_only_session_for_native_recovery() {
         Arc::new(BufferedWatcherFactory(initial.clone().into())),
         SchedulerConfig::default(),
     );
-    let runtime = manager
-        .runtime(root.clone(), &IndexOptions::default())
-        .expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     assert!(manager.ensure_watching(Arc::clone(&runtime)).await.is_err());
     runtime.settle_jobs(&manager.inner.scheduler, None).await;
     assert_eq!(initial.session.closes.load(Ordering::Acquire), 0);
@@ -1948,9 +1914,7 @@ async fn scan_repair_keeps_the_old_session_when_the_first_flush_fails() {
         factory.clone(),
         SchedulerConfig::default(),
     );
-    let runtime = manager
-        .runtime(root.clone(), &IndexOptions::default())
-        .expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     manager
         .ensure_watching(Arc::clone(&runtime))
         .await
@@ -2099,7 +2063,7 @@ async fn waited_rebuild_drains_buffered_workspace_changes_before_returning() {
         rebuild: true,
         ..IndexOptions::default()
     };
-    let runtime = manager.runtime(root.clone(), &options).expect("runtime");
+    let runtime = manager.runtime(root.clone()).expect("runtime");
     manager
         .ensure_watching(Arc::clone(&runtime))
         .await

@@ -524,7 +524,9 @@ pub(crate) fn scan_call_edges(
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
-    if !context.is_collecting() {
+    // Ruby calls store the method separately. The generic fallback would
+    // report the receiver of queue.push(job) as a call to queue.
+    if !context.is_collecting() || format == FileFormat::Ruby {
         return;
     }
     visit_for_calls(entity_node, owner_index, source, format, context, boundary);

@@ -116,6 +116,8 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
     assert!(help.contains("-0/--null"));
     assert!(help.contains("zg --rg --help"));
     assert!(help.contains("--sort path"));
+    assert!(help.contains("Recursive discovery skips workspace storage"));
+    assert!(help.contains("Ripgrep treats .git as hidden"));
     assert!(help.contains("default: short"));
     assert!(help.contains("--export-media <dir>"));
     assert!(help.contains("Word previews omit media details and handles"));

@@ -224,6 +224,7 @@ pub enum Language {
     Kotlin,
     Php,
     Python,
+    Ruby,
     Rust,
     TypeScript,
 }
@@ -241,6 +242,7 @@ impl Language {
             Self::Kotlin => "kotlin",
             Self::Php => "php",
             Self::Python => "python",
+            Self::Ruby => "ruby",
             Self::Rust => "rust",
             Self::TypeScript => "typescript",
         }

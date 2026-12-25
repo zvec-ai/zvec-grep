@@ -355,6 +355,7 @@ fn grammar(format: FileFormat, jsx: bool) -> Option<Language> {
         FileFormat::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         FileFormat::Php => tree_sitter_php::LANGUAGE_PHP.into(),
         FileFormat::Python => tree_sitter_python::LANGUAGE.into(),
+        FileFormat::Ruby => tree_sitter_ruby::LANGUAGE.into(),
         FileFormat::Rust => tree_sitter_rust::LANGUAGE.into(),
         FileFormat::TypeScript if !jsx => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         FileFormat::TypeScript => tree_sitter_typescript::LANGUAGE_TSX.into(),
@@ -1001,7 +1002,11 @@ fn walk_code_node_inner<'tree>(
         let scope_entity_index = scope_entity_index.flatten();
         if is_scope {
             let name = adapter.extract_name(child, source);
-            let mut child_breadcrumb = breadcrumb.to_vec();
+            let mut child_breadcrumb = if format == FileFormat::Ruby {
+                adapter.scope_breadcrumb(child, source, &breadcrumb)
+            } else {
+                breadcrumb.to_vec()
+            };
             // Static initializers own their direct calls; nested functions
             // retain the class-qualified names used by call hierarchy clients.
             if let Some(name) = name
@@ -1155,7 +1160,7 @@ fn append_entity(
     });
 }
 
-// PHP, Kotlin and C# retain all code outside declarations. JS/TS also needs the bodies of
+// PHP, Kotlin, Ruby and C# retain all code outside declarations. JS/TS also needs the bodies of
 // callbacks with no symbol owner: excluding their local variables must not
 // remove their contents from retrieval. C/C++ keeps the text no entity bounded
 // — a file whose only entity owns a call still has to answer for the constants,
@@ -1178,6 +1183,7 @@ fn append_code_gaps(
                 | FileFormat::JavaScript
                 | FileFormat::Kotlin
                 | FileFormat::Php
+                | FileFormat::Ruby
                 | FileFormat::TypeScript
         )
     {
@@ -1224,7 +1230,7 @@ fn append_code_gaps(
 
     // A JS/TS gap is a statement of a body no entity owns; only callbacks
     // carry contents worth searching, and indexing the rest would duplicate
-    // the statements between declarations. C/C++, C#, Kotlin and PHP gaps are the whole
+    // the statements between declarations. C/C++, C#, Kotlin, Ruby and PHP gaps are the whole
     // uncovered text, so they are taken as they are.
     if matches!(format, FileFormat::JavaScript | FileFormat::TypeScript) {
         let mut callbacks = Vec::new();
@@ -1249,7 +1255,7 @@ fn append_code_gaps(
     for (start, end) in gaps {
         let gap = &source.text[start..end];
         let text = gap.trim();
-        if !has_searchable_text(text) {
+        if !has_searchable_text(text, format) {
             continue;
         }
         let text_start = start + (gap.len() - gap.trim_start().len());
@@ -1286,7 +1292,11 @@ fn collect_uncovered_callbacks(
 
 // Bare open or close tags and separators left between split elements, such
 // as a lone `;`, carry nothing worth searching.
-fn has_searchable_text(text: &str) -> bool {
+fn has_searchable_text(text: &str, format: FileFormat) -> bool {
+    // Ruby expressions like $! and $/ contain no letters or digits.
+    if format == FileFormat::Ruby {
+        return text.chars().any(|ch| !ch.is_whitespace() && ch != ';');
+    }
     text.replace("<?php", "")
         .replace("<?=", "")
         .replace("<?", "")

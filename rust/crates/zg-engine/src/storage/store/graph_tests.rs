@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::model::{EmbeddingMetric, ModelInfo};
+use crate::domain::resolution::ResolutionSnapshot;
 use crate::domain::{
     Content, ContentKind, EntityFragment, EntityId, FileSnapshot, FragmentId, Range, SourcePath,
 };

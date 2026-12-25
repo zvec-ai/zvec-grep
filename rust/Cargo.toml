@@ -25,7 +25,7 @@ publish = false
 
 [workspace.dependencies]
 # Use the same ripgrep core for the process CLI and structured searches.
-ripgrep = { git = "https://github.com/zvec-ai/ripgrep.git", rev = "d4036f6bc1a8eb72c86f138aca0d0e781b03b8be", features = ["pcre2"] }
+ripgrep = { git = "https://github.com/zvec-ai/ripgrep.git", rev = "933f73f0d4426b9422784cab550f11e561452680", features = ["pcre2"] }
 # Use the exact unmodified upstream revision validated by the PDF PoC.
 liteparse = { git = "https://github.com/run-llama/liteparse.git", rev = "89735b9fe99dfa493008a21706b48e3309792da8", default-features = false }
 liteparse-pdfium = { git = "https://github.com/run-llama/liteparse.git", rev = "89735b9fe99dfa493008a21706b48e3309792da8" }
@@ -81,6 +81,7 @@ tree-sitter-javascript = "0.25.0"
 # tree-sitter-grammars/tree-sitter-kotlin#11 ships in a release.
 tree-sitter-kotlin-ng = { git = "https://github.com/tree-sitter-grammars/tree-sitter-kotlin.git", rev = "dbefdc7727b0fa8981749d519e725f7033f2d4c9" }
 tree-sitter-python = "0.25.0"
+tree-sitter-ruby = "0.23.1"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
 uuid = { version = "1.18.1", features = ["serde", "v4"] }

@@ -7,6 +7,7 @@ mod graph;
 mod index;
 mod metadata;
 pub(crate) mod model;
+pub(crate) mod resolution;
 mod source;
 mod workspace;
 
