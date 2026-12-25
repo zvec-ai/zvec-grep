@@ -1,7 +1,7 @@
 //! Resident workspace runtimes and native watcher orchestration.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -11,7 +11,7 @@ use std::{
 
 use thiserror::Error;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -35,8 +35,8 @@ use zg_host_native::{
 };
 
 use crate::job_scheduler::{
-    IndexExecutor, IndexJobScheduler, IndexJobSnapshot, JobReason, JobState, SchedulerConfig,
-    SchedulerError, SchedulerSnapshot, has_selection_update,
+    IndexExecutor, IndexJobScheduler, IndexJobSnapshot, JobReason, JobState, JobWaitHandle,
+    SchedulerConfig, SchedulerError, SchedulerSnapshot,
 };
 mod lifecycle;
 use lifecycle::{RuntimeActivity, RuntimeLifecycle};
@@ -69,6 +69,8 @@ struct WorkspaceRuntime {
     canonical_root: PathBuf,
     index_dir: PathBuf,
     pending_watcher_configuration: Mutex<Option<uuid::Uuid>>,
+    activations: Mutex<ActivationCoordinator>,
+    activation_retry_scheduled: AtomicBool,
     index_status: Mutex<CachedIndexStatus>,
     status_inspection: tokio::sync::Mutex<()>,
     watcher: tokio::sync::Mutex<Option<WatcherHandle>>,
@@ -77,6 +79,108 @@ struct WorkspaceRuntime {
     indexed_revision: AtomicU64,
     freshness: Mutex<Freshness>,
     refresh: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    on_root_idle_pending: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    on_settle_jobs_pending: Arc<tokio::sync::Notify>,
+}
+
+struct PendingActivation {
+    job_id: uuid::Uuid,
+    revision: u64,
+    reconfigure: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JobActivationStatus {
+    Pending,
+    Enqueued(u64),
+    Skipped,
+}
+
+enum ActivationWait {
+    Ready(JobActivationStatus),
+    Pending(watch::Receiver<JobActivationStatus>),
+}
+
+enum ActivationWork {
+    Manual(PendingActivation, u64),
+    EnsureWatching,
+}
+
+const MAX_ACTIVATION_HISTORY: usize = 256;
+
+/// Coalesces per-job completion continuations and per-root watcher activations
+/// so shared jobs share one activation result and repeated retries or watcher
+/// batches never pile up unbounded background tasks or `RuntimeActivity` guards.
+struct ActivationCoordinator {
+    pending_jobs: HashMap<uuid::Uuid, watch::Receiver<JobActivationStatus>>,
+    finished_jobs: HashMap<uuid::Uuid, JobActivationStatus>,
+    finished_order: VecDeque<uuid::Uuid>,
+    watch_jobs: HashMap<uuid::Uuid, bool>,
+    pending: Option<PendingActivation>,
+    pending_ensure: bool,
+    runner_active: bool,
+    next_seq: u64,
+    completed_tx: watch::Sender<u64>,
+}
+
+impl Default for ActivationCoordinator {
+    fn default() -> Self {
+        let (completed_tx, _) = watch::channel(0);
+        Self {
+            pending_jobs: HashMap::new(),
+            finished_jobs: HashMap::new(),
+            finished_order: VecDeque::new(),
+            watch_jobs: HashMap::new(),
+            pending: None,
+            pending_ensure: false,
+            runner_active: false,
+            next_seq: 0,
+            completed_tx,
+        }
+    }
+}
+
+impl ActivationCoordinator {
+    fn finish_job(&mut self, job_id: uuid::Uuid, status: JobActivationStatus) {
+        self.pending_jobs.remove(&job_id);
+        self.finished_jobs.insert(job_id, status);
+        self.finished_order.push_back(job_id);
+        while self.finished_order.len() > MAX_ACTIVATION_HISTORY {
+            if let Some(oldest) = self.finished_order.pop_front() {
+                self.finished_jobs.remove(&oldest);
+            }
+        }
+    }
+}
+
+struct ExclusiveCancelGuard {
+    scheduler: IndexJobScheduler,
+    job_id: uuid::Uuid,
+    armed: bool,
+}
+
+impl ExclusiveCancelGuard {
+    fn new(scheduler: IndexJobScheduler, job_id: uuid::Uuid) -> Self {
+        Self {
+            scheduler,
+            job_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ExclusiveCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.scheduler.cancel_exclusive(self.job_id);
+        }
+    }
 }
 
 /// The epoch prevents a scan started before a mutation from restoring an invalidated snapshot.
@@ -238,6 +342,9 @@ impl WorkspaceRuntimeError {
             Self::Scheduler(SchedulerError::QueueFull) => {
                 EngineError::resource_busy("daemon index queue is full")
             }
+            Self::Scheduler(SchedulerError::Cancelled) => {
+                EngineError::cancelled("index request was cancelled")
+            }
             Self::Scheduler(SchedulerError::UnknownJob(id)) => {
                 EngineError::internal(format!("daemon index job {id} disappeared"))
             }
@@ -393,38 +500,30 @@ impl WorkspaceRuntimeManager {
             // A submitted background job outlives the request that created it.
             options.signal = None;
         }
+        let signal = wait.then(|| options.signal.clone()).flatten();
         options = zg_engine::workspace_location::prepare_index_request(options).await?;
+        // Re-check cancellation after blocking preflight so a disconnected
+        // client never mutates runtime state or queued shared jobs.
+        if signal.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(WorkspaceRuntimeError::Engine(EngineError::cancelled(
+                "index request was cancelled",
+            )));
+        }
         let canonical_root = canonical_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
         let runtime =
             self.runtime_with_storage(canonical_root, options.expected_index_dir.as_deref(), None)?;
-        let reconfigure = has_selection_update(&options);
-        runtime.require_reconciliation();
         let target_revision = runtime.dirty_revision.load(Ordering::Acquire);
         let submitted =
             runtime.submit_tracked(&self.inner.scheduler, options, JobReason::Manual)?;
-        {
-            let manager = self.clone();
-            let job_id = submitted.job.id;
-            let activity = runtime.continuation();
-            tokio::spawn(async move {
-                let Ok(completed) = manager.inner.scheduler.wait(job_id).await else {
-                    activity.forget_job_proof(job_id);
-                    return;
-                };
-                activity.complete_job(&completed);
-                if completed.job.state == JobState::Succeeded {
-                    let _ = manager
-                        .on_index_succeeded(
-                            Arc::clone(&activity),
-                            completed.job.id,
-                            target_revision,
-                            reconfigure,
-                        )
-                        .await;
-                }
-            });
-        }
+        let mut cancel_guard =
+            wait.then(|| ExclusiveCancelGuard::new(self.inner.scheduler.clone(), submitted.job.id));
+        let (activation_status_rx, activation_completed_rx) = self.schedule_job_activation(
+            &runtime,
+            submitted.handle.clone(),
+            submitted.job.id,
+            target_revision,
+        );
         if !wait {
             return Ok(RuntimeIndexSubmission {
                 job: submitted.job,
@@ -433,46 +532,258 @@ impl WorkspaceRuntimeManager {
             });
         }
 
-        let completed = self
-            .inner
-            .scheduler
-            .wait_with_progress(submitted.job.id, reporter)
-            .await?;
-        runtime.complete_job(&completed);
-        if completed.job.state == JobState::Succeeded
-            && let Err(error) = self
-                .on_index_succeeded(
-                    Arc::clone(&runtime),
-                    completed.job.id,
-                    target_revision,
-                    reconfigure,
-                )
-                .await
-        {
-            warn!(%error, root = %completed.job.canonical_root.display(), "index succeeded but watcher activation failed");
+        let completed = wait_for_index_signal(
+            signal.as_ref(),
+            submitted.handle.wait_with_progress(reporter),
+        )
+        .await?;
+        if let Some(guard) = &mut cancel_guard {
+            guard.disarm();
         }
+        runtime.complete_job(&completed);
         if completed.job.state == JobState::Succeeded {
-            // Policy installation acknowledges its reconciliation before returning.
-            // A caller waiting for indexing must not race that followup writer.
-            self.inner
-                .scheduler
-                .wait_for_root_idle(&runtime.canonical_root)
-                .await;
-            if let Err(error) = self.ensure_watching(Arc::clone(&runtime)).await {
-                warn!(%error, "index completed with pending watcher configuration");
-            } else if let Err(error) = self.flush_watcher(&runtime).await {
-                warn!(%error, "could not flush pending workspace changes after indexing");
-            }
-            // A filesystem event buffered during a rebuild can still be waiting for
-            // debounce after the manual writer exits. Apply the admitted watch jobs
-            // and their status invalidations before the next readiness inspection.
-            runtime.settle_jobs(&self.inner.scheduler, None).await;
+            wait_for_index_signal(
+                signal.as_ref(),
+                self.settle_succeeded_index(
+                    &runtime,
+                    activation_status_rx,
+                    activation_completed_rx,
+                ),
+            )
+            .await?;
         }
         Ok(RuntimeIndexSubmission {
             job: completed.job,
             reused: submitted.reused,
             result: completed.result,
         })
+    }
+
+    fn schedule_job_activation(
+        &self,
+        runtime: &RuntimeActivity,
+        handle: JobWaitHandle,
+        job_id: uuid::Uuid,
+        target_revision: u64,
+    ) -> (ActivationWait, watch::Receiver<u64>) {
+        let mut state = lock(&runtime.activations);
+        let completed_rx = state.completed_tx.subscribe();
+        if let Some(&status) = state.finished_jobs.get(&job_id) {
+            return (ActivationWait::Ready(status), completed_rx);
+        }
+        if let Some(existing) = state.pending_jobs.get(&job_id) {
+            return (ActivationWait::Pending(existing.clone()), completed_rx);
+        }
+        let (status_tx, status_rx) = watch::channel(JobActivationStatus::Pending);
+        state.pending_jobs.insert(job_id, status_rx.clone());
+        drop(state);
+
+        let manager = self.clone();
+        let activity = runtime.continuation();
+        let runtime_ref = Arc::clone(runtime);
+        tokio::spawn(async move {
+            let completed = handle.wait().await;
+            activity.complete_job(&completed);
+            let status = if completed.job.state == JobState::Succeeded {
+                let reconfigure = handle.reconfigure_watcher();
+                let target_seq = manager.enqueue_activation(
+                    &runtime_ref,
+                    PendingActivation {
+                        job_id: completed.job.id,
+                        revision: target_revision,
+                        reconfigure,
+                    },
+                );
+                JobActivationStatus::Enqueued(target_seq)
+            } else {
+                JobActivationStatus::Skipped
+            };
+            lock(&runtime_ref.activations).finish_job(job_id, status);
+            let _ = status_tx.send(status);
+            // Release this job's continuation activity once the single per-root
+            // activation runner owns the watcher activation, so repeated
+            // retries never accumulate active runtime guards.
+            drop(activity);
+        });
+        (ActivationWait::Pending(status_rx), completed_rx)
+    }
+
+    fn schedule_watch_completion(
+        &self,
+        activity: RuntimeActivity,
+        handle: JobWaitHandle,
+        job_id: uuid::Uuid,
+        ensure_on_success: bool,
+    ) {
+        let runtime_ref = Arc::clone(&activity);
+        {
+            let mut state = lock(&runtime_ref.activations);
+            if let Some(flag) = state.watch_jobs.get_mut(&job_id) {
+                *flag |= ensure_on_success;
+                return;
+            }
+            state.watch_jobs.insert(job_id, ensure_on_success);
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let completed = handle.wait().await;
+            activity.complete_job(&completed);
+            let should_ensure = lock(&runtime_ref.activations)
+                .watch_jobs
+                .remove(&job_id)
+                .unwrap_or(false);
+            if completed.job.state == JobState::Succeeded && should_ensure {
+                manager.enqueue_ensure_watching(&runtime_ref);
+            }
+            drop(activity);
+        });
+    }
+
+    fn enqueue_activation(
+        &self,
+        runtime: &Arc<WorkspaceRuntime>,
+        incoming: PendingActivation,
+    ) -> u64 {
+        let mut state = lock(&runtime.activations);
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let target_seq = state.next_seq;
+        match &mut state.pending {
+            Some(existing) => {
+                existing.job_id = incoming.job_id;
+                existing.revision = existing.revision.max(incoming.revision);
+                existing.reconfigure |= incoming.reconfigure;
+            }
+            None => state.pending = Some(incoming),
+        }
+        let should_spawn = !state.runner_active;
+        if should_spawn {
+            state.runner_active = true;
+        }
+        drop(state);
+        if should_spawn {
+            self.spawn_activation_runner(runtime);
+        }
+        target_seq
+    }
+
+    fn enqueue_ensure_watching(&self, runtime: &Arc<WorkspaceRuntime>) {
+        let mut state = lock(&runtime.activations);
+        state.pending_ensure = true;
+        let should_spawn = !state.runner_active;
+        if should_spawn {
+            state.runner_active = true;
+        }
+        drop(state);
+        if should_spawn {
+            self.spawn_activation_runner(runtime);
+        }
+    }
+
+    fn spawn_activation_runner(&self, runtime: &Arc<WorkspaceRuntime>) {
+        if let Some(runner_activity) = RuntimeActivity::begin(runtime, false) {
+            let manager = self.clone();
+            tokio::spawn(async move {
+                manager.run_activation_loop(runner_activity).await;
+            });
+        } else {
+            let mut state = lock(&runtime.activations);
+            state.runner_active = false;
+            state.pending = None;
+            state.pending_ensure = false;
+            state.completed_tx.send_replace(state.next_seq);
+        }
+    }
+
+    async fn run_activation_loop(&self, runtime: RuntimeActivity) {
+        loop {
+            let work = {
+                let mut state = lock(&runtime.activations);
+                if let Some(next) = state.pending.take() {
+                    // Full activation supersedes a standalone ensure_watching request.
+                    state.pending_ensure = false;
+                    ActivationWork::Manual(next, state.next_seq)
+                } else if std::mem::take(&mut state.pending_ensure) {
+                    ActivationWork::EnsureWatching
+                } else {
+                    state.runner_active = false;
+                    return;
+                }
+            };
+            match work {
+                ActivationWork::Manual(batch, batch_seq) => {
+                    if let Err(error) = self
+                        .on_index_succeeded(
+                            Arc::clone(&runtime),
+                            batch.job_id,
+                            batch.revision,
+                            batch.reconfigure,
+                        )
+                        .await
+                    {
+                        warn!(%error, root = %runtime.canonical_root.display(), "index succeeded but watcher activation failed");
+                    }
+                    let state = lock(&runtime.activations);
+                    state.completed_tx.send_replace(batch_seq);
+                }
+                ActivationWork::EnsureWatching => {
+                    if let Err(error) = self.ensure_watching(Arc::clone(&runtime)).await {
+                        warn!(%error, root = %runtime.canonical_root.display(), "watch successor could not activate pending configuration");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn settle_succeeded_index(
+        &self,
+        runtime: &RuntimeActivity,
+        activation_wait: ActivationWait,
+        mut completed_rx: watch::Receiver<u64>,
+    ) {
+        // Wait for the coalesced watcher activation without duplicating
+        // `on_index_succeeded` or aborting it mid-install.
+        let target_seq = match activation_wait {
+            ActivationWait::Ready(JobActivationStatus::Enqueued(seq)) => Some(seq),
+            ActivationWait::Ready(JobActivationStatus::Pending | JobActivationStatus::Skipped) => {
+                None
+            }
+            ActivationWait::Pending(mut status_rx) => loop {
+                let status = *status_rx.borrow_and_update();
+                match status {
+                    JobActivationStatus::Pending => {
+                        if status_rx.changed().await.is_err() {
+                            break None;
+                        }
+                    }
+                    JobActivationStatus::Enqueued(seq) => break Some(seq),
+                    JobActivationStatus::Skipped => break None,
+                }
+            },
+        };
+        if let Some(target_seq) = target_seq {
+            wait_for_activation_seq(&mut completed_rx, target_seq).await;
+        }
+        // Policy installation acknowledges its reconciliation before returning.
+        // A caller waiting for indexing must not race that followup writer.
+        let wait_idle = self
+            .inner
+            .scheduler
+            .wait_for_root_idle(&runtime.canonical_root);
+        #[cfg(test)]
+        let wait_idle = notify_on_pending(wait_idle, &runtime.on_root_idle_pending);
+        wait_idle.await;
+        if let Err(error) = self.ensure_watching(Arc::clone(runtime)).await {
+            warn!(%error, "index completed with pending watcher configuration");
+        } else if let Err(error) = self.flush_watcher(runtime).await {
+            warn!(%error, "could not flush pending workspace changes after indexing");
+        }
+        // A filesystem event buffered during a rebuild can still be waiting for
+        // debounce after the manual writer exits. Apply the admitted watch jobs
+        // and their status invalidations before the next readiness inspection.
+        let settle = runtime.settle_jobs(&self.inner.scheduler, None);
+        #[cfg(test)]
+        let settle = notify_on_pending(settle, &runtime.on_settle_jobs_pending);
+        settle.await;
     }
 
     /// Returns whether refresh work was scheduled or is already in flight.
@@ -600,33 +911,17 @@ impl WorkspaceRuntimeManager {
                 *options = runtime.watch_options();
             }
             scheduled = true;
-            {
-                let manager = self.clone();
-                let runtime = runtime.continuation();
-                let job_id = submitted.job.id;
-                tokio::spawn(async move {
-                    let Ok(completed) = manager.inner.scheduler.wait(job_id).await else {
-                        runtime.forget_job_proof(job_id);
-                        return;
-                    };
-                    runtime.complete_job(&completed);
-                    if completed.job.state == JobState::Succeeded
-                        && let Err(error) = manager.ensure_watching(Arc::clone(&runtime)).await
-                    {
-                        warn!(%error, "search refresh watcher activation failed");
-                    }
-                });
-            }
+            self.schedule_watch_completion(
+                runtime.continuation(),
+                submitted.handle.clone(),
+                submitted.job.id,
+                true,
+            );
             if !wait {
                 return Ok(true);
             }
             drop(refresh);
-            let completed = self
-                .inner
-                .scheduler
-                .wait_with_progress(submitted.job.id, reporter.clone())
-                .await
-                .map_err(|error| WorkspaceRuntimeError::from(error).into_engine_error())?;
+            let completed = submitted.handle.wait_with_progress(reporter.clone()).await;
             runtime.complete_job(&completed);
             ensure_refresh_succeeded(&completed.job)?;
             if completed
@@ -649,12 +944,23 @@ impl WorkspaceRuntimeManager {
                 "workspace watcher is not active",
             ));
         };
-        handle
-            .session
-            .flush_pending()
-            .await
-            .map_err(map_host_error)?;
-        wait_for_pending_batches(&handle.barrier).await
+        // Abort flush promptly when the watcher session is being closed so
+        // `close_watcher` can acquire the watcher mutex and call `session.close()`
+        // without deadlocking against a blocked background refresh.
+        tokio::select! {
+            biased;
+            () = handle.cancellation.cancelled() => {
+                Err(EngineError::cancelled("workspace watcher closed during flush"))
+            }
+            result = async {
+                handle
+                    .session
+                    .flush_pending()
+                    .await
+                    .map_err(map_host_error)?;
+                wait_for_pending_batches(&handle.barrier).await
+            } => result,
+        }
     }
 
     /// Explicit inspection always reads disk. The runtime keeps the observation for cheap
@@ -859,6 +1165,8 @@ impl WorkspaceRuntimeManager {
                 canonical_root,
                 index_dir: storage,
                 pending_watcher_configuration: Mutex::new(None),
+                activations: Mutex::new(ActivationCoordinator::default()),
+                activation_retry_scheduled: AtomicBool::new(false),
                 index_status: Mutex::new(CachedIndexStatus::default()),
                 status_inspection: tokio::sync::Mutex::new(()),
                 watcher: tokio::sync::Mutex::new(None),
@@ -867,6 +1175,10 @@ impl WorkspaceRuntimeManager {
                 indexed_revision: AtomicU64::new(0),
                 freshness: Mutex::new(Freshness::default()),
                 refresh: tokio::sync::Mutex::new(()),
+                #[cfg(test)]
+                on_root_idle_pending: Arc::new(tokio::sync::Notify::new()),
+                #[cfg(test)]
+                on_settle_jobs_pending: Arc::new(tokio::sync::Notify::new()),
             })
         });
         let activity = RuntimeActivity::begin(runtime, true)
@@ -1060,17 +1372,28 @@ impl WorkspaceRuntimeManager {
         let result = self
             .configure_watcher(Arc::clone(&runtime), reconfigure.then_some(job_id))
             .await;
-        if result.is_err() {
+        if result.is_err()
+            && !self.inner.closed.load(Ordering::Acquire)
+            && !runtime
+                .activation_retry_scheduled
+                .swap(true, Ordering::AcqRel)
+        {
             // A successor may already hold the workspace write lock. Keep the old
-            // session alive and retry the pending policy after the writer drains.
+            // session alive and retry the pending policy once after the writer drains.
             let manager = self.clone();
             tokio::spawn(async move {
-                manager
-                    .inner
-                    .scheduler
-                    .wait_for_root_idle(&runtime.canonical_root)
-                    .await;
-                if let Err(error) = manager.ensure_watching(Arc::clone(&runtime)).await {
+                let drained = tokio::select! {
+                    biased;
+                    () = manager.inner.shutdown.cancelled() => false,
+                    () = manager
+                        .inner
+                        .scheduler
+                        .wait_for_root_idle(&runtime.canonical_root) => true,
+                };
+                runtime
+                    .activation_retry_scheduled
+                    .store(false, Ordering::Release);
+                if drained && let Err(error) = manager.ensure_watching(Arc::clone(&runtime)).await {
                     warn!(%error, "pending watcher configuration could not be activated");
                 }
             });
@@ -1111,6 +1434,9 @@ impl WorkspaceRuntimeManager {
             return Ok(());
         }
         let cancellation = self.inner.shutdown.child_token();
+        // Dropping this future before installation must cancel in-flight watch
+        // initialization or replacement batches rather than leaking them.
+        let cancel_on_drop = cancellation.clone().drop_guard();
         let watch = self
             .inner
             .watcher_factory
@@ -1171,16 +1497,18 @@ impl WorkspaceRuntimeManager {
             session,
             task,
         });
+        // `WatcherHandle` now owns `cancellation` for the session's lifetime.
+        cancel_on_drop.disarm();
         if let Some(previous) = previous
             && let Err(error) = previous.close().await
         {
             warn!(%error, "previous watcher close failed during replacement");
         }
         // On first activation the native session is the only source of background
-        // recovery. Keep its retry loop running even if the first flush fails.
-        if !replacing
-            && let Err(error) = reconcile_watcher(handle.session.as_ref(), &handle.barrier).await
-        {
+        // recovery. Keep its retry loop running even if the first flush fails,
+        // but abort reconciliation on shutdown so `close_watcher` can acquire the
+        // watcher mutex and call `session.close()` without deadlocking.
+        if !replacing && let Err(error) = reconcile_initial_watcher(handle).await {
             lock(&runtime.freshness).watch = None;
             return Err(error);
         }
@@ -1406,6 +1734,25 @@ fn search_indexing_status(
     })
 }
 
+async fn wait_for_index_signal<T>(
+    signal: Option<&CancellationToken>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, WorkspaceRuntimeError> {
+    let cancelled = async {
+        match signal {
+            Some(signal) => signal.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => Err(WorkspaceRuntimeError::Engine(EngineError::cancelled(
+            "index request was cancelled",
+        ))),
+        result = work => Ok(result),
+    }
+}
+
 async fn wait_for_search_refresh<T>(
     request: &ContextOptions,
     work: impl std::future::Future<Output = Result<T, EngineError>>,
@@ -1453,6 +1800,44 @@ fn ensure_refresh_succeeded(job: &IndexJobSnapshot) -> Result<(), EngineError> {
 impl Drop for RuntimeManagerInner {
     fn drop(&mut self) {
         self.shutdown.cancel();
+    }
+}
+
+#[cfg(test)]
+async fn notify_on_pending<F: std::future::Future>(
+    future: F,
+    entered_pending: &tokio::sync::Notify,
+) -> F::Output {
+    let mut notified = false;
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+        std::task::Poll::Ready(output) => std::task::Poll::Ready(output),
+        std::task::Poll::Pending => {
+            if !notified {
+                notified = true;
+                entered_pending.notify_waiters();
+            }
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn wait_for_activation_seq(seq_rx: &mut watch::Receiver<u64>, target_seq: u64) {
+    while *seq_rx.borrow_and_update() < target_seq {
+        if seq_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn reconcile_initial_watcher(handle: &WatcherHandle) -> Result<(), WorkspaceRuntimeError> {
+    tokio::select! {
+        biased;
+        () = handle.cancellation.cancelled() => {
+            Err(EngineError::cancelled("workspace watcher closed during initial reconciliation").into())
+        }
+        result = reconcile_watcher(handle.session.as_ref(), &handle.barrier) => result,
     }
 }
 
@@ -1563,22 +1948,14 @@ async fn watch_loop(
             continue;
         };
         let manager = WorkspaceRuntimeManager { inner };
-        tokio::spawn(async move {
-            let runtime = activity;
-            let Ok(completed) = manager.inner.scheduler.wait(submitted.job.id).await else {
-                runtime.forget_job_proof(submitted.job.id);
-                return;
-            };
-            runtime.complete_job(&completed);
-            // Batches before the first barrier belong to registration itself.
-            // A failed flush can emit a rescan; it must not retry itself in a loop.
-            if completed.job.state != JobState::Succeeded || !initialized {
-                return;
-            }
-            if let Err(error) = manager.ensure_watching(Arc::clone(&runtime)).await {
-                warn!(%error, "watch successor could not activate pending configuration");
-            }
-        });
+        // Batches before the first barrier belong to registration itself.
+        // A failed flush can emit a rescan; it must not retry itself in a loop.
+        manager.schedule_watch_completion(
+            activity,
+            submitted.handle,
+            submitted.job.id,
+            initialized,
+        );
     }
 }
 
@@ -3079,6 +3456,1598 @@ mod tests {
             "live runtime must remain registered when resolve fails"
         );
         std::fs::rename(&offline, storage).expect("restore external storage");
+    }
+
+    struct BlockingWatchFactory {
+        started: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl WorkspaceWatcherFactoryPort for BlockingWatchFactory {
+        async fn watch(
+            &self,
+            _request: &WatchRequest,
+            control: &TaskControl,
+        ) -> Result<Arc<dyn WorkspaceWatchSessionPort>, HostError> {
+            self.started.notify_one();
+            control.cancellation.cancelled().await;
+            Err(HostError::cancelled("watch init cancelled"))
+        }
+    }
+
+    struct BlockingFlushWatcher {
+        flush_pending_started: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl WorkspaceWatchSessionPort for BlockingFlushWatcher {
+        async fn flush_pending(&self) -> Result<(), HostError> {
+            self.flush_pending_started.notify_one();
+            std::future::pending().await
+        }
+
+        async fn next_changes(
+            &self,
+            control: &TaskControl,
+        ) -> Result<WorkspaceChangeBatch, HostError> {
+            control.cancellation.cancelled().await;
+            Err(HostError::cancelled("stopped"))
+        }
+
+        async fn close(&self) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    struct BlockingFlushFactory(Arc<BlockingFlushWatcher>);
+
+    #[async_trait]
+    impl WorkspaceWatcherFactoryPort for BlockingFlushFactory {
+        async fn watch(
+            &self,
+            _request: &WatchRequest,
+            _control: &TaskControl,
+        ) -> Result<Arc<dyn WorkspaceWatchSessionPort>, HostError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_index_cancels_while_waiting_for_watcher_activation() {
+        let workspace = tempdir().expect("workspace");
+        let factory = Arc::new(BlockingWatchFactory {
+            started: tokio::sync::Notify::new(),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::new(RecordingExecutor::default()),
+            factory.clone(),
+            SchedulerConfig::default(),
+        );
+        let signal = tokio_util::sync::CancellationToken::new();
+        let request = tokio::spawn({
+            let manager = manager.clone();
+            let root = workspace.path().to_path_buf();
+            let signal = signal.clone();
+            async move {
+                manager
+                    .submit_index(
+                        IndexOptions {
+                            root: Some(root),
+                            signal: Some(signal),
+                            ..IndexOptions::default()
+                        },
+                        true,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), factory.started.notified())
+            .await
+            .expect("watcher activation started");
+        signal.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancelled submit_index returns promptly")
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(error.into_engine_error().code(), EngineError::CANCELLED);
+        tokio::time::timeout(Duration::from_secs(2), manager.shutdown_all())
+            .await
+            .expect("shutdown completes promptly")
+            .expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn submit_index_cancels_while_waiting_for_flush_watcher() {
+        let workspace = tempdir().expect("workspace");
+        let watcher = Arc::new(BlockingFlushWatcher {
+            flush_pending_started: tokio::sync::Notify::new(),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::new(RecordingExecutor::default()),
+            Arc::new(BlockingFlushFactory(Arc::clone(&watcher))),
+            SchedulerConfig::default(),
+        );
+        let signal = tokio_util::sync::CancellationToken::new();
+        let request = tokio::spawn({
+            let manager = manager.clone();
+            let root = workspace.path().to_path_buf();
+            let signal = signal.clone();
+            async move {
+                manager
+                    .submit_index(
+                        IndexOptions {
+                            root: Some(root),
+                            signal: Some(signal),
+                            ..IndexOptions::default()
+                        },
+                        true,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            watcher.flush_pending_started.notified(),
+        )
+        .await
+        .expect("flush_watcher started");
+        signal.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancelled flush_watcher returns promptly")
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(error.into_engine_error().code(), EngineError::CANCELLED);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn submit_index_cancels_while_waiting_on_shared_running_job() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let executor = Arc::new(GatedExecutor {
+            started,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let (_sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager =
+            WorkspaceRuntimeManager::new(executor.clone(), watchers, SchedulerConfig::default());
+
+        // Start a background job first; a foreground caller reusing it must cancel
+        // promptly without cancelling the shared background job's executor token.
+        let background = manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("background job");
+        let running_options = calls.recv().await.expect("background job running");
+        let job_token = running_options
+            .signal
+            .expect("executor must receive cancellation token");
+
+        let shared_signal = tokio_util::sync::CancellationToken::new();
+        let shared_waiter = tokio::spawn({
+            let manager = manager.clone();
+            let root = root.clone();
+            let signal = shared_signal.clone();
+            async move {
+                manager
+                    .submit_index(
+                        IndexOptions {
+                            root: Some(root),
+                            signal: Some(signal),
+                            ..IndexOptions::default()
+                        },
+                        true,
+                    )
+                    .await
+            }
+        });
+        // Wait deterministically until the foreground request actually joined
+        // the running job and marked it shared.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager.inner.scheduler.is_shared(background.job.id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("foreground joined running job");
+
+        shared_signal.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), shared_waiter)
+            .await
+            .expect("shared waiter cancels promptly")
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(error.into_engine_error().code(), EngineError::CANCELLED);
+        assert!(
+            !job_token.is_cancelled(),
+            "cancelling one shared waiter must not cancel the shared running job"
+        );
+        executor.release.add_permits(1);
+        let finished = manager
+            .inner
+            .scheduler
+            .wait(background.job.id)
+            .await
+            .expect("shared job still finishes");
+        assert_eq!(
+            finished.job.state,
+            crate::job_scheduler::JobState::Succeeded
+        );
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn submit_index_cancels_exclusive_running_job_synchronously() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let executor = Arc::new(GatedExecutor {
+            started,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let (_sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager =
+            WorkspaceRuntimeManager::new(executor.clone(), watchers, SchedulerConfig::default());
+
+        let signal = tokio_util::sync::CancellationToken::new();
+        let request = tokio::spawn({
+            let manager = manager.clone();
+            let root = root.clone();
+            let signal = signal.clone();
+            async move {
+                manager
+                    .submit_index(
+                        IndexOptions {
+                            root: Some(root),
+                            signal: Some(signal),
+                            ..IndexOptions::default()
+                        },
+                        true,
+                    )
+                    .await
+            }
+        });
+        let running = calls.recv().await.expect("exclusive job started");
+        let job_token = running.signal.expect("executor token");
+        signal.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("returns promptly")
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(error.into_engine_error().code(), EngineError::CANCELLED);
+        assert!(
+            job_token.is_cancelled(),
+            "exclusive running job token must be cancelled synchronously before returning"
+        );
+        executor.release.add_permits(1);
+        manager.inner.scheduler.wait_for_root_idle(&root).await;
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn submit_index_drop_cancels_exclusive_followup_and_blocks_shared_upgrade() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let executor = Arc::new(GatedExecutor {
+            started,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let (_sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager =
+            WorkspaceRuntimeManager::new(executor.clone(), watchers, SchedulerConfig::default());
+
+        let _blocker = manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("blocker");
+        let _ = calls.recv().await.expect("blocker started");
+
+        // Dropping the submit_index future (e.g. HTTP disconnect) cancels an
+        // exclusive queued job synchronously.
+        let drop_signal = tokio_util::sync::CancellationToken::new();
+        let mut dropped_future = Box::pin(manager.submit_index(
+            IndexOptions {
+                root: Some(root.clone()),
+                reset_paths: true,
+                signal: Some(drop_signal),
+                ..IndexOptions::default()
+            },
+            true,
+        ));
+        let _ = tokio::time::timeout(Duration::from_millis(30), &mut dropped_future).await;
+        assert_eq!(manager.snapshot().jobs.queued, 1);
+        drop(dropped_future);
+        assert_eq!(
+            manager.snapshot().jobs.queued,
+            0,
+            "dropping submit_index must synchronously cancel and remove exclusive queued followup"
+        );
+
+        // Even if a queued exclusive job's signal cancels before drop/forwarder,
+        // a concurrent submit must not upgrade it to shared or absorb its reset_paths.
+        let cancelled_signal = tokio_util::sync::CancellationToken::new();
+        let _submitted = manager
+            .inner
+            .scheduler
+            .submit(
+                root.clone(),
+                IndexOptions {
+                    root: Some(root.clone()),
+                    reset_paths: true,
+                    signal: Some(cancelled_signal.clone()),
+                    ..IndexOptions::default()
+                },
+                crate::job_scheduler::JobReason::Manual,
+            )
+            .expect("queued exclusive");
+        cancelled_signal.cancel();
+        let concurrent = manager
+            .inner
+            .scheduler
+            .submit(
+                root.clone(),
+                IndexOptions {
+                    root: Some(root),
+                    ..IndexOptions::default()
+                },
+                crate::job_scheduler::JobReason::Manual,
+            )
+            .expect("concurrent submit");
+        assert!(
+            !manager.inner.scheduler.is_shared(concurrent.job.id),
+            "concurrent submit must create a fresh job instead of upgrading cancelled exclusive job"
+        );
+        executor.release.add_permits(4);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn submit_index_cancels_while_waiting_for_root_idle() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let executor = Arc::new(GatedExecutor {
+            started,
+            release: tokio::sync::Semaphore::new(1),
+        });
+        let (sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager =
+            WorkspaceRuntimeManager::new(executor.clone(), watchers, SchedulerConfig::default());
+
+        // Seed the workspace runtime so the watcher is already active.
+        manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                true,
+            )
+            .await
+            .expect("seed index");
+        calls.recv().await.expect("seed job ran");
+        assert!(manager.runtime_snapshot(&root).watcher_active);
+
+        // Start a manual job, queue a watch followup behind it, let the manual
+        // job succeed, and wait deterministically until foreground enters
+        // `wait_for_root_idle` (`Poll::Pending`) before cancelling.
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+        let entered_root_idle = runtime.on_root_idle_pending.notified();
+        tokio::pin!(entered_root_idle);
+        entered_root_idle.as_mut().enable();
+
+        let settle_signal = tokio_util::sync::CancellationToken::new();
+        let foreground = tokio::spawn({
+            let manager = manager.clone();
+            let root = root.clone();
+            let signal = settle_signal.clone();
+            async move {
+                manager
+                    .submit_index(
+                        IndexOptions {
+                            root: Some(root),
+                            signal: Some(signal),
+                            ..IndexOptions::default()
+                        },
+                        true,
+                    )
+                    .await
+            }
+        });
+        calls.recv().await.expect("foreground job started");
+        sender
+            .send(WorkspaceChangeBatch {
+                changes: vec![WorkspaceChange::Upsert("changed.rs".into())],
+            })
+            .await
+            .expect("emit watch batch");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.snapshot().jobs.queued == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watch followup queued");
+        executor.release.add_permits(1);
+        calls.recv().await.expect("followup watch job started");
+        tokio::time::timeout(Duration::from_secs(2), entered_root_idle)
+            .await
+            .expect("foreground entered wait_for_root_idle pending state");
+        settle_signal.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), foreground)
+            .await
+            .expect("foreground cancels while waiting for root idle")
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(error.into_engine_error().code(), EngineError::CANCELLED);
+        executor.release.add_permits(1);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    struct FlushInjectingWatchSession {
+        receiver: tokio::sync::Mutex<mpsc::Receiver<WorkspaceChangeBatch>>,
+        inject: mpsc::Sender<WorkspaceChangeBatch>,
+        injected: AtomicBool,
+        flush_pending_called: Arc<tokio::sync::Notify>,
+        close: tokio_util::sync::CancellationToken,
+    }
+
+    #[async_trait]
+    impl WorkspaceWatchSessionPort for FlushInjectingWatchSession {
+        fn registration_intact(&self) -> bool {
+            true
+        }
+        async fn flush(&self) -> Result<(), HostError> {
+            Ok(())
+        }
+        async fn flush_pending(&self) -> Result<(), HostError> {
+            if !self.injected.swap(true, Ordering::AcqRel) {
+                let _ = self
+                    .inject
+                    .send(WorkspaceChangeBatch {
+                        changes: vec![WorkspaceChange::Upsert("buffered.rs".into())],
+                    })
+                    .await;
+                self.flush_pending_called.notify_one();
+            }
+            Ok(())
+        }
+        async fn next_changes(
+            &self,
+            control: &TaskControl,
+        ) -> Result<WorkspaceChangeBatch, HostError> {
+            let mut receiver = self.receiver.lock().await;
+            tokio::select! {
+                () = self.close.cancelled() => Err(HostError::resource_closed("closed")),
+                () = control.cancellation.cancelled() => Err(HostError::cancelled("cancelled")),
+                batch = receiver.recv() => batch.ok_or_else(|| HostError::resource_closed("closed")),
+            }
+        }
+        async fn close(&self) -> Result<(), HostError> {
+            self.close.cancel();
+            Ok(())
+        }
+    }
+
+    struct FlushInjectingWatcherFactory {
+        session: Arc<FlushInjectingWatchSession>,
+    }
+
+    #[async_trait]
+    impl super::RuntimeWatcherFactory for FlushInjectingWatcherFactory {
+        async fn watch_root(
+            &self,
+            _root: &Path,
+            _control: &TaskControl,
+        ) -> Result<super::WorkspaceWatch, HostError> {
+            Ok(super::WorkspaceWatch {
+                session: Arc::clone(&self.session) as Arc<dyn WorkspaceWatchSessionPort>,
+                scan: ScanRules::default(),
+                images_enabled: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_index_cancels_while_waiting_in_settle_jobs() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (tx, rx) = mpsc::channel(4);
+        let flush_called = Arc::new(tokio::sync::Notify::new());
+        let session = Arc::new(FlushInjectingWatchSession {
+            receiver: tokio::sync::Mutex::new(rx),
+            inject: tx,
+            injected: AtomicBool::new(true),
+            flush_pending_called: Arc::clone(&flush_called),
+            close: tokio_util::sync::CancellationToken::new(),
+        });
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let executor = Arc::new(GatedExecutor {
+            started,
+            release: tokio::sync::Semaphore::new(1),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            executor.clone(),
+            Arc::new(FlushInjectingWatcherFactory {
+                session: Arc::clone(&session),
+            }),
+            SchedulerConfig::default(),
+        );
+
+        // Install active watcher via background job, then arm flush_pending
+        // injection and wait deterministically for `settle_jobs` Poll::Pending.
+        let bg = manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("bg seed");
+        calls.recv().await.expect("bg seed ran");
+        manager.inner.scheduler.wait(bg.job.id).await.expect("bg");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager.runtime_snapshot(&root).watcher_active {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watcher active");
+
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+        let entered_settle_jobs = runtime.on_settle_jobs_pending.notified();
+        tokio::pin!(entered_settle_jobs);
+        entered_settle_jobs.as_mut().enable();
+        session.injected.store(false, Ordering::Release);
+        executor.release.add_permits(1);
+        let signal = tokio_util::sync::CancellationToken::new();
+        let foreground = tokio::spawn({
+            let manager = manager.clone();
+            let opts = IndexOptions {
+                root: Some(root.clone()),
+                signal: Some(signal.clone()),
+                ..IndexOptions::default()
+            };
+            async move { manager.submit_index(opts, true).await }
+        });
+        calls.recv().await.expect("manual job started");
+        tokio::time::timeout(Duration::from_secs(2), flush_called.notified())
+            .await
+            .expect("flush_pending injected watch batch");
+        calls.recv().await.expect("injected watch job started");
+        tokio::time::timeout(Duration::from_secs(2), entered_settle_jobs)
+            .await
+            .expect("foreground entered settle_jobs pending state");
+        signal.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), foreground)
+            .await
+            .expect("cancels promptly inside settle_jobs")
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(error.into_engine_error().code(), EngineError::CANCELLED);
+
+        executor.release.add_permits(1);
+        manager.inner.scheduler.wait_for_root_idle(&root).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while runtime.pending_proofs() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("freshness proofs cleaned up");
+        let snapshot = manager.runtime_snapshot(&root);
+        assert_eq!(snapshot.indexed_revision, snapshot.dirty_revision);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    struct ReleasedBlockingWatchFactory {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        watch_calls: Arc<AtomicUsize>,
+        senders: Mutex<Vec<mpsc::Sender<WorkspaceChangeBatch>>>,
+    }
+
+    #[async_trait]
+    impl super::RuntimeWatcherFactory for ReleasedBlockingWatchFactory {
+        async fn watch_root(
+            &self,
+            _root: &Path,
+            control: &TaskControl,
+        ) -> Result<super::WorkspaceWatch, HostError> {
+            self.watch_calls.fetch_add(1, Ordering::AcqRel);
+            self.started.notify_waiters();
+            tokio::select! {
+                () = control.cancellation.cancelled() => return Err(HostError::cancelled("cancelled")),
+                () = self.release.notified() => {}
+            }
+            let (tx, rx) = mpsc::channel(4);
+            super::lock(&self.senders).push(tx);
+            Ok(super::WorkspaceWatch {
+                session: Arc::new(ManualWatchSession {
+                    receiver: Arc::new(tokio::sync::Mutex::new(rx)),
+                    closes: Arc::new(AtomicUsize::new(0)),
+                }),
+                scan: ScanRules::default(),
+                images_enabled: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_cancelled_retries_while_watch_root_blocks_coalesce_background_activation() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let watch_calls = Arc::new(AtomicUsize::new(0));
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::new(RecordingExecutor::default()),
+            Arc::new(ReleasedBlockingWatchFactory {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                watch_calls: Arc::clone(&watch_calls),
+                senders: Mutex::new(Vec::new()),
+            }),
+            SchedulerConfig::default(),
+        );
+
+        for iter in 0..5_u64 {
+            let signal = tokio_util::sync::CancellationToken::new();
+            let request = tokio::spawn({
+                let manager = manager.clone();
+                let root = root.clone();
+                let signal = signal.clone();
+                async move {
+                    manager
+                        .submit_index(
+                            IndexOptions {
+                                root: Some(root),
+                                signal: Some(signal),
+                                ..IndexOptions::default()
+                            },
+                            true,
+                        )
+                        .await
+                }
+            });
+            if iter == 0 {
+                tokio::time::timeout(Duration::from_secs(2), started.notified())
+                    .await
+                    .expect("watch_root started");
+            } else {
+                let runtime = super::lock(&manager.inner.runtimes)
+                    .get(&root)
+                    .cloned()
+                    .expect("runtime");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while super::lock(&runtime.activations).next_seq < iter + 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("retry coalesced into pending activation");
+            }
+            signal.cancel();
+            let error = tokio::time::timeout(Duration::from_secs(2), request)
+                .await
+                .expect("cancelled promptly")
+                .expect("join")
+                .expect_err("cancelled");
+            assert_eq!(error.into_engine_error().code(), EngineError::CANCELLED);
+        }
+
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !super::lock(&runtime.activations).pending_jobs.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all job continuations exited");
+        assert_eq!(watch_calls.load(Ordering::Acquire), 1);
+        assert!(
+            !runtime.can_relocate(),
+            "the single active runner holds runtime activity while watch_root blocks"
+        );
+
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !runtime.can_relocate() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("runtime activity released cleanly after coalesced activation finished");
+        assert_eq!(watch_calls.load(Ordering::Acquire), 1);
+        assert!(manager.runtime_snapshot(&root).watcher_active);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_does_not_deadlock_when_initial_reconcile_flush_blocks_until_close() {
+        struct FlushBlocksUntilCloseSession {
+            flush_started: Arc<tokio::sync::Notify>,
+            closed: Arc<tokio::sync::Notify>,
+            close: tokio_util::sync::CancellationToken,
+            close_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl WorkspaceWatchSessionPort for FlushBlocksUntilCloseSession {
+            fn registration_intact(&self) -> bool {
+                true
+            }
+            async fn flush(&self) -> Result<(), HostError> {
+                self.flush_started.notify_one();
+                // Mirrors native watcher flush waiting for batch drain or session.close().
+                self.closed.notified().await;
+                Err(HostError::resource_closed("closed"))
+            }
+            async fn next_changes(
+                &self,
+                control: &TaskControl,
+            ) -> Result<WorkspaceChangeBatch, HostError> {
+                tokio::select! {
+                    () = self.close.cancelled() => Err(HostError::resource_closed("closed")),
+                    () = control.cancellation.cancelled() => Err(HostError::cancelled("cancelled")),
+                }
+            }
+            async fn close(&self) -> Result<(), HostError> {
+                self.close_calls.fetch_add(1, Ordering::AcqRel);
+                self.close.cancel();
+                self.closed.notify_waiters();
+                Ok(())
+            }
+        }
+
+        struct Factory(Arc<FlushBlocksUntilCloseSession>);
+        #[async_trait]
+        impl super::RuntimeWatcherFactory for Factory {
+            async fn watch_root(
+                &self,
+                _root: &Path,
+                _control: &TaskControl,
+            ) -> Result<super::WorkspaceWatch, HostError> {
+                Ok(super::WorkspaceWatch {
+                    session: Arc::clone(&self.0) as Arc<dyn WorkspaceWatchSessionPort>,
+                    scan: ScanRules::default(),
+                    images_enabled: false,
+                })
+            }
+        }
+
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let flush_started = Arc::new(tokio::sync::Notify::new());
+        let close_calls = Arc::new(AtomicUsize::new(0));
+        let session = Arc::new(FlushBlocksUntilCloseSession {
+            flush_started: Arc::clone(&flush_started),
+            closed: Arc::new(tokio::sync::Notify::new()),
+            close: tokio_util::sync::CancellationToken::new(),
+            close_calls: Arc::clone(&close_calls),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::new(RecordingExecutor::default()),
+            Arc::new(Factory(session)),
+            SchedulerConfig::default(),
+        );
+        let _ = manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root),
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("submit");
+        tokio::time::timeout(Duration::from_secs(2), flush_started.notified())
+            .await
+            .expect("initial reconcile flush started");
+        tokio::time::timeout(Duration::from_secs(2), manager.shutdown_all())
+            .await
+            .expect("shutdown_all must not deadlock on initial reconcile flush")
+            .expect("shutdown ok");
+        assert_eq!(close_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_job_with_merged_reconfigure_waits_for_watcher_replacement() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let other = tempdir().expect("other");
+        let other_root = other.path().canonicalize().expect("other root");
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let executor = Arc::new(GatedExecutor {
+            started,
+            release: tokio::sync::Semaphore::new(1),
+        });
+        let (_sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            executor.clone(),
+            watchers.clone(),
+            SchedulerConfig {
+                concurrency: 1,
+                queue_capacity: 8,
+            },
+        );
+
+        // Seed active watcher, then occupy the single worker slot with another root.
+        let seed_opts = IndexOptions {
+            root: Some(root.clone()),
+            ..IndexOptions::default()
+        };
+        manager
+            .submit_index(seed_opts.clone(), true)
+            .await
+            .expect("seed");
+        calls.recv().await.expect("seed ran");
+        assert_eq!(super::lock(&watchers.watches).len(), 1);
+        manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(other_root),
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("blocker");
+        calls.recv().await.expect("blocker running");
+
+        let req_a = tokio::spawn({
+            let manager = manager.clone();
+            let opts = seed_opts.clone();
+            async move { manager.submit_index(opts, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.snapshot().jobs.queued == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("A queued");
+
+        // B merges a scan selection update into A's queued job.
+        let req_b = tokio::spawn({
+            let manager = manager.clone();
+            let mut opts = seed_opts;
+            opts.scan.include_hidden = Some(true);
+            async move { manager.submit_index(opts, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let job = manager.inner.scheduler.get_by_root(&root).expect("job");
+            while !manager.inner.scheduler.is_shared(job.id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("B merged into A");
+
+        executor.release.add_permits(4);
+        req_a.await.expect("join A").expect("A succeeded");
+        let root_watches = super::lock(&watchers.watches)
+            .iter()
+            .filter(|watch| watch.root.path == root)
+            .count();
+        assert_eq!(
+            root_watches, 2,
+            "shared job merged with reconfigure=true must replace watcher before caller A returns"
+        );
+        req_b.await.expect("join B").expect("B succeeded");
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn job_wait_handle_survives_finished_history_eviction() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (_sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::new(RecordingExecutor::default()),
+            watchers,
+            SchedulerConfig {
+                concurrency: 4,
+                queue_capacity: 64,
+            },
+        );
+        let submitted = manager
+            .inner
+            .scheduler
+            .submit(
+                root.clone(),
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                crate::job_scheduler::JobReason::Manual,
+            )
+            .expect("submit first job");
+        // Finish 270 unrelated jobs so the first job is evicted from the
+        // bounded 256-entry finished-job history map.
+        for index in 0..270 {
+            let other = root.join(format!("evict-{index}"));
+            let next = manager
+                .inner
+                .scheduler
+                .submit(
+                    other,
+                    IndexOptions::default(),
+                    crate::job_scheduler::JobReason::Manual,
+                )
+                .expect("eviction job");
+            next.handle.wait().await;
+        }
+        assert!(
+            manager
+                .inner
+                .scheduler
+                .wait(submitted.job.id)
+                .await
+                .is_err(),
+            "old job id should have been evicted from bounded history"
+        );
+        let completed = submitted.handle.wait().await;
+        assert_eq!(
+            completed.job.state,
+            crate::job_scheduler::JobState::Succeeded,
+            "JobWaitHandle must still return completion after history eviction"
+        );
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn cancelled_submit_does_not_mutate_queued_shared_job() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let other = tempdir().expect("other");
+        let other_root = other.path().canonicalize().expect("other root");
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let executor = Arc::new(GatedExecutor {
+            started,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let (_sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            executor.clone(),
+            watchers,
+            SchedulerConfig {
+                concurrency: 1,
+                queue_capacity: 8,
+            },
+        );
+        let plain = |dir: &Path| IndexOptions {
+            root: Some(dir.to_path_buf()),
+            ..IndexOptions::default()
+        };
+
+        // Block the single worker slot on `other_root`, then queue a plain job for `root`.
+        manager
+            .submit_index(plain(&other_root), false)
+            .await
+            .expect("blocker");
+        calls.recv().await.expect("blocker started");
+        let queued = manager
+            .submit_index(plain(&root), false)
+            .await
+            .expect("queued");
+        assert_eq!(manager.snapshot().jobs.queued, 1);
+
+        // Use the exact same storage target so the request would coalesce if not cancelled.
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+        let expected_index_dir = runtime.watch_options().expected_index_dir;
+        assert!(expected_index_dir.is_some());
+        let epoch_before = runtime.required_epoch();
+
+        let mergeable_opts = IndexOptions {
+            root: Some(root.clone()),
+            expected_index_dir,
+            rebuild: true,
+            scan: zg_engine::api::index::options::ScanRulesUpdate {
+                include_hidden: Some(true),
+                ..Default::default()
+            },
+            ..IndexOptions::default()
+        };
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let mut cancelled_opts = mergeable_opts.clone();
+        cancelled_opts.signal = Some(cancelled);
+        let err = runtime
+            .submit_tracked(
+                &manager.inner.scheduler,
+                cancelled_opts,
+                crate::job_scheduler::JobReason::Manual,
+            )
+            .expect_err("cancelled request must be rejected");
+        assert!(matches!(
+            err,
+            crate::job_scheduler::SchedulerError::Cancelled
+        ));
+        assert!(!manager.inner.scheduler.is_shared(queued.job.id));
+        assert_eq!(runtime.required_epoch(), epoch_before);
+
+        executor.release.add_permits(2);
+        let ran = calls.recv().await.expect("queued job ran");
+        assert!(!ran.rebuild && ran.scan.include_hidden.is_none());
+        manager.inner.scheduler.wait_for_root_idle(&root).await;
+
+        // Positive control: identical uncancelled options coalesce on the same storage target.
+        manager
+            .submit_index(plain(&other_root), false)
+            .await
+            .expect("blocker 2");
+        calls.recv().await.expect("blocker 2 started");
+        let queued2 = manager
+            .submit_index(plain(&root), false)
+            .await
+            .expect("queued 2");
+        let epoch_before_merge = runtime.required_epoch();
+        let merged = runtime
+            .submit_tracked(
+                &manager.inner.scheduler,
+                mergeable_opts,
+                crate::job_scheduler::JobReason::Manual,
+            )
+            .expect("uncancelled matching request coalesces");
+        assert!(merged.reused && merged.job.id == queued2.job.id);
+        assert!(manager.inner.scheduler.is_shared(queued2.job.id));
+        assert_eq!(runtime.required_epoch(), epoch_before_merge + 1);
+        executor.release.add_permits(2);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn late_activation_waiter_observes_completion_after_all_receivers_dropped() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (_sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::new(RecordingExecutor::default()),
+            watchers,
+            SchedulerConfig::default(),
+        );
+
+        // Background submit drops its `completed_rx` immediately, so activation
+        // finishes with zero active receivers on `completed_tx`.
+        let bg = manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("bg submit");
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager.runtime_snapshot(&root).watcher_active || !runtime.can_relocate() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background activation finished with no subscribers");
+
+        // A late foreground joiner subscribing after completion must observe the
+        // stored sequence number immediately via `send_replace` instead of hanging.
+        let activity = manager.runtime(root).expect("activity");
+        let handle = manager
+            .inner
+            .scheduler
+            .submit(
+                activity.canonical_root.clone(),
+                IndexOptions::default(),
+                crate::job_scheduler::JobReason::Manual,
+            )
+            .expect("dummy handle")
+            .handle;
+        let (wait, completed_rx) = manager.schedule_job_activation(&activity, handle, bg.job.id, 1);
+        assert!(matches!(
+            wait,
+            super::ActivationWait::Ready(super::JobActivationStatus::Enqueued(1))
+        ));
+        assert_eq!(*completed_rx.borrow(), 1);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.settle_succeeded_index(&activity, wait, completed_rx),
+        )
+        .await
+        .expect("late waiter returns promptly");
+        drop(activity);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn cancelled_followups_behind_long_running_job_stay_bounded_in_activation_history() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (started, mut calls) = mpsc::unbounded_channel();
+        let executor = Arc::new(GatedExecutor {
+            started,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let (_sender, receiver) = mpsc::channel(4);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager =
+            WorkspaceRuntimeManager::new(executor.clone(), watchers, SchedulerConfig::default());
+
+        // Long-running job stays Pending while 300 exclusive followups cancel.
+        let _long_job = manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("long running job");
+        calls.recv().await.expect("long job started");
+
+        for _ in 0..300 {
+            let signal = tokio_util::sync::CancellationToken::new();
+            let mut fut = Box::pin(manager.submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    reset_paths: true,
+                    signal: Some(signal),
+                    ..IndexOptions::default()
+                },
+                true,
+            ));
+            let _ = tokio::time::timeout(Duration::from_millis(5), &mut fut).await;
+            drop(fut);
+        }
+
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while super::lock(&runtime.activations).pending_jobs.len() > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled followups drained from pending_jobs");
+        {
+            let activations = super::lock(&runtime.activations);
+            assert_eq!(activations.pending_jobs.len(), 1);
+            assert!(
+                activations.finished_jobs.len() <= super::MAX_ACTIVATION_HISTORY,
+                "finished activation history must stay bounded at {}, got {}",
+                super::MAX_ACTIVATION_HISTORY,
+                activations.finished_jobs.len()
+            );
+            assert!(activations.finished_order.len() <= super::MAX_ACTIVATION_HISTORY);
+        }
+
+        executor.release.add_permits(2);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    struct FlushPendingBlocksUntilCloseSession {
+        flush_pending_started: Arc<tokio::sync::Notify>,
+        close: tokio_util::sync::CancellationToken,
+        close_calls: AtomicUsize,
+        flush_pending_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WorkspaceWatchSessionPort for FlushPendingBlocksUntilCloseSession {
+        fn registration_intact(&self) -> bool {
+            true
+        }
+        async fn flush(&self) -> Result<(), HostError> {
+            Ok(())
+        }
+        async fn flush_pending(&self) -> Result<(), HostError> {
+            self.flush_pending_calls.fetch_add(1, Ordering::AcqRel);
+            self.flush_pending_started.notify_one();
+            self.close.cancelled().await;
+            Err(HostError::resource_closed("closed"))
+        }
+        async fn next_changes(
+            &self,
+            control: &TaskControl,
+        ) -> Result<WorkspaceChangeBatch, HostError> {
+            tokio::select! {
+                () = self.close.cancelled() => Err(HostError::resource_closed("closed")),
+                () = control.cancellation.cancelled() => Err(HostError::cancelled("cancelled")),
+            }
+        }
+        async fn close(&self) -> Result<(), HostError> {
+            self.close_calls.fetch_add(1, Ordering::AcqRel);
+            self.close.cancel();
+            Ok(())
+        }
+    }
+
+    struct FlushPendingBlockingFactory {
+        flush_pending_started: Arc<tokio::sync::Notify>,
+        sessions: Mutex<Vec<Arc<FlushPendingBlocksUntilCloseSession>>>,
+    }
+
+    impl FlushPendingBlockingFactory {
+        fn new(flush_pending_started: Arc<tokio::sync::Notify>) -> Self {
+            Self {
+                flush_pending_started,
+                sessions: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sessions(&self) -> Vec<Arc<FlushPendingBlocksUntilCloseSession>> {
+            super::lock(&self.sessions).clone()
+        }
+    }
+
+    #[async_trait]
+    impl super::RuntimeWatcherFactory for FlushPendingBlockingFactory {
+        async fn watch_root(
+            &self,
+            _root: &Path,
+            _control: &TaskControl,
+        ) -> Result<super::WorkspaceWatch, HostError> {
+            let session = Arc::new(FlushPendingBlocksUntilCloseSession {
+                flush_pending_started: Arc::clone(&self.flush_pending_started),
+                close: tokio_util::sync::CancellationToken::new(),
+                close_calls: AtomicUsize::new(0),
+                flush_pending_calls: AtomicUsize::new(0),
+            });
+            super::lock(&self.sessions).push(Arc::clone(&session));
+            Ok(super::WorkspaceWatch {
+                session: session as Arc<dyn WorkspaceWatchSessionPort>,
+                scan: ScanRules::default(),
+                images_enabled: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_does_not_deadlock_when_background_flush_blocks_until_close() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let flush_pending_started = Arc::new(tokio::sync::Notify::new());
+        let factory = Arc::new(FlushPendingBlockingFactory::new(Arc::clone(
+            &flush_pending_started,
+        )));
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::new(RecordingExecutor::default()),
+            Arc::clone(&factory) as Arc<dyn super::RuntimeWatcherFactory>,
+            SchedulerConfig::default(),
+        );
+
+        // Install active watcher via background submit (`flush()` succeeds).
+        manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("seed submit");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager.runtime_snapshot(&root).watcher_active {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watcher active");
+
+        // Trigger BackgroundRepair (no request signal) which replaces the
+        // watcher (closing session #1) and then enters `flush_watcher` on
+        // session #2 while holding `runtime.watcher.lock()`.
+        manager
+            .refresh_index_for_scan(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                false,
+                Some(super::WatchSelection {
+                    scan: Arc::new(ScanRules::default()),
+                    images_enabled: true,
+                }),
+            )
+            .await
+            .expect("background repair scheduled");
+        tokio::time::timeout(Duration::from_secs(2), flush_pending_started.notified())
+            .await
+            .expect("background repair entered flush_pending");
+
+        let sessions = factory.sessions();
+        assert_eq!(
+            sessions.len(),
+            2,
+            "initial watch and replacement watch must create two distinct sessions"
+        );
+        let initial = &sessions[0];
+        let replacement = &sessions[1];
+        assert!(
+            !Arc::ptr_eq(initial, replacement),
+            "replacement watch must use a fresh session"
+        );
+        assert_eq!(
+            initial.close_calls.load(Ordering::Acquire),
+            1,
+            "watcher replacement must close session #1 once"
+        );
+        assert!(initial.close.is_cancelled());
+        assert_eq!(initial.flush_pending_calls.load(Ordering::Acquire), 0);
+        assert!(
+            !replacement.close.is_cancelled(),
+            "closing session #1 must not cancel session #2"
+        );
+        assert_eq!(
+            replacement.close_calls.load(Ordering::Acquire),
+            0,
+            "session #2 must remain open while blocked in flush_pending"
+        );
+        assert_eq!(replacement.flush_pending_calls.load(Ordering::Acquire), 1);
+
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+
+        tokio::time::timeout(Duration::from_secs(2), manager.shutdown_all())
+            .await
+            .expect("shutdown_all must not deadlock on background flush_pending")
+            .expect("shutdown ok");
+        assert_eq!(
+            initial.close_calls.load(Ordering::Acquire),
+            1,
+            "session #1 must still have been closed only once"
+        );
+        assert_eq!(
+            replacement.close_calls.load(Ordering::Acquire),
+            1,
+            "shutdown must close the replacement session that was blocked in flush_pending"
+        );
+        assert!(replacement.close.is_cancelled());
+        assert!(
+            runtime.watcher.try_lock().is_ok(),
+            "watcher mutex must be released cleanly after shutdown"
+        );
+    }
+
+    struct ReplaceBlockingWatchFactory {
+        calls: AtomicUsize,
+        first_receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<WorkspaceChangeBatch>>>,
+        replace_started: Arc<tokio::sync::Notify>,
+        replace_release: Arc<tokio::sync::Notify>,
+        senders: Mutex<Vec<mpsc::Sender<WorkspaceChangeBatch>>>,
+    }
+
+    #[async_trait]
+    impl super::RuntimeWatcherFactory for ReplaceBlockingWatchFactory {
+        async fn watch_root(
+            &self,
+            _root: &Path,
+            control: &TaskControl,
+        ) -> Result<super::WorkspaceWatch, HostError> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            if call == 0 {
+                return Ok(super::WorkspaceWatch {
+                    session: Arc::new(ManualWatchSession {
+                        receiver: Arc::clone(&self.first_receiver),
+                        closes: Arc::new(AtomicUsize::new(0)),
+                    }),
+                    scan: ScanRules::default(),
+                    images_enabled: false,
+                });
+            }
+            self.replace_started.notify_waiters();
+            tokio::select! {
+                () = control.cancellation.cancelled() => return Err(HostError::cancelled("cancelled")),
+                () = self.replace_release.notified() => {}
+            }
+            let (tx, rx) = mpsc::channel(4);
+            super::lock(&self.senders).push(tx);
+            Ok(super::WorkspaceWatch {
+                session: Arc::new(ManualWatchSession {
+                    receiver: Arc::new(tokio::sync::Mutex::new(rx)),
+                    closes: Arc::new(AtomicUsize::new(0)),
+                }),
+                scan: ScanRules::default(),
+                images_enabled: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn old_watcher_batches_during_blocked_replacement_do_not_accumulate_runtime_activity() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let (old_tx, old_rx) = mpsc::channel(64);
+        let replace_started = Arc::new(tokio::sync::Notify::new());
+        let replace_release = Arc::new(tokio::sync::Notify::new());
+        let factory = Arc::new(ReplaceBlockingWatchFactory {
+            calls: AtomicUsize::new(0),
+            first_receiver: Arc::new(tokio::sync::Mutex::new(old_rx)),
+            replace_started: Arc::clone(&replace_started),
+            replace_release: Arc::clone(&replace_release),
+            senders: Mutex::new(Vec::new()),
+        });
+        let executor = Arc::new(RecordingExecutor::default());
+        let manager =
+            WorkspaceRuntimeManager::new(executor.clone(), factory, SchedulerConfig::default());
+
+        // Seed initial active watcher.
+        manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    ..IndexOptions::default()
+                },
+                true,
+            )
+            .await
+            .expect("seed");
+        assert!(manager.runtime_snapshot(&root).watcher_active);
+
+        // Trigger watcher replacement that blocks inside `watch_root` while holding `watcher` mutex.
+        manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    scan: zg_engine::api::index::options::ScanRulesUpdate {
+                        include_hidden: Some(true),
+                        ..Default::default()
+                    },
+                    ..IndexOptions::default()
+                },
+                false,
+            )
+            .await
+            .expect("reconfigure");
+        tokio::time::timeout(Duration::from_secs(2), replace_started.notified())
+            .await
+            .expect("replacement watch_root blocked");
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+        let baseline_active = runtime.active_count();
+        let initial_calls = super::lock(&executor.calls).len();
+
+        // Send 30 batches from the still-running old watcher while replacement
+        // stays blocked, waiting for each batch to be observed, executed, and
+        // completed so all 30 actually run before checking `active_count`.
+        for index in 0..30 {
+            let rev_before = manager.runtime_snapshot(&root).dirty_revision;
+            let calls_before = super::lock(&executor.calls).len();
+            old_tx
+                .send(WorkspaceChangeBatch {
+                    changes: vec![WorkspaceChange::Upsert(
+                        format!("changed_{index}.rs").into(),
+                    )],
+                })
+                .await
+                .expect("send old watcher batch");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while manager.runtime_snapshot(&root).dirty_revision <= rev_before
+                    || super::lock(&executor.calls).len() <= calls_before
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("old watcher batch observed and executed");
+            manager.inner.scheduler.wait_for_root_idle(&root).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !super::lock(&runtime.activations).watch_jobs.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("watch job completion exited");
+        }
+        assert_eq!(
+            super::lock(&executor.calls).len(),
+            initial_calls + 30,
+            "all 30 old-watcher batches must execute while replacement stays blocked"
+        );
+
+        // Only the single per-root activation runner may hold runtime activity
+        // while `watch_root` blocks — never 30+ piled-up per-batch guards.
+        assert_eq!(
+            runtime.active_count(),
+            baseline_active,
+            "30 old-watcher batches must not accumulate runtime activity beyond the single blocked runner"
+        );
+
+        replace_release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !runtime.can_relocate() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("runtime activity released once replacement finishes");
+        assert_eq!(runtime.active_count(), 0);
+        manager.shutdown_all().await.expect("shutdown");
     }
 
     mod freshness;
