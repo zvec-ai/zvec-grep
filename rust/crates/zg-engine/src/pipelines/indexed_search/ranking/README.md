@@ -10,30 +10,37 @@ entities, including those below the cutoff and those without symbol metadata.
 The engine skips rule ranking when the visible results contain no code.
 
 The policy normalizes RRF by the maximum possible score for the enabled routes,
-adds bounded symbol/definition bonuses, and applies the minimum applicable path
-factor. Name evidence comes from entity metadata, not arbitrary mentions in
+adds bounded symbol/definition/path/lexical bonuses, and applies the minimum applicable path
+factor. Name and definition evidence comes from entity metadata, not arbitrary mentions in
 source text. Unknown metadata is neutral. Constants and aliases are not
 penalized for being short.
 
 Positive path affinity comes from the file stem and the two nearest directories,
 with a maximum bonus of 0.35. Each query term contributes once, with half credit
 for directory matches. Explicit file paths receive full affinity. Weak name-token
-coverage and path affinity share a lexical budget rather than adding both in full.
-Name-token bonuses also depend on distinct query-token coverage; incidental
-Value matches receive one quarter of the weak bonus, except explicit field or
-constant queries. Exact names retain their full bonus.
+coverage uses inflection-aware token matching and shares half its lexical budget
+with path affinity rather than subtracting it in full. Name-token bonuses also depend
+on distinct query-token coverage; incidental Value matches receive one quarter of
+the weak bonus, except explicit field or constant queries. On multi-term behavioral
+queries, Value symbols also receive a mild 0.85 prior. Exact names retain their full bonus.
+
+Pool-local lexical IDF coverage (up to 0.28) scores each candidate's path, metadata,
+and highest-ranked evidence fragment (bounded to 4 KiB) using discriminative pool-local
+IDF weights over informative query terms.
 
 Definition bonuses require an exact or qualified name match and an eligible
 symbol kind. High-confidence bare symbols receive 0.85; a single explicit
 identifier embedded in a longer query receives 0.40; multiple identifiers
 receive 0.10. Explicit symbol-kind requests must match the candidate kind.
 Usage queries disable definition bonuses. Queries asking for implementations
-do not boost the interface/trait declaration itself. Static name/definition/path
-bonuses are capped at 1.25 in the normalized RRF scale.
+do not boost the interface/trait declaration itself. Static name/definition/path/lexical
+bonuses are capped at 1.35 in the normalized RRF scale.
 
-Path roles use workspace-relative components and explicit filename patterns.
-Test/example/dependency intent and narrowly targeted include globs can waive a
-role penalty. A common dependency penalty is neutralized when all code candidates
+Path roles use workspace-relative components and explicit filename patterns
+(including Java/C#/Solidity test conventions such as `*Test`, `*Tests`, `Test*`,
+`*.t.sol`, `testcases/`, and `*.tests/`). Test files carry a 0.55 prior unless
+test intent (including integration tests) or narrowly targeted include globs waive it.
+A common dependency penalty is neutralized when all code candidates
 are dependency code. Neither `dist/` nor `.d.ts` alone implies generated code.
 
 Code selection is greedy. The default same-file divisor starts at 1, increases
@@ -87,12 +94,13 @@ When one slot remains, a method that adds new source takes precedence over
 another match for a method already shown.
 Each group's own results and stage trace still describe its original selection.
 
-Before selection, a file's representative definition can gain up to 0.15 from
-at most two additional definitions. Support must have name or path evidence,
-distinct scoped names and non-overlapping source ranges. Values and unknown
-ranges cannot supply support. The support term uses bounded base scores and
-the same path prior; it does not sum every fragment in a large file. It is an
-extra term after the static bonus cap.
+Before selection, up to three independent definitions in the same file can mutually
+support each other (up to 0.15 each). Support must have name, path, or lexical
+evidence, distinct scoped names, and non-overlapping source ranges. Values and
+unknown ranges cannot supply support. Compact containers (`<= 16 KiB`) whose
+multiple distinct matched child functions carry query evidence can receive bounded
+enclosing-child support (up to 0.15). Support terms are extra terms after the static
+bonus cap.
 
 For code hits, `score` is the rule selection score. In mixed results, use
 `rank` for order because code and non-code scores use different scales.
@@ -109,8 +117,9 @@ Serialized traces may omit `ranking`. Within a ranking trace, omitted
 
 The loader batches the whole candidate pool, including entity content, before
 ranking and selection. Monitor both `load_results` and `ranking` timings to
-account for candidate loading and scoring costs. Ranking uses stored metadata
-without scanning source files or widening recall.
+account for candidate loading and scoring costs. Ranking uses already-loaded
+entity metadata and bounded evidence fragments without reading source files
+from disk or widening recall.
 
 The tests exercise definition promotion before the result limit, symbol roles,
 path exceptions, deterministic ties, and dynamic file diversity. Validate

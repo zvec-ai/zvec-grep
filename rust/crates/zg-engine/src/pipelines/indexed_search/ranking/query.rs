@@ -107,6 +107,8 @@ impl QueryFeatures {
             tests: [
                 "unit test",
                 "unit tests",
+                "integration test",
+                "integration tests",
                 "test case",
                 "test cases",
                 "test file",
@@ -240,9 +242,16 @@ impl QueryFeatures {
         }
         if best.1 == 0.0 {
             let name_tokens = tokens(&name);
+            let matched_query_terms = |token: &str| {
+                informative(token)
+                    && self
+                        .query_tokens
+                        .iter()
+                        .any(|query_token| related(query_token, token))
+            };
             let matched = name_tokens
                 .iter()
-                .filter(|s| informative(s) && self.query_tokens.contains(*s))
+                .filter(|s| matched_query_terms(s))
                 .count();
             if matched > 0 {
                 // Bound conversion by the identifier token count rather than query length.
@@ -254,7 +263,7 @@ impl QueryFeatures {
                     let query_size = count_as_f64(self.query_tokens.len()).max(1.0);
                     let distinct = name_tokens
                         .iter()
-                        .filter(|s| informative(s) && self.query_tokens.contains(*s))
+                        .filter(|s| matched_query_terms(s))
                         .collect::<std::collections::HashSet<_>>()
                         .len();
                     let coverage = (count_as_f64(distinct) / query_size).min(1.0);
@@ -272,7 +281,12 @@ impl QueryFeatures {
                 best = ("scope", 0.03);
             }
         }
-        let definition = if self.usages || !matches!(best.0, "exact" | "qualified_exact") {
+        let definition = self.definition_bonus_for(best.0, code, policy);
+        (best.0, best.1, definition)
+    }
+
+    fn definition_bonus_for(&self, match_kind: &str, code: &CodeMetadata, policy: Policy) -> f64 {
+        let definition = if self.usages || !matches!(match_kind, "exact" | "qualified_exact") {
             0.0
         } else if let Some(requested) = self.requested_kind {
             if code.symbol_type == Some(requested) {
@@ -295,7 +309,7 @@ impl QueryFeatures {
         } else {
             0.0
         };
-        let definition = if policy.definition_intent && definition > 0.0 {
+        if policy.definition_intent && definition > 0.0 {
             if self.implementations && code.symbol_type == Some(SymbolType::Interface) {
                 0.0
             } else if self.pure_symbol {
@@ -307,8 +321,7 @@ impl QueryFeatures {
             }
         } else {
             definition
-        };
-        (best.0, best.1, definition)
+        }
     }
 
     pub(super) fn names_function_file_or_scope(
@@ -391,6 +404,202 @@ impl QueryFeatures {
             .sum::<f64>();
         sum / count_as_f64(query_tokens.len()).max(1.0)
     }
+
+    pub(super) fn prefers_behavioral_symbols(&self) -> bool {
+        !self.pure_symbol
+            && self.requested_kind != Some(SymbolType::Value)
+            && self.query_tokens.len() >= 3
+    }
+
+    /// Precomputed fast matcher for pool-local IDF coverage (at most 64 informative terms).
+    pub(super) fn lexical_matcher(&self) -> LexicalMatcher {
+        let mut terms = self
+            .query_tokens
+            .iter()
+            .filter(|word| !lexical_stopword(word))
+            .cloned()
+            .collect::<Vec<_>>();
+        terms.sort();
+        terms.truncate(64);
+        LexicalMatcher::new(terms)
+    }
+}
+
+/// First-byte-indexed matcher for fast, exact `CamelCase`/`snake_case` inflection scanning.
+pub(super) struct LexicalMatcher {
+    terms: Vec<String>,
+    ascii_first_byte: [u64; 128],
+    non_ascii_mask: u64,
+    all_bits: u64,
+}
+
+impl LexicalMatcher {
+    fn new(terms: Vec<String>) -> Self {
+        let mut ascii_first_byte = [0_u64; 128];
+        let mut non_ascii_mask = 0_u64;
+        for (index, term) in terms.iter().enumerate() {
+            let bit = 1_u64 << index;
+            if let Some(&first) = term.as_bytes().first() {
+                if first < 128 {
+                    ascii_first_byte[usize::from(first)] |= bit;
+                } else {
+                    non_ascii_mask |= bit;
+                }
+            }
+        }
+        let all_bits = if terms.len() >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << terms.len()) - 1
+        };
+        Self {
+            terms,
+            ascii_first_byte,
+            non_ascii_mask,
+            all_bits,
+        }
+    }
+
+    pub(super) fn term_count(&self) -> usize {
+        self.terms.len()
+    }
+
+    /// Scan `text` for `CamelCase`/`snake_case` tokens matching query terms via `related()`.
+    pub(super) fn mark_text(
+        &self,
+        text: &str,
+        matched: &mut u64,
+        ascii_buf: &mut Vec<u8>,
+        unicode_buf: &mut String,
+    ) {
+        if self.terms.is_empty() || text.is_empty() || *matched == self.all_bits {
+            return;
+        }
+        if text.is_ascii() {
+            self.mark_ascii_bytes(text.as_bytes(), matched, ascii_buf);
+        } else {
+            self.mark_unicode_text(text, matched, unicode_buf);
+        }
+    }
+
+    fn mark_ascii_bytes(&self, bytes: &[u8], matched: &mut u64, buf: &mut Vec<u8>) {
+        buf.clear();
+        let len = bytes.len();
+        let mut prev: Option<u8> = None;
+        for i in 0..len {
+            let b = bytes[i];
+            if !b.is_ascii_alphanumeric() {
+                if !buf.is_empty() {
+                    self.mark_ascii_word(buf, matched);
+                    buf.clear();
+                    if *matched == self.all_bits {
+                        return;
+                    }
+                }
+                prev = Some(b);
+                continue;
+            }
+            let boundary = b.is_ascii_uppercase()
+                && prev.is_some_and(|p| {
+                    p.is_ascii_lowercase()
+                        || (p.is_ascii_uppercase()
+                            && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase))
+                });
+            if boundary && !buf.is_empty() {
+                self.mark_ascii_word(buf, matched);
+                buf.clear();
+                if *matched == self.all_bits {
+                    return;
+                }
+            }
+            buf.push(b.to_ascii_lowercase());
+            prev = Some(b);
+        }
+        if !buf.is_empty() {
+            self.mark_ascii_word(buf, matched);
+            buf.clear();
+        }
+    }
+
+    #[inline]
+    fn mark_ascii_word(&self, word: &[u8], matched: &mut u64) {
+        if word.len() < 3 {
+            return;
+        }
+        let first = word[0];
+        if first >= 128 {
+            return;
+        }
+        let mut candidates = self.ascii_first_byte[usize::from(first)] & !*matched;
+        while candidates != 0 {
+            let index = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            let term = self.terms[index].as_bytes();
+            if related_ascii(term, word) {
+                *matched |= 1_u64 << index;
+            }
+        }
+    }
+
+    fn mark_unicode_text(&self, text: &str, matched: &mut u64, buf: &mut String) {
+        buf.clear();
+        let mut prev: Option<char> = None;
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if !c.is_alphanumeric() {
+                if !buf.is_empty() {
+                    self.mark_unicode_word(buf, matched);
+                    buf.clear();
+                    if *matched == self.all_bits {
+                        return;
+                    }
+                }
+                prev = Some(c);
+                continue;
+            }
+            let boundary = c.is_uppercase()
+                && prev.is_some_and(|p| {
+                    p.is_lowercase()
+                        || (p.is_uppercase() && chars.peek().is_some_and(|n| n.is_lowercase()))
+                });
+            if boundary && !buf.is_empty() {
+                self.mark_unicode_word(buf, matched);
+                buf.clear();
+                if *matched == self.all_bits {
+                    return;
+                }
+            }
+            for lower in c.to_lowercase() {
+                buf.push(lower);
+            }
+            prev = Some(c);
+        }
+        if !buf.is_empty() {
+            self.mark_unicode_word(buf, matched);
+            buf.clear();
+        }
+    }
+
+    fn mark_unicode_word(&self, word: &str, matched: &mut u64) {
+        if word.is_ascii() {
+            self.mark_ascii_word(word.as_bytes(), matched);
+            return;
+        }
+        if word.chars().count() < 3 {
+            return;
+        }
+        let mut candidates = self.non_ascii_mask & !*matched;
+        while candidates != 0 {
+            let index = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            if related(&self.terms[index], word) {
+                *matched |= 1_u64 << index;
+            }
+        }
+    }
+}
+
+impl QueryFeatures {
     fn collect_anchors(&mut self, query: &str) {
         // Quoted spans are atomic: spaces in a path and comparisons outside the
         // span must not change what the user explicitly named.
@@ -641,15 +850,134 @@ fn path_word(word: &str) -> bool {
         )
 }
 
+fn related_ascii(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let short_len = short.len();
+    let long_len = long.len();
+    if short_len < 4 || long_len - short_len > 4 {
+        return false;
+    }
+    if long.starts_with(short) && long_len - short_len <= 3 {
+        return true;
+    }
+    if long_len >= 5 {
+        let prefix = short
+            .iter()
+            .zip(long.iter())
+            .take_while(|(x, y)| x == y)
+            .count();
+        return prefix >= 4 && prefix + 1 >= short_len;
+    }
+    false
+}
+
 fn related(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return related_ascii(a.as_bytes(), b.as_bytes());
+    }
     if a == b {
         return true;
     }
     // A narrow prefix allowance handles plurals and short inflections, not substrings.
     let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
-    short.chars().count() >= 4
-        && long.starts_with(short)
-        && long.chars().count() - short.chars().count() <= 3
+    let short_chars = short.chars().count();
+    let long_chars = long.chars().count();
+    if short_chars >= 4 && long.starts_with(short) && long_chars - short_chars <= 3 {
+        return true;
+    }
+    // Handle common English verb/noun inflections like caching<->cache,
+    // utilities<->utility, creation<->create, compressed<->compress.
+    if short_chars >= 4 && long_chars >= 5 && long_chars - short_chars <= 4 {
+        let prefix = common_prefix_chars(short, long);
+        return prefix >= 4 && prefix + 1 >= short_chars;
+    }
+    false
+}
+
+fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+fn lexical_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "where"
+            | "when"
+            | "what"
+            | "which"
+            | "while"
+            | "who"
+            | "why"
+            | "how"
+            | "does"
+            | "did"
+            | "has"
+            | "have"
+            | "had"
+            | "are"
+            | "was"
+            | "were"
+            | "can"
+            | "could"
+            | "should"
+            | "would"
+            | "will"
+            | "may"
+            | "might"
+            | "must"
+            | "the"
+            | "and"
+            | "for"
+            | "from"
+            | "with"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "into"
+            | "onto"
+            | "its"
+            | "their"
+            | "there"
+            | "then"
+            | "than"
+            | "not"
+            | "but"
+            | "also"
+            | "such"
+            | "each"
+            | "other"
+            | "between"
+            | "including"
+            | "used"
+            | "using"
+            | "find"
+            | "locate"
+            | "code"
+            | "implementation"
+            | "implemented"
+            | "logic"
+            | "behavior"
+            | "production"
+            | "existing"
+            | "file"
+            | "files"
+            | "field"
+            | "fields"
+            | "method"
+            | "methods"
+            | "function"
+            | "functions"
+            | "class"
+            | "classes"
+            | "struct"
+            | "structs"
+            | "declaration"
+            | "definition"
+    )
 }
 
 // An impl scope can contain nested type arguments, e.g. `Cache<Vec<T>>`.

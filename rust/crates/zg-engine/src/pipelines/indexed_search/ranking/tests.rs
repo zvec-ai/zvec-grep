@@ -983,9 +983,9 @@ fn paths_use_components_and_do_not_stack_penalties() {
     }
     assert_eq!(
         Roles::from_path("vendor/tests/fixtures/foo.test.ts").factor(none),
-        0.60
+        0.55
     );
-    assert_eq!(Roles::from_path(r"src\__tests__\foo.ts").factor(none), 0.65);
+    assert_eq!(Roles::from_path(r"src\__tests__\foo.ts").factor(none), 0.55);
     assert_eq!(
         Roles::from_path("THIRD_PARTY/lib/index.ts").factor(none),
         0.60
@@ -1027,12 +1027,12 @@ fn explicit_test_intent_and_narrow_filters_restore_path_prior() {
     filter.globs.push("src/**".into());
     assert_eq!(
         roles.factor(Roles::overrides(&QueryFeatures::default(), &filter)),
-        0.65
+        0.55
     );
     filter.globs = vec!["!src/**".into()];
     assert_eq!(
         roles.factor(Roles::overrides(&QueryFeatures::default(), &filter)),
-        0.65
+        0.55
     );
 }
 
@@ -1818,12 +1818,15 @@ fn only_independent_anchored_functions_keep_their_scores() {
         (trace(1).file_count_at_selection, trace(1).diversity_factor),
         (1, 1.0)
     );
+    let field_index = ids.iter().position(|&id| id == "field");
     for (index, hit) in out.iter().enumerate().skip(3) {
         let r = trace(index);
         assert!(r.file_count_at_selection >= 2);
-        // Selecting `field` (Value) does not add an extra decay step to the
-        // following non-Value `unknown-range` function, which still loses its waiver.
-        let expected_decay_count = if hit.entity.id().as_str() == "unknown-range" {
+        // Selecting `field` (Value) earlier in the pass does not add an extra
+        // decay step to a following non-Value function, which still loses its waiver.
+        let expected_decay_count = if hit.entity.id().as_str() == "unknown-range"
+            && field_index.is_some_and(|p| p < index)
+        {
             r.file_count_at_selection - 1
         } else {
             r.file_count_at_selection
@@ -1994,6 +1997,72 @@ fn ranking_traces_default_omitted_evidence_fields() {
     assert_eq!(ranking.path_bonus, 0.0);
     assert_eq!(ranking.file_support_bonus, 0.0);
     assert_eq!(ranking.file_support_count, 0);
+}
+
+#[test]
+fn expanded_test_paths_and_integration_test_override() {
+    let none = Roles::default();
+    for test_path in [
+        "src/testcases/Foo.java",
+        "pkg/unittests/bar.py",
+        "pkg/Foo.Tests/Bar.cs",
+        "test/Vault.t.sol",
+        "src/RouterTest.java",
+        "src/TestRouter.java",
+        "src/RouterTests.cs",
+    ] {
+        assert_eq!(
+            Roles::from_path(test_path).factor(none),
+            0.55,
+            "{test_path}"
+        );
+    }
+    // Lowercase "test" prefix like Testing or testdata must not trigger CamelCase Test[A-Z]*.
+    assert_eq!(Roles::from_path("src/Testify.java").factor(none), 1.0);
+    assert_eq!(Roles::from_path("src/contest.rs").factor(none), 1.0);
+
+    let roles = Roles::from_path("tests/RouterTest.java");
+    let intent = QueryFeatures::new("integration tests for router");
+    assert_eq!(
+        roles.factor(Roles::overrides(&intent, &QueryFilter::default())),
+        1.0
+    );
+}
+
+#[test]
+fn lexical_matcher_matches_inflections_and_weights_rare_terms_higher() {
+    let query = QueryFeatures::new("how does compressed cache handle ethereum headers");
+    let common_a = fixture_hit(
+        "common_a",
+        1,
+        "src/a.rs",
+        0.8,
+        1,
+        Content::Code("fn cache_entry() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "cache_entry", None)),
+    );
+    let common_b = fixture_hit(
+        "common_b",
+        2,
+        "src/b.rs",
+        0.8,
+        2,
+        Content::Code("fn caching_layer() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "caching_layer", None)),
+    );
+    let rare = fixture_hit(
+        "rare",
+        3,
+        "src/c.rs",
+        0.8,
+        3,
+        Content::Code("fn compress_ethereum_header() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "compress_ethereum_header", None)),
+    );
+    let bonuses = compute_lexical_bonuses(&[common_a, common_b, rare], &query, 0.28);
+    assert!(bonuses[2] > bonuses[0]);
+    assert!(bonuses[2] > bonuses[1]);
+    assert!(bonuses[1] > 0.0, "inflection caching<->cache must match");
 }
 
 #[test]

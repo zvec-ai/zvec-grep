@@ -14,7 +14,16 @@ pub(super) struct Roles {
 
 impl Roles {
     pub(super) fn from_path(path: &str) -> Self {
-        let lower = path.replace('\\', "/").to_lowercase();
+        let normalized = path.replace('\\', "/");
+        let orig_parts = normalized
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        let orig_file = orig_parts.last().copied().unwrap_or_default();
+        let orig_stem = orig_file
+            .rsplit_once('.')
+            .map_or(orig_file, |(stem, _)| stem);
+        let lower = normalized.to_lowercase();
         let parts = lower
             .split('/')
             .filter(|s| !s.is_empty())
@@ -24,15 +33,37 @@ impl Roles {
             .get(..parts.len().saturating_sub(1))
             .unwrap_or_default();
         let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        let camel_test_file = orig_stem.ends_with("Test")
+            || orig_stem.ends_with("Tests")
+            || (orig_stem.starts_with("Test")
+                && orig_stem
+                    .as_bytes()
+                    .get(4)
+                    .is_some_and(u8::is_ascii_uppercase));
         Self {
-            tests: directories
-                .iter()
-                .any(|s| matches!(*s, "test" | "tests" | "__tests__" | "spec" | "specs"))
-                || file.contains(".test.")
+            tests: directories.iter().any(|s| {
+                matches!(
+                    *s,
+                    "test"
+                        | "tests"
+                        | "__tests__"
+                        | "spec"
+                        | "specs"
+                        | "testcases"
+                        | "unittest"
+                        | "unittests"
+                        | "unit_tests"
+                ) || s
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| matches!(ext, "test" | "tests"))
+            }) || file.contains(".test.")
                 || file.contains(".spec.")
+                || file.ends_with(".t.sol")
                 || stem.ends_with("_test")
+                || stem.ends_with("_tests")
                 || file.starts_with("test_")
-                || stem == "test",
+                || stem == "test"
+                || camel_test_file,
             dependency: directories.iter().any(|s| {
                 matches!(
                     *s,
@@ -82,7 +113,7 @@ impl Roles {
 
     pub(super) fn factor(self, overrides: Self) -> f64 {
         [
-            (self.tests && !overrides.tests, 0.65_f64),
+            (self.tests && !overrides.tests, 0.55_f64),
             (self.dependency && !overrides.dependency, 0.60),
             (self.example && !overrides.example, 0.75),
             (self.generated && !overrides.generated, 0.55),

@@ -17,12 +17,13 @@ use crate::{
         options::QueryFilter,
         result::{ContentRange, MatchedBy, SearchRankingTrace},
     },
-    domain::{CodeMetadata, ContentKind, EntityMetadata, FileId, Range, SymbolType},
+    domain::{CodeMetadata, Content, ContentKind, EntityMetadata, FileId, Range, SymbolType},
 };
 use paths::Roles;
 use query::QueryFeatures;
 
 const FILE_DECAY: f64 = 0.20;
+const FALLBACK_CONTENT_SCAN_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub(super) struct GroupSelection {
@@ -38,6 +39,9 @@ struct Policy {
     weak_names: bool,
     definition_intent: bool,
     support_weight: f64,
+    enclosing_support_weight: f64,
+    lexical_weight: f64,
+    value_prior: f64,
     bonus_cap: f64,
     anchored_functions: bool,
     hybrid_decay: Option<f64>,
@@ -50,7 +54,10 @@ impl Policy {
         weak_names: true,
         definition_intent: true,
         support_weight: 0.15,
-        bonus_cap: 1.25,
+        enclosing_support_weight: 0.15,
+        lexical_weight: 0.28,
+        value_prior: 0.85,
+        bonus_cap: 1.35,
         anchored_functions: true,
         hybrid_decay: Some(0.10),
     };
@@ -62,6 +69,9 @@ impl Policy {
         weak_names: false,
         definition_intent: false,
         support_weight: 0.0,
+        enclosing_support_weight: 0.0,
+        lexical_weight: 0.0,
+        value_prior: 1.0,
         bonus_cap: 0.50,
         anchored_functions: false,
         hybrid_decay: None,
@@ -90,6 +100,7 @@ struct Scored {
     symbol_bonus: f64,
     definition_bonus: f64,
     path_bonus: f64,
+    lexical_bonus: f64,
     support_bonus: f64,
     support_count: u32,
     roles: Roles,
@@ -233,29 +244,50 @@ fn score_code(
         .collect::<Vec<_>>();
     // A common dependency prior carries no information within this search scope.
     overrides.dependency |= roles.iter().all(|r| r.dependency);
+    let lexical_bonuses = if policy.lexical_weight > 0.0 {
+        compute_lexical_bonuses(&hits, &query, policy.lexical_weight)
+    } else {
+        vec![0.0; hits.len()]
+    };
+    let prefer_behavioral = query.prefers_behavioral_symbols();
     let mut scored = hits
         .into_iter()
         .zip(roles)
-        .map(|(hit, roles)| {
+        .zip(lexical_bonuses)
+        .map(|((hit, roles), lexical_bonus)| {
             let path = hit.file.relative_path().display().to_string();
-            let (symbol_match, symbol_bonus, definition_bonus, file_decay) =
+            let (symbol_match, symbol_bonus, definition_bonus, file_decay, is_value) =
                 match hit.entity.metadata() {
                     Some(EntityMetadata::Code(code)) => {
                         let (kind, symbol, definition) = query.symbol_bonus_with(code, policy);
                         let decay = file_decay(&hit, code, &path, &query, policy);
-                        (kind, symbol, definition, decay)
+                        (
+                            kind,
+                            symbol,
+                            definition,
+                            decay,
+                            code.symbol_type == Some(SymbolType::Value),
+                        )
                     }
-                    _ => ("none", 0.0, 0.0, FileDecay::Piecewise),
+                    _ => ("none", 0.0, 0.0, FileDecay::Piecewise, false),
                 };
             let base = hit.score / maximum_rrf;
             let mut path_bonus = policy.path_weight * query.path_affinity(&path);
-            // Weak lexical coverage is one signal even when repeated in the path.
+            // Discount overlap between weak symbol-token coverage and path affinity
+            // without completely erasing the symbol's advantage over unnamed siblings.
             if symbol_match == "tokens" {
-                path_bonus = (path_bonus - symbol_bonus).max(0.0);
+                path_bonus = (path_bonus - 0.5 * symbol_bonus).max(0.0);
             }
+            let value_factor = if prefer_behavioral && is_value {
+                policy.value_prior
+            } else {
+                1.0
+            };
             let static_score = (base
-                + (symbol_bonus + definition_bonus + path_bonus).min(policy.bonus_cap))
-                * roles.factor(overrides);
+                + (symbol_bonus + definition_bonus + path_bonus + lexical_bonus)
+                    .min(policy.bonus_cap))
+                * roles.factor(overrides)
+                * value_factor;
             Scored {
                 hit,
                 file_count_at_selection: 0,
@@ -269,6 +301,7 @@ fn score_code(
                 symbol_bonus,
                 definition_bonus,
                 path_bonus,
+                lexical_bonus,
                 support_bonus: 0.0,
                 support_count: 0,
                 roles,
@@ -279,7 +312,102 @@ fn score_code(
     if policy.support_weight > 0.0 {
         support::apply(&mut scored, policy.support_weight);
     }
+    if policy.enclosing_support_weight > 0.0 {
+        support::apply_enclosing_child_support(&mut scored, policy.enclosing_support_weight);
+    }
     (query, scored)
+}
+
+fn bounded_best_evidence_slice(hit: &SearchHit, max_bytes: usize) -> Option<&str> {
+    let (Content::Code(text) | Content::Text(text)) = hit.entity.content() else {
+        return None;
+    };
+    let raw = if let Some(Range::Byte(range)) = hit.evidence.first().map(|e| &e.fragment.range) {
+        let start = usize::try_from(range.start_offset()).unwrap_or(0);
+        let end = usize::try_from(range.end_offset()).unwrap_or(text.len());
+        crate::utils::slice_text(text, start, end).unwrap_or(text)
+    } else {
+        text
+    };
+    Some(truncate_utf8_prefix(raw, max_bytes))
+}
+
+fn compute_lexical_bonuses(hits: &[SearchHit], query: &QueryFeatures, weight: f64) -> Vec<f64> {
+    let matcher = query.lexical_matcher();
+    let term_count = matcher.term_count();
+    if term_count < 2 || hits.is_empty() {
+        return vec![0.0; hits.len()];
+    }
+    let mut masks = Vec::with_capacity(hits.len());
+    let mut df = vec![0_u32; term_count];
+    let mut ascii_buf = Vec::with_capacity(64);
+    let mut unicode_buf = String::with_capacity(64);
+    for hit in hits {
+        let mut hit_mask = 0_u64;
+        let path = hit.file.relative_path().display().to_string();
+        matcher.mark_text(&path, &mut hit_mask, &mut ascii_buf, &mut unicode_buf);
+        if let Some(EntityMetadata::Code(code)) = hit.entity.metadata() {
+            for field in [
+                code.symbol_name.as_deref(),
+                code.scope.as_deref(),
+                code.signature.as_deref(),
+                code.documentation.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                matcher.mark_text(field, &mut hit_mask, &mut ascii_buf, &mut unicode_buf);
+            }
+        }
+        // Scan only the highest-ranked evidence fragment (bounded) so large classes cannot
+        // accumulate unrelated query words scattered thousands of lines apart.
+        if let Some(slice) = bounded_best_evidence_slice(hit, FALLBACK_CONTENT_SCAN_BYTES) {
+            matcher.mark_text(slice, &mut hit_mask, &mut ascii_buf, &mut unicode_buf);
+        }
+        for (idx, count) in df.iter_mut().enumerate() {
+            if (hit_mask & (1_u64 << idx)) != 0 {
+                *count = count.saturating_add(1);
+            }
+        }
+        masks.push(hit_mask);
+    }
+    let pool_size = f64::from(u32::try_from(hits.len()).unwrap_or(u32::MAX)).max(1.0);
+    // True discriminative pool-local IDF: terms present in nearly every candidate
+    // carry near-zero weight while rare discriminating query terms dominate.
+    let idf = df
+        .iter()
+        .map(|&freq| {
+            let freq = f64::from(freq);
+            ((pool_size + 1.0) / (freq + 1.0)).ln().max(0.05)
+        })
+        .collect::<Vec<_>>();
+    let total_idf = idf.iter().sum::<f64>().max(f64::EPSILON);
+    masks
+        .into_iter()
+        .map(|mask| {
+            if mask == 0 {
+                return 0.0;
+            }
+            let covered = idf
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| (mask & (1_u64 << idx)) != 0)
+                .map(|(_, &value)| value)
+                .sum::<f64>();
+            weight * (covered / total_idf)
+        })
+        .collect()
+}
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn file_decay(
