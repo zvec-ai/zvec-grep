@@ -18,6 +18,7 @@ import { summarizeIndexSettings } from "../core/index-settings.mjs";
 import { pdfReport } from "./fixtures/pdf-suite.mjs";
 import { PDF_METRICS } from "../reports/pdf.mjs";
 import {
+  LEGACY_PILOT_QA_SCORING,
   PILOT_FILE_RECALL_METRICS,
   PILOT_NAMES,
   PILOT_QA_SCORING,
@@ -91,8 +92,10 @@ test("PDF is the fifth suite with its own validated metrics and matching frozen 
   assert.ok(Math.abs(pdf.metrics.page_mrr_at_10.delta - 0.8) < 1e-12);
   assert.equal(comparison.pdf_identity.repetitions, 1);
   assert.equal(comparison.pdf_identity.profile, "full");
+  assert.equal(pdf.review_diagnostic.candidate.queries, 316);
   const markdown = markdownVersionComparison(comparison);
   assert.match(markdown, /### ViDoRe v3 HR · PDF/);
+  assert.match(markdown, /Excluding queries 201 and 206 \(316 queries\)/);
   assert.match(markdown, /Page Recall@100 \| Page MRR@100/);
   assert.match(markdown, /20\.00% → 100\.00%/);
   assert.match(markdown, /PDF.*one call per question and mode/);
@@ -138,9 +141,25 @@ test("PDF comparisons accept the fixed small profile and reject mixed small/full
   assert.equal(comparison.rows.length, 15);
   const markdown = markdownVersionComparison(comparison);
   assert.match(markdown, /small profile · 50 original English queries/);
+  assert.match(markdown, /Excluding queries 201 and 206 \(48 queries\)/);
   assert.match(markdown, /150 calls; three page-scoring runs/);
   assert.doesNotMatch(markdown, /318 original English queries|954 calls/);
+  const oldScorer =
+    "055ad3204d69605fd5ae4437261b1e24f826ca2c3affc50059c3cfeb6e1987c4";
+  after.pdf.report.scoring.file_scorer_sha256 = oldScorer;
+  assert.throws(
+    () => compareCombinedResults(before, after, metadata),
+    /PDF profile, inputs/,
+  );
+  before.pdf.report.scoring.file_scorer_sha256 = oldScorer;
+  assert.equal(
+    compareCombinedResults(before, after, metadata).pdf_identity.scoring
+      .file_scorer_sha256,
+    oldScorer,
+  );
   after.pdf.report = pdfReport(headSha, 1, "full");
+  before.pdf.report.scoring.file_scorer_sha256 =
+    after.pdf.report.scoring.file_scorer_sha256;
   assert.throws(
     () => compareCombinedResults(before, after, metadata),
     /PDF profile, inputs/,
@@ -216,6 +235,25 @@ test("all suites and modes retain exact deltas and render compact baseline-to-ca
       QUALITY_METRICS.every((metric) => row.metrics[metric].delta === 0),
     ),
   );
+});
+
+test("comparison shows the disputes inherited by each Quarry revision", () => {
+  const comparison = compareCombinedResults(
+    result(baseSha),
+    result(headSha),
+    metadata,
+  );
+  const render = (id) =>
+    markdownVersionComparison({
+      ...comparison,
+      pilot_qa_gold: { quarry: { id } },
+    });
+  assert.doesNotMatch(render("quarry20-entity-v1"), /disputed queries/);
+  for (const version of [2, 3])
+    assert.match(
+      render(`quarry20-entity-v${version}`),
+      /20 queries run\. 18 are eligible .*disputed queries #5, #19\./,
+    );
 });
 
 test("indexed corpus counts compare once per suite and preserve unknown totals", () => {
@@ -755,13 +793,13 @@ test("comparisons reject older byte-based Quarry scores with unchanged Gold", ()
   const after = result(headSha);
   for (const side of [before, after]) {
     const report = side.pilots.quarry.report;
-    report.qa_gold = { id: "quarry20-entity-v1", sha256: "a".repeat(64) };
-    report.qa_scoring = { ...QA_SCORING };
+    report.qa_gold = { id: "quarry20-entity-v3", sha256: "a".repeat(64) };
+    report.qa_scoring = { ...PILOT_QA_SCORING.quarry };
     for (const row of report.summary)
       for (const key of PILOT_FILE_RECALL_METRICS) row.metrics[key] = 0.5;
   }
   const comparison = compareCombinedResults(before, after, metadata);
-  assert.deepEqual(comparison.pilot_qa_scoring.quarry, QA_SCORING);
+  assert.deepEqual(comparison.pilot_qa_scoring.quarry, PILOT_QA_SCORING.quarry);
   before.pilots.quarry.report.qa_scoring = { ...PILOT_QA_SCORING.beir };
   assert.throws(
     () => compareCombinedResults(before, after, metadata),
@@ -804,11 +842,14 @@ test("paired pilot reports render added scores only under the same Gold and scor
     Array(8).fill("25.00%"),
   );
   assert.match(markdown, /Diagnostic Entity results/);
-  after.pilots.beir.report.qa_scoring = {
-    version: 1,
-    entity_match: "contains",
-    range: "source_bytes",
-  };
+  assert.match(markdown, /File metrics require exact relative paths/);
+  const legacy = markdownVersionComparison({
+    ...comparison,
+    pilot_qa_scoring: LEGACY_PILOT_QA_SCORING,
+  });
+  assert.match(legacy, /File metrics use the original positive paths/);
+  assert.doesNotMatch(legacy, /retain the published-label scores/);
+  after.pilots.beir.report.qa_scoring = LEGACY_PILOT_QA_SCORING.beir;
   assert.throws(
     () => compareCombinedResults(before, after, metadata),
     /different pilot scoring rules/,

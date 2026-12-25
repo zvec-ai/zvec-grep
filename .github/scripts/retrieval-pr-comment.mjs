@@ -14,13 +14,18 @@ import {
   PDF_MODEL,
   PDF_CORPUS_ID,
   validatePdfIdentity,
+  validatePdfReview,
 } from "../../benchmarks/zg-retrieval/reports/pdf.mjs";
 import { QA_SCORING } from "../../benchmarks/zg-retrieval/core/suite.mjs";
 import { sha256 } from "../../benchmarks/zg-retrieval/core/io.mjs";
 import { validateIndexCounts } from "../../benchmarks/zg-retrieval/core/index-counts.mjs";
 import { validateIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
-import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
 import {
+  pilotCorpusIds,
+  pilotDisputes,
+} from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
+import {
+  LEGACY_PILOT_QA_SCORING,
   PILOT_FILE_RECALL_METRICS,
   PILOT_NAMES,
   PILOT_QA_SCORING,
@@ -256,9 +261,10 @@ function comparisonSuites({ includesAacr, includesPdf }) {
   ];
 }
 
-// Schema 4 spans two scoring protocols. Identify the historical harness by
-// its pinned suite blob without importing code from the workflow run.
+// Identify the scoring rules from pinned files without loading harness code.
+// #546 switched code to line coverage before the reviewed pilot labels landed.
 const V2_SUITE_BLOB = "5d78048992cf88c13b3ac89fda2c16f37a45d5fb";
+const UNREVIEWED_PILOT_CONFIG = "3863365b426299353de38d0426730e8c57159a9d";
 const V2_QA_SCORING = { version: 2, entity_match: "contains" };
 const V2_PILOT_QA_SCORING = {
   ...V2_QA_SCORING,
@@ -274,6 +280,7 @@ export function validateComparison(
     includesPdf = false,
     includesAacr = false,
     aacrGoldBlob,
+    pilotConfigBlob,
     scoringVersion = report.qa_scoring?.version ??
       report.pilot_qa_scoring?.version,
   } = {},
@@ -367,7 +374,11 @@ export function validateComparison(
   );
   const qaScoring = scoringVersion === 2 ? V2_QA_SCORING : QA_SCORING;
   const pilotScoring =
-    scoringVersion === 2 ? V2_PILOT_QA_SCORING : PILOT_QA_SCORING;
+    scoringVersion === 2
+      ? V2_PILOT_QA_SCORING
+      : pilotConfigBlob === UNREVIEWED_PILOT_CONFIG
+        ? LEGACY_PILOT_QA_SCORING
+        : PILOT_QA_SCORING;
   const hasQa =
     Object.hasOwn(report, "qa_scoring") ||
     report.rows.some(
@@ -406,10 +417,12 @@ export function validateComparison(
   for (const [name, gold] of Object.entries(goldIdentities)) {
     if (!(includesAacr && name === "aacr")) {
       assert.ok(PILOT_NAMES.includes(name), "Unknown pilot Gold identity");
-      assert.equal(
-        gold?.id,
-        `${PILOT_SUITES[name].suite}-entity-v${PILOT_SUITES[name].goldVersion}`,
-      );
+      const { suite, goldVersion, baseGoldVersion } = PILOT_SUITES[name];
+      const version =
+        pilotScoring === PILOT_QA_SCORING
+          ? goldVersion
+          : (baseGoldVersion ?? goldVersion);
+      assert.equal(gold?.id, `${suite}-entity-v${version}`);
     }
     assert.match(
       gold?.sha256 ?? "",
@@ -485,6 +498,7 @@ export function validateComparison(
     }
   }
   for (const suite of suites) {
+    const disputes = pilotDisputes(suite, pilotQaGold[suite]?.id);
     for (const mode of ["hybrid", "fts", "vector"]) {
       const matches = report.rows.filter(
         (row) => row?.suite === suite && row.mode === mode,
@@ -520,6 +534,17 @@ export function validateComparison(
         };
       }
       const validated = { suite, mode, model, metrics };
+      if (suite === "pdf" && row.review_diagnostic !== undefined)
+        validated.review_diagnostic = Object.fromEntries(
+          ["baseline", "candidate"].map((side) => [
+            side,
+            validatePdfReview(
+              row.review_diagnostic?.[side],
+              pdfIdentity.profile,
+              metrics.page_recall_at_10[side],
+            ),
+          ]),
+        );
       if (hasControls && suite === "aacr")
         validated.controls = validateLegacyControls(row, legacy.controls);
       else
@@ -544,6 +569,13 @@ export function validateComparison(
             ? legacy.scope.semantic_queries
             : PILOT_SUITES[suite].taskCount;
         assert.ok(diagnostic, "Missing pilot Entity diagnostic");
+        if (disputes?.excluded.length)
+          for (const side of ["baseline", "candidate"])
+            assert.equal(
+              diagnostic[side]?.eligible_tasks,
+              disputes.eligible,
+              `Reviewed ${PILOT_SUITES[suite].report.comparison} scores require ${disputes.eligible} undisputed questions`,
+            );
         if (suite === "aacr")
           assert.ok(
             diagnostic.baseline && diagnostic.candidate,
@@ -567,6 +599,11 @@ export function validateComparison(
       rows.push(validated);
     }
   }
+  if (includesPdf)
+    assert.ok(
+      [0, 3].includes(rows.filter((row) => row.review_diagnostic).length),
+      "Incomplete PDF review diagnostics",
+    );
   // Whitelist data passed to the trusted renderer; artifact Markdown and URLs
   // are never published, interpreted as code, or used to choose the target PR.
   return {
@@ -727,32 +764,26 @@ async function readComparisonVersion(github, repo, run) {
     expected.sort(),
     "Unsupported benchmark suite dependencies",
   );
-  const { data: suite } = await github.rest.repos.getContent({
-    ...repo,
-    ref: harnessCommit,
-    path: "benchmarks/zg-retrieval/core/suite.mjs",
-  });
-  assert.equal(suite.type, "file", "Invalid benchmark suite file");
-  assert.match(
-    suite.sha ?? "",
-    /^[a-f0-9]{40}$/,
-    "Missing suite blob identity",
-  );
+  async function pinnedBlob(path) {
+    const { data } = await github.rest.repos.getContent({
+      ...repo,
+      ref: harnessCommit,
+      path: `benchmarks/zg-retrieval/${path}`,
+    });
+    assert.equal(data.type, "file", "Invalid benchmark file");
+    assert.match(data.sha ?? "", /^[a-f0-9]{40}$/, "Missing blob identity");
+    return data.sha;
+  }
+  const v2 = (await pinnedBlob("core/suite.mjs")) === V2_SUITE_BLOB;
   const version = {
     harnessCommit,
     includesPdf,
     includesAacr,
-    scoringVersion: suite.sha === V2_SUITE_BLOB ? 2 : QA_SCORING.version,
+    scoringVersion: v2 ? 2 : QA_SCORING.version,
   };
-  if (includesAacr) {
-    const { data: gold } = await github.rest.repos.getContent({
-      ...repo,
-      ref: harnessCommit,
-      path: "benchmarks/zg-retrieval/expansion/gold/aacr.json",
-    });
-    assert.equal(gold.type, "file", "Invalid AACR Gold file");
-    version.aacrGoldBlob = gold.sha;
-  }
+  if (!v2) version.pilotConfigBlob = await pinnedBlob("expansion/config.mjs");
+  if (includesAacr)
+    version.aacrGoldBlob = await pinnedBlob("expansion/gold/aacr.json");
   return version;
 }
 

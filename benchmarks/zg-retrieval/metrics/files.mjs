@@ -4,7 +4,7 @@ import { targetRank } from "./ndcg.mjs";
 export const FILE_RETRIEVAL_CONTRACT = "sweqa-file-hit-rr-v1";
 
 /** Standard first-relevant-result metrics on the frozen accepted-file targets. */
-export function scoreFileRetrieval(items, targets) {
+export function scoreFileRetrieval(items, targets, options) {
   assert.ok(
     Array.isArray(targets) && targets.length > 0,
     "file retrieval requires nonempty targets",
@@ -23,7 +23,9 @@ export function scoreFileRetrieval(items, targets) {
   }
   // targetRank validates native consecutive ranks. Repeated file chunks consume
   // ranks, exactly as in nDCG; no deduplication or compaction.
-  const targetRanks = targets.map((target) => targetRank(items, target));
+  const targetRanks = targets.map((target) =>
+    targetRank(items, target, options),
+  );
   const ranks = targetRanks.filter((rank) => rank !== null && rank <= 10);
   const rank = ranks.length ? Math.min(...ranks) : null;
   return {

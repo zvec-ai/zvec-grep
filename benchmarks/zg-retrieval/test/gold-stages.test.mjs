@@ -1,21 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
-import { readJson } from "../core/io.mjs";
+import { objectHash } from "../core/io.mjs";
+import { LEGACY_PILOT_QA_SCORING } from "../expansion/config.mjs";
 import { loadPilot } from "../expansion/datasets.mjs";
 import { pilotQaTargets } from "../expansion/gold.mjs";
-import { scoreGoldStages } from "../metrics/gold-stages.mjs";
 import {
-  goldStagesMarkdown,
-  writeGoldStages,
-} from "../reports/gold-stages.mjs";
+  scoreGoldStages,
+  summarizeGoldStages,
+} from "../metrics/gold-stages.mjs";
+import { goldStagesMarkdown } from "../reports/gold-stages.mjs";
 import { buildTraceData } from "../reports/trace-data.mjs";
 
-test("Quarry traces must match the main report, scoring rules and per-call evidence", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "zg-gold-stages-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+test("schema 3 Quarry traces must match the main report, scoring rules and per-call evidence", async () => {
   const pilot = await loadPilot("quarry");
   const calls = [];
   for (const { id: taskId } of pilot.lock.tasks)
@@ -28,17 +24,25 @@ test("Quarry traces must match the main report, scoring rules and per-call evide
             mode,
             repetition,
             taskId,
-            pair: pilotQaTargets(pilot.gold.tasks[taskId]),
+            pair: pilotQaTargets(pilot.gold.originalTasks[taskId]),
             qualification: "diagnostic",
           }),
         );
-  const scoring = pilot.config.qaScoring;
-  const summary = await writeGoldStages(directory, calls, scoring);
-  const evidence = await readJson(join(directory, "gold-stages.json"));
-  const report = { qa_scoring: scoring, gold_stages: summary };
+  const scoring = LEGACY_PILOT_QA_SCORING.quarry;
+  const summary = {
+    ...summarizeGoldStages(calls),
+    qa_scoring: scoring,
+    calls_sha256: objectHash(calls),
+  };
+  const report = {
+    schema_version: 3,
+    qa_gold: pilot.gold.originalIdentity,
+    qa_scoring: scoring,
+    gold_stages: summary,
+  };
   const baseline = {
     reports: { quarry: report },
-    traces: { quarry: evidence },
+    traces: { quarry: { summary: structuredClone(summary), calls } },
   };
   const compare = async (candidate) =>
     (await buildTraceData({ baseline, candidate })).suites.find(
@@ -46,7 +50,6 @@ test("Quarry traces must match the main report, scoring rules and per-call evide
     );
   const cached = { summary: { pilots: { quarry: { report } } } };
   const result = await compare(cached);
-  assert.deepEqual(evidence.summary.qa_scoring, scoring);
   assert.deepEqual(result.baseline.summary, summary, result.baseline.error);
   assert.deepEqual(result.candidate.summary, summary, result.candidate.error);
   assert.equal(result.baseline.tasks[0].variants.fts.length, 5);
@@ -57,10 +60,10 @@ test("Quarry traces must match the main report, scoring rules and per-call evide
     range: "source_bytes",
     evidence_sets: "any_complete_set",
   };
-  assert.match(goldStagesMarkdown(summary, scoring).join("\n"), /Entity Gold/);
+  assert.match(goldStagesMarkdown(report).join("\n"), /Entity Gold/);
   assert.match(
-    goldStagesMarkdown(summary, legacy).join("\n"),
-    /N\/A — missing or mismatched/,
+    goldStagesMarkdown({ ...report, qa_scoring: legacy }).join("\n"),
+    /N\/A — .*scoring rules/,
   );
   for (const change of [
     (side) => delete side.traces.quarry.summary,

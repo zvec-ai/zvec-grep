@@ -84,13 +84,19 @@ The frozen small selection uses annotation metadata, not retrieval scores. Both 
 | Code/text File/Entity Hit@1/5/10, Recall@1/5/10, MRR@10, nDCG@10 | Average five calls within each question, then give scored questions equal weight. PR SWE-QA20 rows use QA diagnostic labels; legacy File scores stay separate. |
 | PDF File MRR@10; Page Recall@10, MRR@10, nDCG@10, Recall@100, MRR@100 | Give every selected query's single call equal weight within each mode (50 small / 318 full). File ranks retain native entity positions; page ranks are independent, distinct-page positions. Original positive grades define relevance; nDCG uses the original linear grades. Page MRR@100 averages reciprocal ranks across queries using the first 100 exported pages; Page MRR@10 uses the first ten. |
 | Stable Top 10 | Code/text: the five ordered public result locations match exactly. PDF: N/A; one call does not measure repeat stability. |
-| Mean output (KiB) | Public MCP text or PDF CLI stdout UTF-8 bytes / 1024. Use successful fifth calls for code/text and the sole successful call per query/mode for PDF. |
+| Mean output (KiB) | Public MCP text or PDF CLI stdout UTF-8 bytes / 1024. Use successful fifth calls for code/text and the sole successful call per query/mode for PDF. Output size is reported separately and does not affect scores. |
 | Avg / P50 RT (ms) | All successful search calls, excluding indexing. Fixed mode order and shared caches prevent interpreting this as a controlled speed comparison. |
 | Indexed Entities / Fragments | Sum each independently built index once, without multiplying by modes or repetitions. Missing counts remain N/A. |
 
 Repeated chunks keep their native ranks. A single result in the same file must cover the entire Gold span. SWE-QA20 and Quarry use inclusive line ranges, including single-line targets. BEIR and DuRetrieval use verified UTF-8 byte ranges. Partial overlap is a miss. Full HR scores original page judgments, not the older pilot's Entity text-containment rule. Unknown matches, missing annotations and parsing failures do not become zero scores. Gold and reports stay outside indexed sources. These development datasets diagnose retrieval regressions; their recorded positives do not establish exhaustive answer coverage. Suite scores remain separate rather than pooled across datasets.
 
 Frozen SWE-QA20 inputs are [the source lock](data/source.lock.json), [queries](data/queries.jsonl), [protocol](configs/protocol.json) and [Gold](gold/). Protocol `sweqa20-zg-rust-three-modes-mcp-full-v8` uses report schema 7. Code Entity scoring v3 counts single-line targets on either result boundary and ignores columns. Distinct definitions on the same line can receive credit together. Compare matching protocols and Gold versions; legacy SWE-QA20 File nDCG retains its repository macro average.
+
+### Reading the reviewed scores
+
+- [Pilot schema 4](expansion/README.md#gold-and-scoring) requires exact relative paths for reviewed scores. Quarry and DuRetrieval also show published scores. Of 20 Quarry queries, 18 are eligible. Each metric averages only the queries it can score.
+- **Evidence roles v1** reports direct and supporting Recall@10 separately for [five queries](metrics/evidence-roles.mjs). Matching any alternative satisfies its group once per call. These AI judgments await owner review and leave Entity scores unchanged.
+- **PDF review v1** adds Page Recall@10 excluding #201 and #206 (48 small or 316 full). The [review notes](reports/pdf.mjs) explain why the cited quantities differ from those requested. Official scores are unchanged. The review covers only a subset of questions.
 
 See [SWE-QA20 design](zg-retrieval-only-sweqa20-design.md), [pilot data and scoring](expansion/README.md), [QA labels](gold/qa-pairs.md) and [matching / nDCG reference](../docs/retrieval-only-qa-reference.md) for full definitions.
 
@@ -119,6 +125,7 @@ Stage counts average each question's five observations, then sum across question
 - The runner starts its isolated daemon with `ZG_TRACE_STAGES=1` and `ZG_TRACE_PATHS` (repository-relative watched paths, without Gold labels or target coordinates). Setting only the client environment does not reconfigure an existing daemon.
 - The engine looks up paths directly and returns captures in MCP `_meta.zg_stage_trace`; CLI capture uses `[ZG_STAGE]` records on stderr. ZG writes no diagnostic files. The benchmark retains `gold-stages.json` outside the searchable corpus.
 - Stage summary schema 2 counts Gold once per question. Schema 1 accumulated target-call counts; rebuild from saved calls instead of dividing by an assumed repeat count. The old `static_top10` field kept static rules enabled and cannot be relabeled as the current RRF comparison.
+- After rescoring, rebuild traces from captures covering the revised paths. The viewer checks Gold identity, targets, eligibility and `responses_sha256`, a digest of raw response hashes by query, mode and repetition. Pilot schema 4 requires this digest. Older traces without it require a matching summary in the original report. A mismatch makes stage coverage N/A and leaves retrieval scores unchanged.
 - Keep historical artifacts and identify the scorer commit when rescoring. Earlier stage range handling could overcount a following line; the current scorer uses Rust's half-open coordinates. Stage diagnostics use the same line or byte ranges as final scoring. SciFact requires a complete accepted evidence group. See the [stage scorer](metrics/gold-stages.mjs) and [matching reference](../docs/retrieval-only-qa-reference.md). Rescoring is not a new retrieval run.
 
 </details>

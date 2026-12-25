@@ -1,0 +1,37 @@
+{
+  "suite": "quarry20",
+  "version": 3,
+  "base_gold_sha256": "f346825e327f7570d5fac939afb82b0d2436cc538c21fa2556e0ba58f1fe55a1",
+  "review": "An independent AI review checked the two original questions against the pinned sources without consulting retrieval results. Published functions remain available for comparison.",
+  "tasks": {
+    "1372e5dd5ea2a9dfbe1aab7b164d63585d8f1d28-1::q1": {
+      "add_targets": [
+        {
+          "source_id": "review:63c9272bf419e7bf47b579c80cf6353cbb7243c0:http3/client.go:client.dialer:40-40",
+          "path": "http3/client.go",
+          "symbol": "client.dialer",
+          "start_line": 40,
+          "end_line": 40,
+          "start_byte": 758,
+          "end_byte": 857,
+          "sha256": "d4d39818d722523dfa6ffcf721c758c334b358aba9f0138759cb17aa6cecff17",
+          "reason": "The client.dialer field fixes the callback return type to quic.Session. newClient accepts it at line 58 and stores it at line 80. client.dial calls it at line 88."
+        }
+      ]
+    },
+    "137491916b9ea63a4e67c84a462c082aaf309830-1::q1": {
+      "reject": {
+        "source_ids": [
+          "preimage:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/roundtrip.go:RoundTripOpt:78-119",
+          "preimage:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/client.go:RoundTrip:209-267",
+          "preimage:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/client.go:dial:105-126",
+          "preimage:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/client.go:newClient:65-103",
+          "preimage:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/roundtrip.go:RoundTrip:122-124",
+          "preimage:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/roundtrip.go:getClient:126-157",
+          "preimage:d4293fb274084bc8fda54d39941c1856cf00d3ed:http3/request_writer.go:WriteRequest:41-91"
+        ],
+        "reason": "The question asks where to document RoundTripper and Dial. These seven implementation functions contain neither public API comment. Only the two comment and declaration spans in http3/roundtrip.go answer the question."
+      }
+    }
+  }
+}

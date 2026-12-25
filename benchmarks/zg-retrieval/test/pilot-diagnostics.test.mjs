@@ -59,7 +59,11 @@ const diagnosticReview = {
 const byteOptions = { entityByteRanges: true };
 
 test("Quarry shares SWE-QA line containment while passage scores still require bytes", () => {
-  assert.deepEqual(PILOT_QA_SCORING.quarry, QA_SCORING);
+  assert.deepEqual(PILOT_QA_SCORING.quarry, {
+    ...QA_SCORING,
+    file_match: "exact_relative_path",
+    evidence_roles_version: 1,
+  });
   const score = (suite, observations) =>
     summarizePilotEntity(observations, entry, suite).entity.recall_at_10;
   const observations = calls();
