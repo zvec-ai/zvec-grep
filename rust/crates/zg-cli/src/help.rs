@@ -201,13 +201,9 @@ Result options:
                                     Auto uses the daemon when online and scans directly when offline.
   --mode <direct|server|auto>       Select indexed query transport (default: auto)
 
-Indexed PDF results count each physical page once per group toward --limit.
-Hybrid search reranks the first 20 distinct PDF pages. Later pages keep their order.
-
-Use --preview none for one source line or short for a bounded snippet.
-For PDFs, full shows only the first matching indexed entity's text on the returned page.
-For other text, full shows the complete indexed entity.
-Detail adds metadata, outlines, and file grouping.
+Preview modes: none keeps one source line; short uses compact bounded source;
+full shows each complete indexed entity; detail adds metadata, outlines, and file grouping.
+Full previews do not expand beyond the matched entity.
 Image hits show one ranked path per line by default. Supported terminals make
 the path clickable. Use --preview detail for image format and byte count.
 Multi-query results start each nonempty group with its original query and position.
