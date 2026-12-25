@@ -62,6 +62,9 @@ fn request<'a>(
         path,
         formats,
         bytes: bytes.to_vec(),
+        multimodal_enabled: false,
+        max_raw_file_bytes: None,
+        max_media_bytes: None,
         signal: CancellationToken::new(),
         on_progress: None,
     }
@@ -101,7 +104,13 @@ async fn dependency_failure_is_scoped_to_source_kind_and_operation() {
         panic!("expected recovered PDF source");
     };
     let extracted = recovered
-        .extract(&path, &[FileFormat::Pdf], ChunkOptions::default(), false)
+        .extract(
+            &path,
+            &[FileFormat::Pdf],
+            ChunkOptions::default(),
+            false,
+            false,
+        )
         .expect("extract recovered PDF");
     assert_eq!(extracted.fragments.len(), 1);
     assert!(matches!(
@@ -164,7 +173,7 @@ async fn text_preparation_preserves_decoding_and_never_prepares_models() {
     };
     assert_eq!(source.text(), Some("# Heading\n\nContent"));
     let extracted = source
-        .extract(&path, formats, ChunkOptions::default(), false)
+        .extract(&path, formats, ChunkOptions::default(), false, false)
         .expect("extract Markdown");
     assert!(matches!(
         extracted.fragments[0].metadata.as_ref(),
@@ -212,6 +221,9 @@ async fn image_preparation_and_extraction_preserve_bytes_without_copying() {
             path: &path,
             formats,
             bytes,
+            multimodal_enabled: false,
+            max_raw_file_bytes: None,
+            max_media_bytes: None,
             signal: CancellationToken::new(),
             on_progress: None,
         })
@@ -223,13 +235,18 @@ async fn image_preparation_and_extraction_preserve_bytes_without_copying() {
     assert_eq!(source.text(), None);
 
     let extracted = source
-        .extract(&path, formats, ChunkOptions::default(), true)
+        .extract(&path, formats, ChunkOptions::default(), true, false)
         .expect("extract PNG");
     assert!(extracted.graph.is_none());
     assert_eq!(extracted.fragments.len(), 1);
     let entity = &extracted.fragments[0];
     assert_eq!(entity.source_range, Range::Full);
-    assert_eq!(entity.fragments, vec![Range::Full]);
+    assert_eq!(
+        entity.fragments,
+        vec![crate::extraction::ExtractedFragment::from_range(
+            Range::Full
+        )]
+    );
     assert_eq!(entity.metadata, None);
     let Content::Image(image) = &entity.content else {
         panic!("image content expected");

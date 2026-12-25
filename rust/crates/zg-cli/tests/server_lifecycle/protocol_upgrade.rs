@@ -315,6 +315,7 @@ fn stdio_bootstrap_replaces_a_legacy_daemon_before_mcp_connects() -> Result<(), 
             "zvec_grep_callees",
             "zvec_grep_callers",
             "zvec_grep_find_definition",
+            "zvec_grep_read_media",
             "zvec_grep_search"
         ]
     );

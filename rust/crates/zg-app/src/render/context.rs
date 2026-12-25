@@ -12,7 +12,7 @@ use zg_engine::api::context::{
     options::{CollectionKind, FileCategory},
     result::{
         ContentRange, ContextCoverage, ContextItem, ContextItemKind, ContextItemStatus,
-        EmptyReason, EntityMetadata, IndexResultGroup,
+        EmptyReason, EntityMetadata, IndexResultGroup, WordPageCompleteness,
     },
 };
 
@@ -21,8 +21,16 @@ use crate::{
     OutputOptions, PreviewMode,
     highlight::QueryHighlighter,
     output_path,
-    preview::{minimal_source_line, source_preview, split_lines, truncate_utf16 as truncate},
+    preview::{
+        minimal_preview_spans, minimal_source_line_with_span, source_preview, split_lines,
+        truncate_utf16 as truncate,
+    },
     theme::StatusTheme,
+};
+
+use super::{
+    compact::CompactRenderOverrides,
+    media_plan::{MediaDeliveryPlan, MediaMarkers},
 };
 
 pub(super) fn write(
@@ -30,11 +38,18 @@ pub(super) fn write(
     result: &ContextResult,
     options: OutputOptions,
     target: ContextTarget,
+    explicit_media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     let terminal = target.terminal();
     let theme = StatusTheme::new(options.color, terminal);
+    // CLI and MCP share short media references. Only MCP exposes signed handles.
+    let default_plan = explicit_media_plan
+        .is_none()
+        .then(|| MediaDeliveryPlan::for_text_output(result));
+    let media_plan = explicit_media_plan.or(default_plan.as_ref());
     if options.preview == PreviewMode::Detail {
-        return write_detail(writer, result, options, theme, target);
+        return write_detail(writer, result, options, theme, target, media_plan);
     }
     let heading_theme = terminal.then_some(theme);
     if result.group_results.is_empty() {
@@ -53,7 +68,20 @@ pub(super) fn write(
             &result.items,
             groups,
             heading_theme,
-            |writer, items| write_items(writer, items, &result.query, options, theme, target),
+            |writer, items, offset| {
+                write_items(
+                    writer,
+                    items,
+                    &result.query,
+                    options,
+                    theme,
+                    target,
+                    0,
+                    offset,
+                    media_plan,
+                    overrides,
+                )
+            },
         );
     }
     let groups = result
@@ -87,7 +115,20 @@ pub(super) fn write(
             &group.items,
             &group.result_groups,
             heading_theme,
-            |writer, items| write_items(writer, items, &group.query, options, theme, target),
+            |writer, items, offset| {
+                write_items(
+                    writer,
+                    items,
+                    &group.query,
+                    options,
+                    theme,
+                    target,
+                    index,
+                    offset,
+                    media_plan,
+                    overrides,
+                )
+            },
         )?;
     }
     Ok(())
@@ -99,10 +140,10 @@ fn write_rank_groups<W: Write>(
     items: &[ContextItem],
     groups: &[IndexResultGroup],
     heading_theme: Option<StatusTheme>,
-    mut render: impl FnMut(&mut W, &[ContextItem]) -> io::Result<()>,
+    mut render: impl FnMut(&mut W, &[ContextItem], usize) -> io::Result<()>,
 ) -> io::Result<()> {
     if groups.iter().filter(|group| group.item_count > 0).count() <= 1 {
-        return render(writer, items);
+        return render(writer, items, 0);
     }
     for (index, group) in groups
         .iter()
@@ -139,7 +180,7 @@ fn write_rank_groups<W: Write>(
                 .join(" + ");
             writeln!(writer, "{kinds} results")?;
         }
-        render(writer, slice)?;
+        render(writer, slice, group.item_start)?;
     }
     Ok(())
 }
@@ -185,7 +226,39 @@ impl ContextTarget {
     }
 }
 
-pub(super) fn item_location(
+fn header_range(item: &ContextItem, preview: PreviewMode) -> &ContentRange {
+    if preview == PreviewMode::None
+        && let Some(container) = &item.container
+    {
+        &container.range
+    } else {
+        &item.range
+    }
+}
+
+pub(super) fn write_ranked_header(
+    writer: &mut impl Write,
+    item: &ContextItem,
+    preview: PreviewMode,
+    theme: StatusTheme,
+    target: ContextTarget,
+    score: &str,
+) -> io::Result<()> {
+    let location = item_location(item, preview, theme, target);
+    let header = format!("#{}{score} {location}", item.rank);
+    if theme.color && matches!(preview, PreviewMode::Short | PreviewMode::Full) {
+        writeln!(writer, "\x1b[1;36m{header}\x1b[0m")?;
+    } else {
+        writeln!(writer, "{header}")?;
+    }
+    let range = header_range(item, preview);
+    if matches!(target, ContextTarget::Cli { .. }) && matches!(range, ContentRange::Word { .. }) {
+        super::write_word_fields(writer, item, range, theme)?;
+    }
+    Ok(())
+}
+
+fn item_location(
     item: &ContextItem,
     preview: PreviewMode,
     theme: StatusTheme,
@@ -204,11 +277,19 @@ pub(super) fn item_location(
         return label;
     }
 
-    let range = match preview {
-        PreviewMode::Detail => return path.to_string(),
-        PreviewMode::None => item.container.as_ref().map_or(&item.range, |c| &c.range),
-        PreviewMode::Short | PreviewMode::Full => &item.range,
-    };
+    if preview == PreviewMode::Detail {
+        return path.to_string();
+    }
+    let range = header_range(item, preview);
+    if matches!(range, ContentRange::Word { .. }) {
+        if matches!(target, ContextTarget::Cli { .. }) {
+            return path.to_string();
+        }
+        return format!(
+            "{path} {}",
+            super::compact::format_word_header_bracket(item, range)
+        );
+    }
     if matches!(range, ContentRange::Pdf { .. }) {
         return path.to_string();
     }
@@ -220,6 +301,7 @@ pub(super) fn item_location(
     format!("{path}:{}", range_label(range))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_items(
     writer: &mut impl Write,
     items: &[ContextItem],
@@ -227,16 +309,22 @@ fn write_items(
     options: OutputOptions,
     theme: StatusTheme,
     target: ContextTarget,
+    group_idx: usize,
+    offset: usize,
+    media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     if matches!(options.preview, PreviewMode::Short | PreviewMode::Full) {
-        return super::compact::write_items(writer, items, query, options, theme, target);
+        return super::compact::write_items(
+            writer, items, query, options, theme, target, group_idx, offset, media_plan, overrides,
+        );
     }
     if items.is_empty() {
         return writeln!(writer, "No matches.");
     }
     let highlighter = QueryHighlighter::new(query, theme.color);
     let mut previous_path_only = false;
-    for (position, item) in sorted(items.iter()).into_iter().enumerate() {
+    for (position, (item_idx, item)) in sorted_indexed(items).into_iter().enumerate() {
         let path_only = target.image_path(item);
         if position > 0 && !(path_only && previous_path_only) {
             writeln!(writer)?;
@@ -249,11 +337,19 @@ fn write_items(
         } else {
             String::new()
         };
-        let location = item_location(item, options.preview, theme, target);
-        writeln!(writer, "#{}{score} {location}", item.rank)?;
+        write_ranked_header(writer, item, options.preview, theme, target, &score)?;
         write_item_status(writer, item, options, theme)?;
         if !path_only {
-            write_item_preview(writer, item, options, &highlighter, theme)?;
+            write_item_preview(
+                writer,
+                item,
+                options,
+                &highlighter,
+                theme,
+                group_idx,
+                offset + item_idx,
+                media_plan,
+            )?;
         }
         if options.trace
             && let Some(trace) = trace(item)
@@ -278,26 +374,53 @@ pub(super) fn write_item_status(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn write_item_preview(
     writer: &mut impl Write,
     item: &ContextItem,
     options: OutputOptions,
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
+    group_idx: usize,
+    item_idx: usize,
+    media_plan: Option<&MediaDeliveryPlan>,
 ) -> io::Result<()> {
     let outline = outline_lines(item, options.preview);
-    let source = source_lines(item, options.preview, highlighter);
-    if let ContentRange::Pdf { pages, .. } = &item.range {
-        writeln!(
-            writer,
-            "{} {}",
-            theme.metadata_label("pages:"),
-            pages
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        )?;
+    let markers = MediaMarkers::new(&item.media, media_plan, (group_idx, item_idx));
+    let source = source_lines(item, options.preview, highlighter, &markers);
+    match &item.range {
+        ContentRange::Pdf { pages, .. } => {
+            writeln!(
+                writer,
+                "{} {}",
+                theme.metadata_label("pages:"),
+                pages
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )?;
+        }
+        ContentRange::Word { .. } if options.preview == PreviewMode::None => {
+            let (spans, truncated) = minimal_preview_spans(item);
+            if truncated
+                && let Some(agg) = item.locate_preview_pages(&spans)
+                && (!agg.verified_pages.is_empty() || !agg.coarse_evidence_pages.is_empty())
+            {
+                writeln!(
+                    writer,
+                    "{} {}",
+                    theme.metadata_label("preview_pages:"),
+                    super::compact::format_word_pages(
+                        &agg.verified_pages,
+                        &agg.coarse_evidence_pages,
+                        agg.completeness,
+                        &agg.unavailable_reasons,
+                    )
+                )?;
+            }
+        }
+        _ => {}
     }
     match &item.metadata {
         Some(EntityMetadata::Code(code)) => {
@@ -333,7 +456,14 @@ fn write_item_preview(
                 writeln!(writer, "{} {scope}", theme.metadata_label("scope:"))?;
             }
         }
-        Some(EntityMetadata::Markdown(_)) | None => {}
+        Some(EntityMetadata::Word(_) | EntityMetadata::Markdown(_)) | None => {}
+    }
+    if item.embedding_truncated {
+        writeln!(
+            writer,
+            "{} embedding_input_truncated",
+            theme.metadata_label("note:")
+        )?;
     }
     if !outline.is_empty() {
         writeln!(writer, "{}", theme.metadata_label("outline:"))?;
@@ -357,28 +487,18 @@ fn write_item_preview(
     for line in source {
         writeln!(writer, "{line}")?;
     }
+    if !markers.related.is_empty() {
+        writeln!(writer, "  {}", markers.related)?;
+    }
     Ok(())
 }
 
-fn write_detail(
+fn write_detail_header(
     writer: &mut impl Write,
     result: &ContextResult,
-    options: OutputOptions,
     theme: StatusTheme,
-    target: ContextTarget,
+    items: &[&ContextItem],
 ) -> io::Result<()> {
-    let heading_theme = target.terminal().then_some(theme);
-    let grouped = !result.group_results.is_empty();
-    let items: Vec<_> = if grouped {
-        result
-            .group_results
-            .iter()
-            .flat_map(|group| &group.items)
-            .collect()
-    } else {
-        result.items.iter().collect()
-    };
-    let highlighter = QueryHighlighter::new(&result.query, theme.color);
     let context = if result.workspace_index.is_some() {
         "workspace index"
     } else {
@@ -407,6 +527,30 @@ fn write_detail(
             .len()
             .to_string(),
     )?;
+    Ok(())
+}
+
+fn write_detail(
+    writer: &mut impl Write,
+    result: &ContextResult,
+    options: OutputOptions,
+    theme: StatusTheme,
+    target: ContextTarget,
+    media_plan: Option<&MediaDeliveryPlan>,
+) -> io::Result<()> {
+    let heading_theme = target.terminal().then_some(theme);
+    let grouped = !result.group_results.is_empty();
+    let items: Vec<_> = if grouped {
+        result
+            .group_results
+            .iter()
+            .flat_map(|group| &group.items)
+            .collect()
+    } else {
+        result.items.iter().collect()
+    };
+    let highlighter = QueryHighlighter::new(&result.query, theme.color);
+    write_detail_header(writer, result, theme, &items)?;
     if items.is_empty() {
         let reason = if result.diagnostics.empty_reason == Some(EmptyReason::NoSearchableFiles) {
             "No searchable files"
@@ -438,8 +582,18 @@ fn write_detail(
                 &group.items,
                 &group.result_groups,
                 heading_theme,
-                |writer, items| {
-                    write_detail_items(writer, items, options, theme, &highlighter, target)
+                |writer, items, offset| {
+                    write_detail_items(
+                        writer,
+                        items,
+                        options,
+                        theme,
+                        &highlighter,
+                        target,
+                        index,
+                        offset,
+                        media_plan,
+                    )
                 },
             )?;
         }
@@ -454,12 +608,26 @@ fn write_detail(
             &result.items,
             groups,
             heading_theme,
-            |writer, items| write_detail_items(writer, items, options, theme, &highlighter, target),
+            |writer, items, offset| {
+                write_detail_items(
+                    writer,
+                    items,
+                    options,
+                    theme,
+                    &highlighter,
+                    target,
+                    0,
+                    offset,
+                    media_plan,
+                )
+            },
         )?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn write_detail_items(
     writer: &mut impl Write,
     items: &[ContextItem],
@@ -467,22 +635,26 @@ fn write_detail_items(
     theme: StatusTheme,
     highlighter: &QueryHighlighter,
     target: ContextTarget,
+    group_idx: usize,
+    offset: usize,
+    media_plan: Option<&MediaDeliveryPlan>,
 ) -> io::Result<()> {
-    let mut files: Vec<Vec<&ContextItem>> = Vec::new();
-    for item in items {
+    let mut files: Vec<Vec<(usize, &ContextItem)>> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let item_idx = offset + index;
         if let Some(group) = files
             .iter_mut()
-            .find(|group| group[0].relative_path == item.relative_path)
+            .find(|group| group[0].1.relative_path == item.relative_path)
         {
-            group.push(item);
+            group.push((item_idx, item));
         } else {
-            files.push(vec![item]);
+            files.push(vec![(item_idx, item)]);
         }
     }
     files.sort_by_key(|group| {
         (
-            group.iter().map(|item| item.rank).min().unwrap_or(0),
-            &group[0].relative_path,
+            group.iter().map(|(_, item)| item.rank).min().unwrap_or(0),
+            &group[0].1.relative_path,
         )
     });
     for group in files {
@@ -491,9 +663,9 @@ fn write_detail_items(
             writer,
             theme,
             "File",
-            &theme.path(&item_location(group[0], options.preview, theme, target)),
+            &theme.path(&item_location(group[0].1, options.preview, theme, target)),
         )?;
-        for item in sorted(group) {
+        for (item_idx, item) in sorted_pairs(group) {
             let score = item.score.map_or(String::new(), |value| {
                 format!(" {}{}", theme.metadata_label("score="), score(value))
             });
@@ -501,37 +673,82 @@ fn write_detail_items(
                 writer,
                 "\n  {} {}{score}",
                 StatusTheme::accent(&format!("#{}", item.rank)),
-                summary(item)
+                summary(item, target)
             )?;
             let status = match item.status {
                 ContextItemStatus::Fresh => "fresh",
                 ContextItemStatus::PossiblyStale => "possibly_stale",
             };
-            if let ContentRange::Pdf { pages, .. } = &item.range {
-                writeln!(
-                    writer,
-                    "  {} {}",
-                    theme.metadata_label("Pages:"),
-                    pages
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )?;
-                if options.workspace_status != crate::WorkspaceStatus::Hidden {
-                    writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+            match &item.range {
+                ContentRange::Pdf { pages, .. } => {
+                    writeln!(
+                        writer,
+                        "  {} {}",
+                        theme.metadata_label("Pages:"),
+                        pages
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )?;
+                    if options.workspace_status != crate::WorkspaceStatus::Hidden {
+                        writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                    }
                 }
-            } else {
-                write!(
-                    writer,
-                    "  {} {}",
-                    theme.metadata_label("Range:"),
-                    range_label(&item.range)
-                )?;
-                if options.workspace_status != crate::WorkspaceStatus::Hidden {
-                    write!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                ContentRange::Word {
+                    verified_pages,
+                    coarse_evidence_pages,
+                    completeness,
+                    unavailable_reasons,
+                    ..
+                } => {
+                    match target {
+                        ContextTarget::Cli { .. } => {
+                            super::write_word_fields(writer, item, &item.range, theme)?;
+                        }
+                        ContextTarget::Mcp => writeln!(
+                            writer,
+                            "  {} {}",
+                            theme.metadata_label("Location:"),
+                            super::compact::format_word_header_bracket(item, &item.range)
+                        )?,
+                    }
+                    // Keep mixed evidence and incomplete pagination visible in detailed output.
+                    let extra_evidence = !verified_pages.is_empty()
+                        && (!coarse_evidence_pages.is_empty()
+                            || *completeness != WordPageCompleteness::Complete);
+                    if extra_evidence
+                        || (matches!(target, ContextTarget::Mcp)
+                            && (!verified_pages.is_empty() || !coarse_evidence_pages.is_empty()))
+                    {
+                        writeln!(
+                            writer,
+                            "  {} {}",
+                            theme.metadata_label("Pages:"),
+                            super::compact::format_word_pages(
+                                verified_pages,
+                                coarse_evidence_pages,
+                                *completeness,
+                                unavailable_reasons
+                            )
+                        )?;
+                    }
+                    if options.workspace_status != crate::WorkspaceStatus::Hidden {
+                        writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                    }
                 }
-                writeln!(writer)?;
+                _ => {
+                    write!(
+                        writer,
+                        "  {} {}",
+                        theme.metadata_label("Range:"),
+                        range_label(&item.range)
+                    )?;
+                    if options.workspace_status != crate::WorkspaceStatus::Hidden {
+                        write!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+                    }
+                    writeln!(writer)?;
+                }
             }
             if let Some(range) = matched_range(item) {
                 writeln!(
@@ -541,15 +758,16 @@ fn write_detail_items(
                     StatusTheme::accent(&range_label(range))
                 )?;
             }
-            for line in metadata_lines(item, theme) {
+            for line in metadata_lines(item, theme, target) {
                 writeln!(writer, "  {line}")?;
             }
             write_pdf_boxes(writer, item, theme)?;
+            let markers = MediaMarkers::new(&item.media, media_plan, (group_idx, item_idx));
             for (label, lines) in [
                 ("Outline", outline_lines(item, PreviewMode::Detail)),
                 (
                     "Source",
-                    source_lines(item, PreviewMode::Detail, highlighter),
+                    source_lines(item, PreviewMode::Detail, highlighter, &markers),
                 ),
             ] {
                 if !lines.is_empty() {
@@ -558,6 +776,14 @@ fn write_detail_items(
                         writeln!(writer, "    {line}")?;
                     }
                 }
+            }
+            if !markers.related.is_empty() {
+                writeln!(writer, "    {}", markers.related)?;
+            }
+            if matches!(target, ContextTarget::Mcp)
+                && let Some(plan) = media_plan
+            {
+                plan.write_lines(writer, &item.media, (group_idx, item_idx), "  ", theme)?;
             }
             if options.trace
                 && let Some(trace) = trace(item)
@@ -604,7 +830,7 @@ fn write_pdf_boxes(
     Ok(())
 }
 
-fn metadata_lines(item: &ContextItem, theme: StatusTheme) -> Vec<String> {
+fn metadata_lines(item: &ContextItem, theme: StatusTheme, target: ContextTarget) -> Vec<String> {
     if matches!(item.range, ContentRange::Pdf { .. }) {
         return vec![format!("{} text/native", theme.metadata_label("Kind:"))];
     }
@@ -645,12 +871,31 @@ fn metadata_lines(item: &ContextItem, theme: StatusTheme) -> Vec<String> {
                 lines.push(format!("{} {scope}", theme.metadata_label("Scope:")));
             }
         }
+        Some(EntityMetadata::Word(word)) => {
+            if matches!(target, ContextTarget::Mcp) {
+                lines.push(format!("{} word", theme.metadata_label("Kind:")));
+                if let Some(heading) = &word.heading {
+                    lines.push(format!("{} {heading}", theme.metadata_label("Heading:")));
+                }
+            }
+            if let Some(level) = word.level {
+                lines.push(format!(
+                    "{} {level}",
+                    theme.metadata_label("Heading level:")
+                ));
+            }
+            if matches!(target, ContextTarget::Mcp)
+                && let Some(scope) = &word.scope
+            {
+                lines.push(format!("{} {scope}", theme.metadata_label("Scope:")));
+            }
+        }
         None => {}
     }
     lines
 }
 
-fn summary(item: &ContextItem) -> String {
+fn summary(item: &ContextItem, target: ContextTarget) -> String {
     match &item.metadata {
         Some(EntityMetadata::Code(code)) => {
             let kind = code.symbol_type.map_or_else(|| "code".into(), enum_label);
@@ -662,6 +907,10 @@ fn summary(item: &ContextItem) -> String {
             .heading
             .as_ref()
             .map_or_else(|| "markdown".into(), |heading| format!("heading {heading}")),
+        Some(EntityMetadata::Word(_)) if matches!(target, ContextTarget::Cli { .. }) => {
+            "word".into()
+        }
+        Some(EntityMetadata::Word(word)) => word.location_label(),
         None => enum_label(item.kind),
     }
 }
@@ -684,20 +933,31 @@ fn source_lines(
     item: &ContextItem,
     preview: PreviewMode,
     highlighter: &QueryHighlighter,
+    markers: &MediaMarkers,
 ) -> Vec<String> {
     let source = source_preview(item, (preview == PreviewMode::None).then_some(1));
     let first = item.content_range.start_line();
+    let starts = std::iter::once(0)
+        .chain(item.content.match_indices('\n').map(|(i, _)| i + 1))
+        .skip(source.window.start);
     source
         .window
-        .map(|offset| {
+        .zip(starts)
+        .map(|(offset, line_start)| {
             let prefix = first.map_or(String::new(), |first| (first + offset).to_string());
             let line = source.lines[offset];
-            let text = if preview == PreviewMode::None {
-                minimal_source_line(item, offset, line)
+            let mut bounded = if preview == PreviewMode::None {
+                minimal_source_line_with_span(item, offset, line)
             } else {
-                line.to_owned()
+                crate::preview::BoundedLine {
+                    text: line.to_owned(),
+                    visible_in_line: 0..line.len(),
+                    truncated_before: false,
+                    truncated_after: false,
+                }
             };
-            format!("{prefix}\t{}", highlighter.highlight(&text))
+            markers.decorate(&mut bounded, line_start);
+            format!("{prefix}\t{}", highlighter.highlight(&bounded.text))
         })
         .collect()
 }
@@ -708,9 +968,14 @@ fn matched_range(item: &ContextItem) -> Option<&ContentRange> {
     })
 }
 
-fn sorted<'a>(items: impl IntoIterator<Item = &'a ContextItem>) -> Vec<&'a ContextItem> {
-    let mut items: Vec<_> = items.into_iter().collect();
-    items.sort_by_key(|item| (item.rank, item.range.start_line(), range_label(&item.range)));
+fn sorted_indexed(items: &[ContextItem]) -> Vec<(usize, &ContextItem)> {
+    let mut pairs: Vec<_> = items.iter().enumerate().collect();
+    pairs.sort_by_key(|(_, item)| (item.rank, item.range.start_line(), range_label(&item.range)));
+    pairs
+}
+
+fn sorted_pairs(mut items: Vec<(usize, &ContextItem)>) -> Vec<(usize, &ContextItem)> {
+    items.sort_by_key(|(_, item)| (item.rank, item.range.start_line(), range_label(&item.range)));
     items
 }
 
@@ -753,6 +1018,21 @@ fn range_label(range: &ContentRange) -> String {
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(",")
+            ),
+            ContentRange::Word {
+                verified_pages,
+                coarse_evidence_pages,
+                completeness,
+                unavailable_reasons,
+                ..
+            } => format!(
+                "pages:{}",
+                super::compact::format_word_pages(
+                    verified_pages,
+                    coarse_evidence_pages,
+                    *completeness,
+                    unavailable_reasons
+                )
             ),
             _ => "file".into(),
         },

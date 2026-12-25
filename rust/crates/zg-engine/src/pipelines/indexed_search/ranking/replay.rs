@@ -119,6 +119,7 @@ fn replay_rule_ablation() {
             id: "fts".into(),
             mode: crate::api::context::options::ContextRouteMode::Fts,
             query: case.query.clone(),
+            original_group_id: None,
         }];
         for &(name, policy) in variants() {
             let hits = rank_with_policy(

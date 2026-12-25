@@ -511,7 +511,11 @@ async fn public_tool_preview_matches_cli_without_changing_retrieval() {
                     request.arguments = args.as_object().cloned();
                     let reply = client.call_tool(request).await.expect("tool result");
                     assert!(!reply.is_error.unwrap_or(false));
-                    assert!(reply.structured_content.is_none());
+                    let structured = reply
+                        .structured_content
+                        .expect("search returns unified location structured_content");
+                    assert_eq!(structured["freshness"], super::freshness_label(&original));
+                    assert!(structured["items"].is_array());
                     assert_eq!(reply.content.len(), 1);
                     let ContentBlock::Text(content) = &reply.content[0] else { panic!("search returns text") };
                     let expected = cli_output(&original, if preview == Some("full") { PreviewMode::Full } else { PreviewMode::Short });
@@ -536,4 +540,212 @@ async fn public_tool_preview_matches_cli_without_changing_retrieval() {
             task.await.expect("server task").expect("server stop");
         }
     }).await.expect("tool tests terminate");
+}
+
+#[test]
+fn t30_freshness_stays_fresh_when_word_extraction_warnings_exist() {
+    use zg_engine::api::context::result::{
+        ContentRange, ContextMediaItem, LocalPageLocation, MediaKind, MediaRenderStatus,
+        WordPageCompleteness, WordPageUnavailableReason,
+    };
+
+    let mut reply: ContextResult =
+        serde_json::from_value(fixtures().remove(0).result).expect("result");
+    reply.freshness = Some("fresh".into());
+    reply.background_refresh = None;
+    reply.indexing = None;
+    reply.items.truncate(1);
+    let item = &mut reply.items[0];
+    item.relative_path = "report.docx".into();
+    item.range = ContentRange::Word {
+        verified_pages: Vec::new(),
+        coarse_evidence_pages: Vec::new(),
+        completeness: WordPageCompleteness::Unavailable,
+        unavailable_reasons: vec![WordPageUnavailableReason::LayoutEngineUnavailable],
+        start_byte_offset: 0,
+        end_byte_offset: item.content.len(),
+    };
+    item.content_range = item.range.clone();
+    item.excerpt_range = None;
+    item.media.push(ContextMediaItem {
+        anchor_byte_offset: None,
+        occurrence_id: "occ-broken-eq".into(),
+        kind: MediaKind::Formula,
+        blob_sha256: None,
+        mime: None,
+        width: None,
+        height: None,
+        byte_size: None,
+        alt_text: None,
+        title: None,
+        caption: None,
+        formula_linear: Some("a/0".into()),
+        formula_label: None,
+        render_status: MediaRenderStatus::Failed {
+            reason: "unsupported macro".into(),
+        },
+        projection_status: None,
+        location: zg_engine::api::context::result::MediaLocation::Word(
+            LocalPageLocation::Unavailable {
+                reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+            },
+        ),
+        handle: None,
+        workspace_root: None,
+    });
+
+    let formatted = format_search_result(&reply, SearchPreview::Short);
+    assert!(
+        formatted.starts_with("freshness: fresh\n"),
+        "extraction/pagination warnings must NOT mark a fresh index as possibly_stale: {formatted}"
+    );
+    assert!(
+        formatted.contains("extraction_warnings:"),
+        "extraction warnings must be rendered in an independent block: {formatted}"
+    );
+    assert!(
+        formatted.contains("layout_engine_unavailable"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("unsupported macro"), "{formatted}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mcp_docx_location_object_matches_schema_and_silences_disabled_pagination() {
+    use zg_engine::api::context::result::{
+        ContentRange, EntityMetadata, WordLocationPart, WordMetadata, WordPageCompleteness,
+        WordPageUnavailableReason,
+    };
+
+    let mut reply: ContextResult =
+        serde_json::from_value(fixtures().remove(0).result).expect("result");
+    reply.freshness = Some("fresh".into());
+    reply.background_refresh = None;
+    reply.indexing = None;
+    let template = reply.items[0].clone();
+
+    let make_item = |rank: usize, meta: WordMetadata| {
+        let mut item = template.clone();
+        item.rank = rank;
+        item.relative_path = "docs/msa.docx".into();
+        item.content = "赔偿上限条款正文".into();
+        item.range = ContentRange::Word {
+            verified_pages: Vec::new(),
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Unavailable,
+            unavailable_reasons: vec![WordPageUnavailableReason::PaginationDisabled],
+            start_byte_offset: 0,
+            end_byte_offset: item.content.len(),
+        };
+        item.content_range = item.range.clone();
+        item.excerpt_range = Some(item.range.clone());
+        item.metadata = Some(EntityMetadata::Word(meta));
+        item
+    };
+
+    reply.items = vec![
+        make_item(
+            1,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: WordLocationPart::Body,
+                body_para_range: Some((42, 45)),
+                approx_page: Some(8),
+                ..WordMetadata::default()
+            },
+        ),
+        make_item(
+            2,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: WordLocationPart::Table,
+                body_table_index: Some(2),
+                table_row_range: Some((1, 6)),
+                ..WordMetadata::default()
+            },
+        ),
+        make_item(
+            3,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: WordLocationPart::Comment,
+                author: Some("Legal".into()),
+                ..WordMetadata::default()
+            },
+        ),
+    ];
+
+    let tool_res = crate::search_result_to_tool_result(&reply, SearchPreview::Short);
+    let ContentBlock::Text(text) = &tool_res.content[0] else {
+        panic!("expected text block");
+    };
+    assert!(
+        !text.text.contains("extraction_warnings:")
+            && !text.text.contains("pagination_disabled")
+            && !text.text.contains("pages: unavailable"),
+        "disabled pagination must not emit warnings or unavailable page lines:\n{}",
+        text.text
+    );
+    assert!(
+        text.text
+            .contains("#1 docs/msa.docx [3. 违约责任 > 3.2.1 赔偿上限 | body p#42-45 | ~p.8]\n"),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text
+            .contains("#2 docs/msa.docx [3. 违约责任 > 3.2.1 赔偿上限 | table#2 r1-6]\n"),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text
+            .contains("#3 docs/msa.docx [3. 违约责任 > 3.2.1 赔偿上限 | comment by Legal]\n"),
+        "{}",
+        text.text
+    );
+
+    let structured = tool_res.structured_content.expect("structured content");
+    assert_eq!(structured["freshness"], "fresh");
+    assert_eq!(
+        structured["items"][0]["location"],
+        serde_json::json!({
+            "kind": "docx",
+            "label": "3. 违约责任 > 3.2.1 赔偿上限 | body p#42-45",
+            "section_path": ["3. 违约责任", "3.2.1 赔偿上限"],
+            "part": "body",
+            "index": "p#42-45",
+            "approx_page": 8
+        })
+    );
+    assert_eq!(
+        structured["items"][1]["location"],
+        serde_json::json!({
+            "kind": "docx",
+            "label": "3. 违约责任 > 3.2.1 赔偿上限 | table#2 r1-6",
+            "section_path": ["3. 违约责任", "3.2.1 赔偿上限"],
+            "part": "table",
+            "index": "table#2 r1-6"
+        })
+    );
+    assert!(
+        structured["items"][1]["location"]
+            .get("approx_page")
+            .is_none(),
+        "approx_page must be omitted when document lacks <w:lastRenderedPageBreak/>"
+    );
+    assert_eq!(
+        structured["items"][2]["location"],
+        serde_json::json!({
+            "kind": "docx",
+            "label": "3. 违约责任 > 3.2.1 赔偿上限 | comment by Legal",
+            "section_path": ["3. 违约责任", "3.2.1 赔偿上限"],
+            "part": "comment",
+            "author": "Legal"
+        })
+    );
 }

@@ -190,7 +190,7 @@ fn modern_http_discovery_tools_errors_and_remote_continuation() -> Result<(), Bo
                         .as_array()
                         .expect("valid test fixture")
                         .len(),
-                    if toolset == "agent" { 4 } else { 9 }
+                    if toolset == "agent" { 5 } else { 10 }
                 );
                 let search = result["result"]["tools"]
                     .as_array()
@@ -427,7 +427,25 @@ fn modern_http_missing_index_requires_selection_and_survives_request_completion(
     let workspace = TempDir::new()?;
     let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
     let port = guard.listen.parse::<SocketAddr>()?.port();
-    let original = json!({"name": "zvec_grep_search", "arguments": {"root": workspace.path(), "fts": ["needle"]}});
+    // S01 / T25: Pure FTS on a missing index stays strictly offline (complete NOT_FOUND, no setup).
+    let pure_fts_missing = rpc(&modern_post(
+        port,
+        "tools/call",
+        json!({"name": "zvec_grep_search", "arguments": {"root": workspace.path(), "fts": ["needle"]}}),
+        "",
+    )?);
+    assert_eq!(
+        pure_fts_missing["result"]["resultType"], "complete",
+        "{pure_fts_missing}"
+    );
+    assert_eq!(
+        pure_fts_missing["result"]["isError"], true,
+        "{pure_fts_missing}"
+    );
+    assert!(!workspace.path().join(".zvec-grep").exists());
+
+    // Hybrid query on a missing index triggers interactive model selection.
+    let original = json!({"name": "zvec_grep_search", "arguments": {"root": workspace.path(), "query": "needle"}});
     let selection = rpc(&modern_post(port, "tools/call", original.clone(), "")?);
     assert_eq!(
         selection["result"]["resultType"], "input_required",

@@ -1,6 +1,4 @@
-mod sections;
-
-use self::sections::{Heading, Section, split_sections};
+use crate::extraction::sectioning::{Heading, Section, split_sections};
 use crate::{
     EngineError,
     domain::{Content, EntityMetadata, MarkdownMetadata, Range},
@@ -339,7 +337,7 @@ mod tests {
                     .fragments
                     .iter()
                     .map(|fragment| {
-                        let content = match fragment {
+                        let content = match &fragment.range {
                             Range::Full => text.clone(),
                             Range::Byte(range) => crate::utils::slice_text(
                                 text,
@@ -348,12 +346,12 @@ mod tests {
                             )
                             .expect("fragment text")
                             .to_owned(),
-                            Range::Text(_) | Range::Pdf(_) => {
+                            Range::Text(_) | Range::Pdf(_) | Range::Word(_) => {
                                 panic!("entity-relative range expected")
                             }
                         };
                         serde_json::json!({
-                            "range": fragment,
+                            "range": &fragment.range,
                             "embedding": crate::extraction::vector_content_for_fragment(
                                 &Content::Text(content), entity.metadata.as_ref(), Some(maximum)
                             ),
@@ -506,13 +504,15 @@ mod tests {
             );
             let mut covered = vec![false; content.len()];
             for fragment in &entity.fragments {
-                let (start, end) = match fragment {
+                let (start, end) = match &fragment.range {
                     Range::Full => (0, content.len()),
                     Range::Byte(local) => (
                         usize::try_from(local.start_offset()).expect("fragment start"),
                         usize::try_from(local.end_offset()).expect("fragment end"),
                     ),
-                    Range::Text(_) | Range::Pdf(_) => panic!("fragments must store byte offsets"),
+                    Range::Text(_) | Range::Pdf(_) | Range::Word(_) => {
+                        panic!("fragments must store byte offsets")
+                    }
                 };
                 assert!(start < end && end <= content.len());
                 assert!(content.is_char_boundary(start) && content.is_char_boundary(end));
@@ -614,7 +614,8 @@ mod tests {
                 panic!("text entities")
             };
             assert!(right.contains("crossboundary"));
-            assert_eq!(second.fragments, [Range::Full]);
+            assert_eq!(second.fragments.len(), 1);
+            assert_eq!(second.fragments[0].range, Range::Full);
             assert!(left.ends_with(expected_end));
             assert_eq!(covered_content(&entities), text);
             assert_source_backed(&text, &entities);

@@ -4,7 +4,7 @@ use crate::{
     utils::{line_byte_offsets, utf16_len},
 };
 
-use crate::extraction::{ChunkOptions, ExtractedEntity, chunking::text_cut};
+use crate::extraction::{ChunkOptions, ExtractedEntity, ExtractedFragment, chunking::text_cut};
 
 const DEFAULT_TEXT_CHUNK_CHARS: usize = 3_600;
 const DEFAULT_TEXT_CHUNK_OVERLAP_CHARS: usize = 540;
@@ -29,7 +29,7 @@ pub(super) fn extract_plain_text_entities(
             source_map: None,
             content: Content::Text(chunk.text.to_owned()),
             metadata: None,
-            fragments: vec![Range::Full],
+            fragments: vec![ExtractedFragment::from_range(Range::Full)],
         })
         .collect()
 }

@@ -216,14 +216,14 @@ fn metadata_fragments(
             exported_as: Vec::new(),
         })),
         vec![
-            EntityFragment {
-                id: FragmentId::new(&id, 0),
-                range: Range::Byte(ByteRange::new(0, 15).expect("ordered byte offsets")),
-            },
-            EntityFragment {
-                id: FragmentId::new(&id, 1),
-                range: Range::Byte(ByteRange::new(20, 40).expect("ordered byte offsets")),
-            },
+            EntityFragment::simple(
+                FragmentId::new(&id, 0),
+                Range::Byte(ByteRange::new(0, 15).expect("ordered byte offsets")),
+            ),
+            EntityFragment::simple(
+                FragmentId::new(&id, 1),
+                Range::Byte(ByteRange::new(20, 40).expect("ordered byte offsets")),
+            ),
         ],
     )
     .expect("valid entity");
@@ -891,9 +891,8 @@ fn exact_symbol_lookup_deduplicates_large_fragment_sets() {
             // One entity alone fills a query batch; splitting must skip its
             // remaining fragments without hiding other matching entities.
             let fragments = (0..1100)
-                .map(|ordinal| EntityFragment {
-                    id: FragmentId::new(owner.id(), ordinal),
-                    range: Range::Full,
+                .map(|ordinal| {
+                    EntityFragment::simple(FragmentId::new(owner.id(), ordinal), Range::Full)
                 })
                 .collect();
             owner = Entity::new(

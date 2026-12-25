@@ -233,8 +233,14 @@ impl Reporter for Hits {
         searcher: &mut Searcher,
         input: Input<'_>,
     ) -> io::Result<SearchResult> {
-        // Only PDF entities share a per-file count across worker calls.
+        // Extracted entities share a per-file count across worker calls.
+        let excluded = self
+            .source
+            .as_mut()
+            .map(|source| std::mem::take(&mut source.excluded))
+            .unwrap_or_default();
         let mut sink = MatchSink {
+            excluded_ranges: &excluded,
             keep_cr: self.keep_cr,
             matcher,
             signal: self.signal.as_ref(),
@@ -244,13 +250,160 @@ impl Reporter for Hits {
             source_matches: self.source.as_mut(),
             count_truncated: &self.truncated,
         };
-        input.search(searcher, matcher, &mut sink)?;
+        match input {
+            Input::Bytes(bytes) if self.options.invert_match && !excluded.is_empty() => {
+                let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+                search_extracted_inverted_with_exclusions(
+                    matcher, searcher, text, &excluded, &mut sink,
+                )?;
+            }
+            input => input.search(searcher, matcher, &mut sink)?,
+        }
         self.count = sink.count;
         Ok(SearchResult::from_match(!self.is_empty()))
     }
 }
 
+fn overlaps_excluded(
+    excluded: &[std::ops::Range<usize>],
+    abs_start: usize,
+    abs_end: usize,
+) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let idx = excluded.partition_point(|r| r.end <= abs_start);
+    let Some(cand) = excluded.get(idx) else {
+        return false;
+    };
+    if abs_start == abs_end {
+        cand.start <= abs_start && abs_start < cand.end
+    } else {
+        cand.start < abs_end
+    }
+}
+
+struct ForwardMatchedLines<'a, M> {
+    signal: Option<&'a tokio_util::sync::CancellationToken>,
+    matcher: &'a M,
+    excluded_ranges: &'a [std::ops::Range<usize>],
+    matched_lines: std::collections::BTreeSet<usize>,
+}
+
+impl<M: Matcher> Sink for ForwardMatchedLines<'_, M> {
+    type Error = io::Error;
+
+    fn matched(
+        &mut self,
+        _searcher: &grep::searcher::Searcher,
+        matched: &SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        if self
+            .signal
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Ok(false);
+        }
+        let bytes = matched.bytes();
+        let base_line = matched
+            .line_number()
+            .and_then(|line| usize::try_from(line).ok())
+            .ok_or_else(|| io::Error::other("search match has no representable line number"))?;
+        let base_offset = usize::try_from(matched.absolute_byte_offset())
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.matcher
+            .find_iter(bytes, |found| {
+                if overlaps_excluded(
+                    self.excluded_ranges,
+                    base_offset + found.start(),
+                    base_offset + found.end(),
+                ) {
+                    return true;
+                }
+                let start_line_delta = bytes[..found.start()]
+                    .split(|b| *b == b'\n')
+                    .count()
+                    .saturating_sub(1);
+                let end_excl = if found.end() > found.start() && bytes[found.end() - 1] == b'\n' {
+                    found.end() - 1
+                } else {
+                    found.end()
+                };
+                let end_line_delta = bytes[..end_excl]
+                    .split(|b| *b == b'\n')
+                    .count()
+                    .saturating_sub(1);
+                for delta in start_line_delta..=end_line_delta {
+                    self.matched_lines.insert(base_line + delta);
+                }
+                true
+            })
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(true)
+    }
+}
+
+fn search_extracted_inverted_with_exclusions<M: Matcher>(
+    matcher: &M,
+    searcher: &Searcher,
+    text: &str,
+    excluded_ranges: &[std::ops::Range<usize>],
+    sink: &mut MatchSink<'_, M>,
+) -> io::Result<()> {
+    // 1. Run a forward pass with `excluded_ranges` filtering FIRST so synthetic Word table framing
+    //    separators (`| `, ` | `, ` |`) never mark a line as matched before inversion (D04).
+    let mut forward = ForwardMatchedLines {
+        signal: sink.signal,
+        matcher,
+        excluded_ranges,
+        matched_lines: std::collections::BTreeSet::new(),
+    };
+    grep::searcher::SearcherBuilder::new()
+        .multi_line(searcher.multi_line())
+        .line_number(true)
+        .line_terminator(searcher.line_terminator())
+        .build()
+        .search_slice(matcher, text.as_bytes(), &mut forward)?;
+
+    // 2. Emit every line that had ZERO genuine non-synthetic matches, honoring `max_count`,
+    //    `stop_on_nonmatch`, and cancellation identically to ripgrep's inverted line selection.
+    let mut byte_offset = 0usize;
+    let mut recorded_in_entity = false;
+    for (idx, line_bytes) in text.as_bytes().split_inclusive(|b| *b == b'\n').enumerate() {
+        if sink
+            .signal
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            break;
+        }
+        let line_number = idx + 1;
+        if forward.matched_lines.contains(&line_number) {
+            if sink.options.stop_on_nonmatch && (sink.count > 0 || recorded_in_entity) {
+                break;
+            }
+            byte_offset += line_bytes.len();
+            continue;
+        }
+        let selection =
+            grep::matcher::Match::new(0, trim_line_terminator(line_bytes, sink.keep_cr).len());
+        let line_text = std::str::from_utf8(line_bytes).ok();
+        let line_starts = line_text.map(line_byte_offsets).unwrap_or_default();
+        recorded_in_entity = true;
+        if !sink.record(
+            line_text.map(|t| (t, line_starts.as_slice())),
+            line_number,
+            byte_offset,
+            selection,
+        )? {
+            break;
+        }
+        byte_offset += line_bytes.len();
+    }
+    Ok(())
+}
+
 struct MatchSink<'a, M> {
+    excluded_ranges: &'a [Range<usize>],
     // Git's LF-delimited output preserves CR in a CRLF blob.
     keep_cr: bool,
     signal: Option<&'a tokio_util::sync::CancellationToken>,
@@ -306,6 +459,14 @@ impl<M: Matcher> Sink for MatchSink<'_, M> {
         let multiline = searcher.multi_line_with_matcher(self.matcher);
         self.matcher
             .find_iter(bytes, |found| {
+                // Reject matches overlapping synthetic framing separators before grouping/counting (D04).
+                if overlaps_excluded(
+                    self.excluded_ranges,
+                    line_offset + found.start(),
+                    line_offset + found.end(),
+                ) {
+                    return true;
+                }
                 // Multiline matching may report several matches on the same line.
                 // Keep one source span per overlapping group of matching lines,
                 // so max-count has the same line-based meaning as ripgrep.
@@ -408,7 +569,7 @@ impl<M: Matcher> MatchSink<'_, M> {
             return Ok(false);
         }
         let match_ranges = self
-            .match_ranges(text, line_starts, content_start, content_end)?
+            .match_ranges(text, line_starts, content_start, content_end, line_offset)?
             .into_iter()
             .map(map_range)
             .collect::<io::Result<Vec<_>>>()?;
@@ -428,6 +589,7 @@ impl<M: Matcher> MatchSink<'_, M> {
         line_starts: &[usize],
         start: usize,
         end: usize,
+        line_offset: usize,
     ) -> io::Result<Vec<TextRange>> {
         if self.options.invert_match {
             return Ok(Vec::new());
@@ -439,7 +601,11 @@ impl<M: Matcher> MatchSink<'_, M> {
                 if found.start() >= end {
                     return false;
                 }
-                if found.start() < found.end()
+                if !overlaps_excluded(
+                    self.excluded_ranges,
+                    line_offset + found.start(),
+                    line_offset + found.end(),
+                ) && found.start() < found.end()
                     && text.is_char_boundary(found.start())
                     && text.is_char_boundary(found.end())
                 {

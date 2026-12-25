@@ -40,6 +40,7 @@ use super::{
     pipeline::{RequestEmbeddingRuntime, SearchEmbeddingRuntime},
 };
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn context(
     indexing: &WorkspaceIndexService,
     models: &ModelRuntimeManager,
@@ -60,6 +61,11 @@ pub(crate) async fn context(
     let requested_root = resolve_directory(options.root.as_deref())?;
     let refresh_completed = prepared.is_some();
     let request = super::context::prepare_search(options, prepared).await?;
+    // Enforce pure-FTS offline validation BEFORE workspace lookup or refresh scheduling (S01 / T25).
+    let effective_refresh = options.effective_refresh_policy(
+        request.uses_vectors(),
+        crate::api::context::options::RefreshPolicy::Wait,
+    )?;
     let Some((source_root, layout)) = find_nearest_workspace(&requested_root)? else {
         return Err(workspace_index_unavailable(
             &requested_root,
@@ -67,7 +73,7 @@ pub(crate) async fn context(
         ));
     };
     if !refresh_completed
-        && options.waits_for_refresh()
+        && effective_refresh == crate::api::context::options::RefreshPolicy::Wait
         && indexing
             .workspace_needs_refresh(&source_root, &layout, &wait, options.signal.clone())
             .await?
@@ -82,7 +88,7 @@ pub(crate) async fn context(
             .await?;
     }
     let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
-    let allows_writer = !options.waits_for_refresh();
+    let allows_writer = effective_refresh != crate::api::context::options::RefreshPolicy::Wait;
     let lock = match acquire_read_source(
         &source_root,
         &layout,
@@ -499,6 +505,7 @@ pub(in crate::pipelines) fn refresh_options(
         signal: options.signal.clone(),
         configured_endpoints_only: options.configured_endpoints_only,
         allow_remote: options.allow_remote,
+        allow_remote_media: options.allow_remote_media,
         authorized_remote: options.refresh_authorizations().to_vec(),
         embedding_concurrency: options.embedding_concurrency,
         lock_timeout_ms: options.lock_timeout_ms,

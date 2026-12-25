@@ -859,6 +859,7 @@ fn qoder_manages_owned_permissions_and_both_clients() {
         "zvec_grep_callers",
         "zvec_grep_callees",
         "zvec_grep_find_definition",
+        "zvec_grep_read_media",
     ] {
         assert!(
             parsed["permissions"]["allow"]
@@ -970,7 +971,8 @@ fn qoder_force_drops_unmanaged_always_allow_tools() {
             "zvec_grep_rg",
             "zvec_grep_callers",
             "zvec_grep_callees",
-            "zvec_grep_find_definition"
+            "zvec_grep_find_definition",
+            "zvec_grep_read_media"
         ])
     );
     run_ok(
@@ -984,6 +986,125 @@ fn qoder_force_drops_unmanaged_always_allow_tools() {
             "mcp__zvec_grep__zvec_grep_search",
             "mcp__zvec_grep__zvec_grep_find_definition"
         ])
+    );
+    let allow = installed["permissions"]["allow"]
+        .as_array()
+        .expect("permissions.allow");
+    for perm in [
+        "mcp__zvec_grep__zvec_grep_search",
+        "mcp__zvec_grep__zvec_grep_rg",
+        "mcp__zvec_grep__zvec_grep_callers",
+        "mcp__zvec_grep__zvec_grep_callees",
+        "mcp__zvec_grep__zvec_grep_read_media",
+    ] {
+        assert!(
+            allow.iter().any(|rule| rule == perm),
+            "S09: missing managed permission {perm} in {allow:?}"
+        );
+    }
+}
+
+#[test]
+fn s09_qoder_upgrade_from_v3_adds_read_media_permission_and_uninstall_preserves_user_rules() {
+    let temporary = TempDir::new().expect("tempdir");
+    let home = temporary.path().join(".qoder");
+    let settings = home.join("settings.json");
+    let ide = home.join("mcp.json");
+    fs::create_dir_all(&home).expect("mkdir");
+    // Simulate a legacy v3 Qoder install with 4 managed tools, one user-owned search rule,
+    // and one custom Bash rule.
+    fs::write(
+        &settings,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "zvec_grep": {
+                    "command": temporary.path().join("old").join(format!("zg{}", std::env::consts::EXE_SUFFIX)),
+                    "args": ["--server", "--stdio"],
+                    "timeout": 120_000,
+                    "trust": true,
+                    "description": "Managed by zg install; managed permissions=zvec_grep_rg,zvec_grep_callers,zvec_grep_callees",
+                    "alwaysAllow": [
+                        "zvec_grep_search",
+                        "zvec_grep_rg",
+                        "zvec_grep_callers",
+                        "zvec_grep_callees",
+                        "user_custom_tool"
+                    ]
+                }
+            },
+            "permissions": {
+                "allow": [
+                    "Bash(git status)",
+                    "mcp__zvec_grep__zvec_grep_search",
+                    "mcp__zvec_grep__zvec_grep_rg",
+                    "mcp__zvec_grep__zvec_grep_callers",
+                    "mcp__zvec_grep__zvec_grep_callees"
+                ]
+            }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write legacy settings");
+
+    // Upgrade (reinstall) twice to confirm idempotency and unified permission ownership.
+    for _ in 0..2 {
+        run_ok(
+            zg().args(["--install", "--target", "qoder", "--yes"])
+                .env("QODER_CONFIG_DIR", &home)
+                .env("QODER_IDE_MCP_PATH", &ide),
+        );
+    }
+
+    let upgraded = json(&settings);
+    let always = upgraded["mcpServers"]["zvec_grep"]["alwaysAllow"]
+        .as_array()
+        .expect("alwaysAllow");
+    assert!(
+        always.iter().any(|v| v == "zvec_grep_read_media"),
+        "{always:?}"
+    );
+    assert!(always.iter().any(|v| v == "user_custom_tool"), "{always:?}");
+    let allow = upgraded["permissions"]["allow"]
+        .as_array()
+        .expect("permissions.allow");
+    assert_eq!(
+        allow
+            .iter()
+            .filter(|v| *v == "mcp__zvec_grep__zvec_grep_read_media")
+            .count(),
+        1,
+        "reinstall must add read_media permission exactly once: {allow:?}"
+    );
+    let desc = upgraded["mcpServers"]["zvec_grep"]["description"]
+        .as_str()
+        .expect("description");
+    assert!(
+        desc.contains("zvec_grep_read_media"),
+        "ownership description must track newly added read_media permission: {desc}"
+    );
+    assert!(
+        !desc.contains("zvec_grep_search"),
+        "pre-existing user-owned search permission must NOT be claimed by installer: {desc}"
+    );
+
+    // Uninstall removes all installer-owned permissions (including read_media) while preserving
+    // user-owned `Bash(git status)` and `mcp__zvec_grep__zvec_grep_search`!
+    run_ok(
+        zg().args(["--uninstall", "--target", "qoder", "--yes"])
+            .env("QODER_CONFIG_DIR", &home)
+            .env("QODER_IDE_MCP_PATH", &ide),
+    );
+    let removed = json(&settings);
+    assert!(removed["mcpServers"].get("zvec_grep").is_none());
+    let remaining_allow: Vec<&str> = removed["permissions"]["allow"]
+        .as_array()
+        .expect("remaining allow")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        remaining_allow,
+        vec!["Bash(git status)", "mcp__zvec_grep__zvec_grep_search"]
     );
 }
 

@@ -190,6 +190,7 @@ is required. Use -g 'auth.ts' to select files by name.
 Result options:
   --limit <n>                       Maximum results per group (default: 7)
   --preview <none|short|full|detail> Indexed output detail (default: short)
+  --export-media <dir>              Save embedded images and rendered formulas from Word hits
   --color <auto|always|never>       Color output (default: auto)
   --debug                           Print diagnostics to stderr
   --trace                           Include per-hit indexed search trace
@@ -204,6 +205,14 @@ Result options:
 Preview modes: none keeps one source line; short uses compact bounded source;
 full shows each complete indexed entity; detail adds metadata, outlines, and file grouping.
 Full previews do not expand beyond the matched entity.
+Word previews show [image:M1] and [formula:M2] at visible anchors. Numbers are
+local to the search. --export-media writes each distinct image once and reports
+its number and path on stderr. Use zg --media <handle> -o <path> with a signed
+MCP handle and --rendition preview (default) or persisted. Existing files are
+never overwritten. The section field shows the heading path when available.
+The location field identifies the document part and range.
+For example, "location: body paragraphs=68-72 page_approx=4" refers to paragraphs
+68 through 72 near page 4. Verified pages use page=4.
 Image hits show one ranked path per line by default. Supported terminals make
 the path clickable. Use --preview detail for image format and byte count.
 Multi-query results start each nonempty group with its original query and position.
@@ -717,9 +726,10 @@ Documents and data:
   rst       .rst
   text      .txt
   toml      .toml
+  word      .docx (native headings, tables, formulas, images; no OCR)
   xml       .xml
   yaml      .yaml, .yml
-  Markdown and PDF preserve heading structure; other formats use text chunks.
+  Markdown, PDF, and Word preserve heading structure; other formats use text chunks.
   PDF results include physical page numbers. Scanned pages require a text layer.
 
 Images (with an image-capable model):
@@ -738,7 +748,7 @@ Skipped binary types:
   ---------  ----------------------------------------------------------
   Archives   .zip, .tar, .gz, .bz2, .xz, .7z, .rar
   Compiled   .exe, .dll, .dylib, .so, .a, .o, .obj, .wasm, .class, .jar
-  Documents  .doc, .docx, .ppt, .pptx, .xls, .xlsx
+  Documents  .doc, .docm, .dotx, .dotm, .ppt, .pptx, .xls, .xlsx
   Media      .mp3, .mp4, .mov, .avi, .mkv
   Databases  .db, .sqlite
   Binary content in a text or code file is also skipped.
@@ -749,6 +759,7 @@ Indexing rules:
   -----  --------
   Code   1 MiB
   Text   256 MiB
+  Word   64 MiB
   Data   16 MiB
   Image  10 MiB
   Empty files are skipped. Use --max-filesize to override the scan size limit.

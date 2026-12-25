@@ -919,6 +919,7 @@ impl WorkspaceRuntimeManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn search_with_watcher(
         &self,
         engine: &ZvecGrep,
@@ -930,11 +931,18 @@ impl WorkspaceRuntimeManager {
         }
         if request.rg {
             return Ok(DaemonContextReply {
-                result: engine.context(request).await?,
+                result: Box::pin(engine.context(request)).await?,
                 watcher_reconciled: false,
             });
         }
         let activity = self.existing_activity(request.root.as_deref())?;
+        if request.is_pure_fts() {
+            let policy = zg_engine::authorization::resolve_search_refresh_policy(
+                &request,
+                RefreshPolicy::Background,
+            )?;
+            request.refresh = Some(policy);
+        }
         let policy = normalize_query_refresh(&mut request);
         let options = IndexOptions {
             root: request.root.clone(),
@@ -942,6 +950,7 @@ impl WorkspaceRuntimeManager {
             signal: request.signal.clone(),
             configured_endpoints_only: request.configured_endpoints_only,
             allow_remote: request.allow_remote,
+            allow_remote_media: request.allow_remote_media,
             authorized_remote: request.refresh_authorizations().to_vec(),
             embedding_concurrency: request.embedding_concurrency,
             lock_timeout_ms: request.lock_timeout_ms,
@@ -953,7 +962,7 @@ impl WorkspaceRuntimeManager {
             // Query first so our own refresh cannot lock out the current-index read.
             // A successful query also proves that this operation is not creating an index.
             let before = SearchFreshness::capture(activity.as_ref());
-            let mut reply = engine.context(request).await?;
+            let mut reply = Box::pin(engine.context(request)).await?;
             let mut options = options;
             options.root = Some(reply.root.clone());
             reply.background_refresh = Some(if policy == RefreshPolicy::Off {
@@ -1013,7 +1022,7 @@ impl WorkspaceRuntimeManager {
         // Resident Wait reconciles delivered watcher events. OS notifications
         // still in flight belong to a later refresh, not a second disk scan.
         let before = SearchFreshness::capture(refresh_activity.as_ref());
-        let mut reply = engine.prepared_context_after_refresh(prepared).await?;
+        let mut reply = Box::pin(engine.prepared_context_after_refresh(prepared)).await?;
         let after = SearchFreshness::after_read(refresh_activity.as_ref(), &reply);
         reply.background_refresh = Some("idle".to_owned());
         Ok(self.finalize_search_reply(reply, before, after))
@@ -1215,6 +1224,13 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
         &self,
         mut request: ContextOptions,
     ) -> Result<Vec<zg_engine::authorization::QueryAuthorization>, EngineError> {
+        if request.is_pure_fts() {
+            zg_engine::authorization::resolve_search_refresh_policy(
+                &request,
+                RefreshPolicy::Background,
+            )?;
+            return Ok(Vec::new());
+        }
         if !request.rg && normalize_query_refresh(&mut request) == RefreshPolicy::Wait {
             let start = tokio::time::Instant::now();
             wait_for_search_refresh(
@@ -2433,10 +2449,7 @@ mod tests {
         use zg_engine::{
             ZvecGrep,
             api::{
-                context::{
-                    ContextOptions,
-                    options::{ContextRoute, ContextRouteMode, RefreshPolicy},
-                },
+                context::{ContextOptions, options::RefreshPolicy},
                 index::options::{Device, EmbeddingModelSpec, ScanRulesUpdate},
             },
         };
@@ -2483,10 +2496,7 @@ mod tests {
             &engine,
             ContextOptions {
                 root: Some(child.clone()),
-                routes: vec![ContextRoute {
-                    mode: ContextRouteMode::Fts,
-                    query: "needle".into(),
-                }],
+                query: Some("needle".into()),
                 refresh: Some(RefreshPolicy::Wait),
                 auto_update: false,
                 ..ContextOptions::default()
@@ -2707,6 +2717,7 @@ mod tests {
             rebuild: true,
             reset_paths: true,
             allow_remote: true,
+            allow_remote_media: true,
             save_workspace_grant: true,
             embedding_concurrency: Some(8),
             lock_timeout_ms: Some(500),
@@ -2740,6 +2751,7 @@ mod tests {
                 model: "qwen/text-embedding-v4".into(),
                 endpoint: "https://once.example.test/embedding".into(),
                 endpoint_host: "once.example.test".into(),
+                data_scopes: vec![zg_engine::authorization::AuthorizationDataScope::TextCode],
             }],
             scan: ScanRulesUpdate {
                 globs: Some(vec!["*.rs".into()]),
@@ -2789,6 +2801,7 @@ mod tests {
             assert_eq!(calls[1].embedding_concurrency, Some(8));
             assert_eq!(calls[1].fts.as_ref(), Some(&fts));
             assert_eq!(calls[1].auto_code_filter, Some(false));
+            assert!(calls[1].allow_remote_media);
             let watched = &calls[2];
             assert_eq!(
                 watched,
@@ -2958,6 +2971,440 @@ mod tests {
             assert_eq!(calls[2].changes, [IndexChange::Upsert("changed.rs".into())]);
         }
         manager.shutdown_all().await.expect("shutdown");
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(bytes: &[u8]) -> u32 {
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in bytes {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        (s2 << 16) | s1
+    }
+
+    fn test_four_color_png_16x16() -> Vec<u8> {
+        let mut raw = Vec::with_capacity(16 * (1 + 16 * 3));
+        for y in 0..16u8 {
+            raw.push(0); // filter = None
+            for x in 0..16u8 {
+                let rgb = match (x < 8, y < 8) {
+                    (true, true) => [220, 40, 40],
+                    (false, true) => [40, 200, 40],
+                    (true, false) => [40, 80, 220],
+                    (false, false) => [230, 200, 30],
+                };
+                raw.extend_from_slice(&rgb);
+            }
+        }
+        let mut zlib = Vec::with_capacity(2 + 5 + raw.len() + 4);
+        zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+        let len = u16::try_from(raw.len()).expect("raw png len");
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let write_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&u32::try_from(data.len()).expect("chunk len").to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut crc_input = Vec::with_capacity(4 + data.len());
+            crc_input.extend_from_slice(tag);
+            crc_input.extend_from_slice(data);
+            out.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
+        };
+
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&16u32.to_be_bytes());
+        ihdr.extend_from_slice(&16u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        write_chunk(&mut png, b"IHDR", &ihdr);
+        write_chunk(&mut png, b"IDAT", &zlib);
+        write_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn build_store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let offset = u32::try_from(out.len()).expect("zip offset");
+            let crc = crc32_ieee(data);
+            let size = u32::try_from(data.len()).expect("zip size");
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).expect("name len");
+
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = u32::try_from(out.len()).expect("cd offset");
+        let cd_size = u32::try_from(cd.len()).expect("cd size");
+        let count = u16::try_from(entries.len()).expect("entry count");
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn s02_r3_real_daemon_watcher_blocks_unauthorized_docx_image_and_formula_with_zero_image_uploads()
+     {
+        use axum::{Json, Router, extract::State, routing::post};
+        use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
+        use zg_engine::authorization::{AuthorizationDataScope, grant_with_scopes};
+
+        struct MockQwenCounters {
+            text_inputs: AtomicUsize,
+            image_inputs: AtomicUsize,
+        }
+
+        type ObservedIndexOutcome = Result<(), (String, String)>;
+
+        struct ObservingZvecGrepExecutor {
+            inner: super::ZvecGrepIndexExecutor,
+            outcomes: Arc<Mutex<Vec<ObservedIndexOutcome>>>,
+        }
+
+        #[async_trait]
+        impl IndexExecutor for ObservingZvecGrepExecutor {
+            async fn index(&self, options: IndexOptions) -> Result<IndexResult, EngineError> {
+                let res = self.inner.index(options).await;
+                let summary = match &res {
+                    Ok(_) => Ok(()),
+                    Err(err) => Err((err.code().to_owned(), err.message().to_owned())),
+                };
+                self.outcomes.lock().expect("outcomes").push(summary);
+                res
+            }
+        }
+
+        async fn handle_embed(
+            State(counters): State<Arc<MockQwenCounters>>,
+            Json(body): Json<serde_json::Value>,
+        ) -> Json<serde_json::Value> {
+            let dim = usize::try_from(body["parameters"]["dimension"].as_u64().unwrap_or(1024))
+                .unwrap_or(1024);
+            let contents = body["input"]["contents"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let embeddings: Vec<serde_json::Value> = contents
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    if item.get("image").is_some() {
+                        counters.image_inputs.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        counters.text_inputs.fetch_add(1, Ordering::SeqCst);
+                    }
+                    serde_json::json!({
+                        "index": idx,
+                        "embedding": vec![0.25f32; dim],
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "output": { "embeddings": embeddings } }))
+        }
+
+        // Watchers only use locally configured endpoints and credentials.
+        // Isolate the mock service from the user's config and other tests.
+        const CHILD: &str = "ZG_TEST_DOCX_WATCHER_HOME";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let home = tempdir().expect("home");
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "workspace_runtime::tests::s02_r3_real_daemon_watcher_blocks_unauthorized_docx_image_and_formula_with_zero_image_uploads", "--nocapture"])
+                .env(CHILD, home.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("ZVEC_GREP_HOME", home.path())
+                .env("ZVEC_GREP_API_KEY", "test-api-key")
+                .env_remove("ZVEC_GREP_ENDPOINT")
+                .status().expect("isolated watcher test");
+            assert!(status.success());
+            return;
+        };
+
+        let counters = Arc::new(MockQwenCounters {
+            text_inputs: AtomicUsize::new(0),
+            image_inputs: AtomicUsize::new(0),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock qwen");
+        let addr = listener.local_addr().expect("addr");
+        let endpoint = format!("http://{addr}/embeddings");
+        let app = Router::new()
+            .route("/embeddings", post(handle_embed))
+            .with_state(Arc::clone(&counters));
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let png = test_four_color_png_16x16();
+
+        let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let pure_docx = build_store_zip(&[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", root_rels),
+            (
+                "word/document.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Pure text GeoMath specification without media.</w:t></w:r></w:p></w:body></w:document>"#,
+            ),
+            ("word/media/unused.png", &png),
+        ]);
+        std::fs::write(root.join("pure.docx"), &pure_docx).expect("write pure docx");
+
+        let model_ref = "qwen/qwen3-vl-embedding";
+        let config = PathBuf::from(home).join(".zvec-grep");
+        std::fs::create_dir_all(&config).expect("config directory");
+        std::fs::write(
+            config.join("config.json"),
+            serde_json::json!({"version": 1, "models": { (model_ref): {"endpoint": endpoint} }})
+                .to_string(),
+        )
+        .expect("configure mock endpoint");
+        // Persist a TEXT-ONLY workspace grant (NO `document_media`!).
+        grant_with_scopes(
+            &root,
+            Some(model_ref),
+            Some(&endpoint),
+            &[AuthorizationDataScope::TextCode],
+        )
+        .expect("text-only grant");
+
+        let engine = Arc::new(zg_engine::ZvecGrep::new());
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = Arc::new(ObservingZvecGrepExecutor {
+            inner: super::ZvecGrepIndexExecutor { engine },
+            outcomes: Arc::clone(&outcomes),
+        });
+        let (sender, receiver) = mpsc::channel(8);
+        let watchers = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager =
+            WorkspaceRuntimeManager::new(executor, watchers.clone(), SchedulerConfig::default());
+
+        // Step 1: The initial manual index uses one-time media consent.
+        // Subsequent watcher requests must start with fresh options.
+        let initial = manager
+            .submit_index(
+                IndexOptions {
+                    root: Some(root.clone()),
+                    embedding: Some(EmbeddingModelSpec {
+                        reference: model_ref.to_owned(),
+                        revision: None,
+                        cache_dir: None,
+                        endpoint: Some(endpoint.clone()),
+                        device: Device::Auto,
+                    }),
+                    api_key: Some("test-api-key".to_owned()),
+                    allow_remote: true,
+                    allow_remote_media: true,
+                    ..IndexOptions::default()
+                },
+                true,
+            )
+            .await
+            .expect("initial submit");
+        assert_eq!(
+            initial.job.state,
+            crate::job_scheduler::JobState::Succeeded,
+            "initial pure-text index must succeed: {:?}",
+            initial.job.error
+        );
+        assert!(counters.text_inputs.load(Ordering::SeqCst) >= 1);
+        assert_eq!(counters.image_inputs.load(Ordering::SeqCst), 0);
+
+        // Step 2: Drop an embedded-image DOCX while watcher is running -> REAL WorkspaceIndexService
+        // automatically constructs RemoteMediaAuthGate and blocks upload with ZERO image requests!
+        let img_docx = build_store_zip(&[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", root_rels),
+            (
+                "word/_rels/document.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.png"/></Relationships>"#,
+            ),
+            (
+                "word/document.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Figure 1: System topology.</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig1" descr="Topology"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#,
+            ),
+            ("word/media/fig1.png", &png),
+        ]);
+        std::fs::write(root.join("added_img.docx"), &img_docx).expect("write img docx");
+        sender
+            .send(WorkspaceChangeBatch {
+                changes: vec![WorkspaceChange::Upsert("added_img.docx".into())],
+            })
+            .await
+            .expect("send img change");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while outcomes.lock().expect("outcomes").len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("watcher image job finishes");
+        manager.inner.scheduler.wait_for_root_idle(&root).await;
+        {
+            let guard = outcomes.lock().expect("outcomes");
+            let (code, message) = guard[1]
+                .as_ref()
+                .expect_err("S02-R3: watcher MUST reject unauthorized embedded image DOCX");
+            assert_eq!(code.as_str(), EngineError::PERMISSION_DENIED);
+            assert!(
+                message.contains("document_media"),
+                "expected document_media consent error, got: {message}"
+            );
+        }
+        assert_eq!(
+            counters.image_inputs.load(Ordering::SeqCst),
+            0,
+            "S02-R3: ZERO image payloads may be sent to remote server by unauthorized watcher!"
+        );
+
+        // Step 3: Drop an OMML formula DOCX while watcher is running -> rendered formula PNG is
+        // ALSO blocked by REAL WorkspaceIndexService's RemoteMediaAuthGate with ZERO image uploads!
+        let formula_docx = build_store_zip(&[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", root_rels),
+            (
+                "word/document.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMathPara><m:oMath><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath></m:oMathPara></w:p></w:body></w:document>"#,
+            ),
+        ]);
+        std::fs::write(root.join("added_formula.docx"), &formula_docx).expect("write formula docx");
+        sender
+            .send(WorkspaceChangeBatch {
+                changes: vec![WorkspaceChange::Upsert("added_formula.docx".into())],
+            })
+            .await
+            .expect("send formula change");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while outcomes.lock().expect("outcomes").len() < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("watcher formula job finishes");
+        manager.inner.scheduler.wait_for_root_idle(&root).await;
+        {
+            let guard = outcomes.lock().expect("outcomes");
+            let (code, message) = guard[2]
+                .as_ref()
+                .expect_err("S02-R3: watcher MUST reject unauthorized OMML formula PNG");
+            assert_eq!(code.as_str(), EngineError::PERMISSION_DENIED);
+            assert!(
+                message.contains("document_media"),
+                "expected document_media consent error for formula, got: {message}"
+            );
+        }
+        assert_eq!(
+            counters.image_inputs.load(Ordering::SeqCst),
+            0,
+            "S02-R3: ZERO formula PNG payloads may be sent before DocumentMedia consent!"
+        );
+
+        // Step 4: Explicitly grant `DocumentMedia`, then deliver watcher update -> BOTH upload!
+        grant_with_scopes(
+            &root,
+            Some(model_ref),
+            Some(&endpoint),
+            &[
+                AuthorizationDataScope::TextCode,
+                AuthorizationDataScope::DocumentMedia,
+            ],
+        )
+        .expect("grant media scope");
+        sender
+            .send(WorkspaceChangeBatch {
+                changes: vec![
+                    WorkspaceChange::Upsert("added_img.docx".into()),
+                    WorkspaceChange::Upsert("added_formula.docx".into()),
+                ],
+            })
+            .await
+            .expect("send authorized media changes");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while outcomes.lock().expect("outcomes").len() < 4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("authorized watcher job finishes");
+        manager.inner.scheduler.wait_for_root_idle(&root).await;
+        {
+            let guard = outcomes.lock().expect("outcomes");
+            assert!(
+                guard[3].is_ok(),
+                "authorized watcher job must succeed after DocumentMedia grant: {:?}",
+                guard[3]
+            );
+        }
+        assert!(
+            counters.image_inputs.load(Ordering::SeqCst) >= 2,
+            "expected both image and rendered formula PNG to embed after DocumentMedia grant, got {}",
+            counters.image_inputs.load(Ordering::SeqCst)
+        );
+
+        manager.shutdown_all().await.expect("shutdown");
+        server_task.abort();
     }
 
     #[tokio::test]

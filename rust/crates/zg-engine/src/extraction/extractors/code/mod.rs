@@ -82,10 +82,7 @@ fn extract_code(
     collect_graph: bool,
 ) -> Result<ExtractionOutput, EngineError> {
     if !super::is_code_source(source.formats) {
-        return Ok(ExtractionOutput {
-            fragments: Vec::new(),
-            graph: None,
-        });
+        return Ok(ExtractionOutput::simple(Vec::new(), None));
     }
     let (max_chars, overlap_chars) = resolve_options(options)?;
 
@@ -96,15 +93,12 @@ fn extract_code(
     {
         let fragments = extract_script_blocks(source, max_chars, overlap_chars)?;
         return if fragments.is_empty() {
-            Ok(ExtractionOutput {
-                fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
-                graph: None,
-            })
+            Ok(ExtractionOutput::simple(
+                extract_plain_code_entities(source, max_chars, overlap_chars),
+                None,
+            ))
         } else {
-            Ok(ExtractionOutput {
-                fragments,
-                graph: None,
-            })
+            Ok(ExtractionOutput::simple(fragments, None))
         };
     }
 
@@ -336,10 +330,10 @@ fn assemble_output(
             .is_collecting()
             .then(|| partition_walk(graph_context, entity_heads))
             .filter(|graph| !graph.directives.is_empty());
-        return ExtractionOutput {
-            fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
-            graph: partitioned,
-        };
+        return ExtractionOutput::simple(
+            extract_plain_code_entities(source, max_chars, overlap_chars),
+            partitioned,
+        );
     }
     // The symbol table is complete now, so partitioning resolves forward
     // references as readily as backward ones. A walk that recorded nothing
@@ -347,10 +341,7 @@ fn assemble_output(
     let partitioned = graph_context
         .is_collecting()
         .then(|| partition_walk(graph_context, entity_heads));
-    ExtractionOutput {
-        fragments: output,
-        graph: partitioned,
-    }
+    ExtractionOutput::simple(output, partitioned)
 }
 
 fn grammar(format: FileFormat, jsx: bool) -> Option<Language> {
@@ -415,10 +406,10 @@ fn fallback_output(
     max_chars: usize,
     overlap_chars: usize,
 ) -> ExtractionOutput {
-    ExtractionOutput {
-        fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
-        graph: None,
-    }
+    ExtractionOutput::simple(
+        extract_plain_code_entities(source, max_chars, overlap_chars),
+        None,
+    )
 }
 
 // The flags carry independent extraction facts; the entity is the one place

@@ -119,6 +119,10 @@ fn search_help_describes_preview_modes_and_stable_defaults() {
     assert!(help.contains("Recursive discovery skips workspace storage"));
     assert!(help.contains("Ripgrep treats .git as hidden"));
     assert!(help.contains("default: short"));
+    assert!(help.contains("--export-media <dir>"));
+    assert!(help.contains("[image:M1] and [formula:M2]"));
+    assert!(help.contains("--media <handle> -o <path>"));
+    assert!(help.contains("location: body paragraphs=68-72 page_approx=4"));
     assert!(help.contains("Image hits show one ranked path per line by default"));
     assert!(help.contains("--preview detail for image format and byte count"));
     assert!(!help.contains("--human"));

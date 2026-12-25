@@ -2,22 +2,32 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use super::{
+    LocalPageLocation, MediaKind, MediaProjectionStatus, MediaRenderStatus,
+    WordDocumentPaginationStatus,
+};
+
 // Keep variants in alphabetical order.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EntityMetadata {
     Code(CodeMetadata),
     Markdown(MarkdownMetadata),
+    Word(WordMetadata),
 }
 
 impl EntityMetadata {
     /// Returns the metadata fields stored separately in the underlying storage
     /// and available for query filtering across all entity kinds.
     pub(crate) fn index_schema() -> impl Iterator<Item = IndexField> {
-        [CodeMetadata::INDEX_FIELDS, MarkdownMetadata::INDEX_FIELDS]
-            .into_iter()
-            .flatten()
-            .copied()
+        [
+            CodeMetadata::INDEX_FIELDS,
+            MarkdownMetadata::INDEX_FIELDS,
+            WordMetadata::INDEX_FIELDS,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
     }
 }
 
@@ -271,6 +281,327 @@ pub struct MarkdownMetadata {
 }
 
 impl IndexedMetadata for MarkdownMetadata {
+    const INDEX_FIELDS: &'static [IndexField] = &[];
+}
+
+// --- Word ---
+
+/// Structural unit kind for a Word (`.docx`) entity.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordUnitKind {
+    #[default]
+    Section,
+    Body,
+    Table,
+    Formula,
+    Footnote,
+    Endnote,
+    MediaProxy,
+    Media,
+}
+
+/// Canonical OOXML container part reported in structured Word (`.docx`) locations.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordLocationPart {
+    #[default]
+    Body,
+    Table,
+    Header,
+    Footer,
+    Footnote,
+    Comment,
+    Textbox,
+}
+
+impl WordLocationPart {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::Table => "table",
+            Self::Header => "header",
+            Self::Footer => "footer",
+            Self::Footnote => "footnote",
+            Self::Comment => "comment",
+            Self::Textbox => "textbox",
+        }
+    }
+}
+
+/// Lightweight attachment reference stored on a Word section/body/proxy entity linking it
+/// to a persisted file-level [`super::MediaOccurrence`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordAttachedMedia {
+    pub occurrence_id: String,
+    pub kind: MediaKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_linear: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_label: Option<String>,
+    pub location: LocalPageLocation,
+    pub render_status: MediaRenderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_status: Option<MediaProjectionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_byte_offset: Option<usize>,
+}
+
+/// External hyperlink metadata preserved on a Word entity (D13).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordEntityHyperlink {
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
+}
+
+/// Footnote or endnote citation site inside a Word section/body entity (D13).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordNoteCitation {
+    pub note_id: i64,
+    pub is_endnote: bool,
+    pub byte_offset: usize,
+}
+
+/// Persisted structured cell provenance for a Word table (D14 / v2.2 §3.4 / T07).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordTableCellMeta {
+    pub row_index: u32,
+    pub col_index: u32,
+    pub row_span: u32,
+    pub col_span: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_master: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_logical_header: bool,
+    /// Entity-local UTF-8 byte range (`start..end`) of this cell's canonical text.
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Persisted structured Word table record preserving multi-table sections, merges,
+/// logical header rows, and nested child table parent coordinates (D14 / v2.2 §3.4 / T07).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordTableMeta {
+    pub table_id: u32,
+    /// One-based ordinal among direct `<w:tbl>` children of `word/document.xml <w:body>`,
+    /// aligned with `python-docx` (`doc.tables[body_table_index - 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_table_index: Option<u32>,
+    pub col_count: u32,
+    pub logical_header_rows: u32,
+    /// Parent `(table_id, row_index, col_index)` when nested inside another table cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_cell: Option<(u32, u32, u32)>,
+    /// Entity-local UTF-8 byte range of the rendered table.
+    pub start: usize,
+    pub end: usize,
+    /// Entity-local UTF-8 byte range of contiguous logical header rows (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_range: Option<(usize, usize)>,
+    /// Bounded logical header text carried across entity partitions when a long table spans
+    /// multiple untitled body entities so continuation fragments retain vector header context (D15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_header_text: Option<String>,
+    /// Entity-local rendered row ranges `(row_index, is_logical_header, start, end)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_ranges: Vec<(u32, bool, usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<WordTableCellMeta>,
+}
+
+/// Structural metadata stored alongside a Word (`.docx`) entity.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WordMetadata {
+    pub heading: Option<String>,
+    pub level: Option<usize>,
+    /// Ancestor heading path joined by `::` (same convention as [`MarkdownMetadata::scope`]).
+    pub scope: Option<String>,
+    /// Owning section breadcrumb for media/formula/proxy entities without injecting
+    /// heading text into retrieval proxy vector prefixes (D16 / D22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_section_path: Option<String>,
+    #[serde(default)]
+    pub unit_kind: WordUnitKind,
+    /// True for retrieval-only proxy entities (e.g. text-only formula/alt-text proxies) that
+    /// must be skipped by `--rg` literal search (v2.2 §7.2 / T13).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retrieval_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_header_rows: Option<u32>,
+    /// Full structured table provenance for every table (including multi-table sections
+    /// and nested tables) inside this entity (D14).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<WordTableMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_media: Vec<WordAttachedMedia>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<WordEntityHyperlink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_citations: Vec<WordNoteCitation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagination_status: Option<WordDocumentPaginationStatus>,
+    /// Canonical Word container part (`body | table | header | footer | footnote | comment | textbox`).
+    pub location_part: WordLocationPart,
+    /// Inclusive one-based `<w:body>/<w:p>` paragraph range aligned with `python-docx`
+    /// (`doc.paragraphs[start - 1 .. end]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_para_range: Option<(u32, u32)>,
+    /// One-based `<w:body>/<w:tbl>` ordinal aligned with `python-docx` (`doc.tables[index - 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_table_index: Option<u32>,
+    /// Inclusive one-based row range (`r1-6`) within the owning table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_row_range: Option<(u32, u32)>,
+    /// One-based cached page derived strictly from `<w:lastRenderedPageBreak/>`, omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approx_page: Option<u32>,
+    /// Comment author when `location_part == WordLocationPart::Comment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+impl WordMetadata {
+    /// Ordered heading breadcrumb segments from root ancestor to current section heading.
+    #[must_use]
+    pub fn section_path_segments(&self) -> Vec<String> {
+        let mut segments = Vec::new();
+        if let Some(scope) = self.scope.as_deref() {
+            for seg in scope.split("::") {
+                let trimmed = seg.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_owned());
+                }
+            }
+        }
+        if let Some(heading) = self.heading.as_deref() {
+            let trimmed = heading.trim();
+            if !trimmed.is_empty() {
+                segments.push(trimmed.to_owned());
+            }
+        }
+        if segments.is_empty()
+            && let Some(owner) = self.owner_section_path.as_deref()
+        {
+            let sep = if owner.contains(" > ") {
+                " > "
+            } else if owner.contains(" → ") {
+                " → "
+            } else {
+                "::"
+            };
+            for seg in owner.split(sep) {
+                let trimmed = seg.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_owned());
+                }
+            }
+        }
+        segments
+    }
+
+    /// Formatted display breadcrumb (`scope > heading`, `heading`, `scope`, or `owner_section_path`).
+    #[must_use]
+    pub fn section_path(&self) -> Option<String> {
+        let segments = self.section_path_segments();
+        (!segments.is_empty()).then(|| segments.join(" > "))
+    }
+
+    /// Compact `python-docx`-aligned structural index (e.g. `p#42-45`, `table#2 r1-6`, `fn#1`).
+    #[must_use]
+    pub fn location_index(&self) -> Option<String> {
+        match self.location_part {
+            WordLocationPart::Body => self.body_para_range.map(|(start, end)| {
+                if start == end {
+                    format!("p#{start}")
+                } else {
+                    format!("p#{start}-{end}")
+                }
+            }),
+            WordLocationPart::Table => {
+                let rows = self.table_row_range.map(|(start, end)| {
+                    if start == end {
+                        format!("r{start}")
+                    } else {
+                        format!("r{start}-{end}")
+                    }
+                });
+                match (self.body_table_index, rows) {
+                    (Some(t), Some(r)) => Some(format!("table#{t} {r}")),
+                    (Some(t), None) => Some(format!("table#{t}")),
+                    (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                }
+            }
+            WordLocationPart::Footnote => self.note_id.map(|id| {
+                if self.unit_kind == WordUnitKind::Endnote {
+                    format!("en#{id}")
+                } else {
+                    format!("fn#{id}")
+                }
+            }),
+            WordLocationPart::Comment
+            | WordLocationPart::Header
+            | WordLocationPart::Footer
+            | WordLocationPart::Textbox => None,
+        }
+    }
+
+    /// Single-line structural location label (without approximate or verified page suffix), e.g.:
+    /// - `3. 违约责任 > 3.2.1 赔偿上限 | body p#42-45`
+    /// - `3. 违约责任 > 3.2.1 赔偿上限 | table#2 r1-6`
+    /// - `3. 违约责任 > 3.2.1 赔偿上限 | comment by Legal`
+    #[must_use]
+    pub fn location_label(&self) -> String {
+        let part = self.location_part;
+        let index = self.location_index();
+        let part_segment = match part {
+            WordLocationPart::Body => match index {
+                Some(idx) => format!("body {idx}"),
+                None => "body".to_owned(),
+            },
+            WordLocationPart::Table => index.unwrap_or_else(|| "table".to_owned()),
+            WordLocationPart::Comment => match self.author.as_deref().map(str::trim) {
+                Some(author) if !author.is_empty() => format!("comment by {author}"),
+                _ => "comment".to_owned(),
+            },
+            WordLocationPart::Footnote => match index {
+                Some(idx) => format!("footnote {idx}"),
+                None => "footnote".to_owned(),
+            },
+            WordLocationPart::Header => "header".to_owned(),
+            WordLocationPart::Footer => "footer".to_owned(),
+            WordLocationPart::Textbox => "textbox".to_owned(),
+        };
+        match self.section_path() {
+            Some(section) => format!("{section} | {part_segment}"),
+            None => part_segment,
+        }
+    }
+}
+
+impl IndexedMetadata for WordMetadata {
     const INDEX_FIELDS: &'static [IndexField] = &[];
 }
 

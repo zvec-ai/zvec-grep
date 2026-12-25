@@ -80,6 +80,7 @@ unicode-segmentation = "1.13.3"
 uuid.workspace = true
 zg-engine-macros = { path = "macros" }
 zg-host-native = { path = "../zg-host-native" }
+zg-ooxml = { path = "../zg-ooxml" }
 zg-pattern = { path = "pattern" }
 zg-pdfium = { path = "../zg-pdfium" }
 zg-llama-native = { path = "../zg-llama-native" }
@@ -98,10 +99,12 @@ ort = { workspace = true, features = ["directml"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
+image.workspace = true
 # Count SQLite VM instructions in graph query performance regression tests.
 rusqlite = { version = "0.37", features = ["hooks"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing-subscriber.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

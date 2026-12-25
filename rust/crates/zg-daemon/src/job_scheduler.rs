@@ -651,6 +651,7 @@ fn requires_separate_job(options: &IndexOptions) -> bool {
         || options.api_key.is_some()
         || options.runtime_api_key.is_some()
         || options.allow_remote
+        || options.allow_remote_media
         || !options.authorized_remote.is_empty()
         || options.save_workspace_grant
 }

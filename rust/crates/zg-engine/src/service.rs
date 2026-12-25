@@ -10,6 +10,7 @@ use crate::{
         definitions::{DefinitionOptions, DefinitionResult},
         index::{IndexOptions, IndexResult},
         info::{DropResult, InfoOptions, InfoResult},
+        media::{ReadMediaOptions, ReadMediaResult, read_media_async},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
     },
     models::ModelRuntimeManager,
@@ -75,6 +76,15 @@ impl EngineService {
             )
             .await
         }
+    }
+
+    pub(crate) async fn read_media(
+        &self,
+        options: ReadMediaOptions,
+    ) -> Result<ReadMediaResult, EngineError> {
+        self.ensure_open()?;
+        let cache = self.read_session_cache();
+        read_media_async(options, cache, Some(&self.indexing.writers)).await
     }
 
     pub(crate) async fn find_definition(

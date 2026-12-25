@@ -281,33 +281,22 @@ fn execute_plan_with_runtime(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> 
 
 #[cfg(target_os = "macos")]
 fn may_initialize_metal(plan: &CliPlan) -> bool {
-    use zg_engine::api::context::options::{ContextRouteMode, RefreshPolicy};
-
     match plan {
         CliPlan::Query {
             mode,
             request,
             path_lookup,
-            prompt_for_missing_index,
             ..
         } => {
             if *mode == ClientMode::Server || *path_lookup {
                 return false;
             }
-            // Positional and hybrid queries both include a vector route. Background
-            // refresh becomes off when auto mode falls back to a direct query.
-            let read_only_fts = request.query.is_none()
-                && request.queries.is_empty()
-                && !request.routes.is_empty()
-                && request
-                    .routes
-                    .iter()
-                    .all(|route| route.mode == ContextRouteMode::Fts)
-                && matches!(
-                    request.refresh,
-                    Some(RefreshPolicy::Off | RefreshPolicy::Background)
-                );
-            *prompt_for_missing_index || !read_only_fts
+            // Pure FTS queries run strictly offline: never build indexes or load local models (S01 / T25).
+            if request.is_pure_fts() {
+                return false;
+            }
+            // Positional and hybrid queries both include a vector route.
+            true
         }
         CliPlan::Index {
             mode, operation, ..
@@ -320,6 +309,7 @@ fn may_initialize_metal(plan: &CliPlan) -> bool {
         | CliPlan::Rg(_)
         | CliPlan::FindDefinition { .. }
         | CliPlan::Relationships { .. }
+        | CliPlan::ReadMedia { .. }
         | CliPlan::Status { .. }
         | CliPlan::Auth(_)
         | CliPlan::Config(_)
@@ -365,12 +355,19 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
             home,
             request,
         } => execute_relationships(direction, mode, home.as_deref(), request, color).await,
+        CliPlan::ReadMedia {
+            mode,
+            home,
+            request,
+            output,
+        } => execute_read_media(mode, home.as_deref(), request, output.as_deref()).await,
         CliPlan::Query {
             mode,
             home,
             request,
             path_lookup,
             prompt_for_missing_index,
+            export_media,
             output,
         } => {
             Box::pin(execute_request(
@@ -379,6 +376,7 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
                 *request,
                 path_lookup,
                 prompt_for_missing_index,
+                export_media.as_deref(),
                 output,
             ))
             .await
@@ -397,39 +395,64 @@ async fn execute_plan(plan: CliPlan) -> Result<ExitCode, Box<dyn Error>> {
             output,
         } => execute_status(mode, home.as_deref(), request, check_ready, output).await,
         CliPlan::Config(args) => execute_config(args),
-        CliPlan::Auth(args) => {
-            let root = args
-                .root
-                .as_deref()
-                .ok_or_else(|| io::Error::other("auth root is required"))?;
-            if matches!(args.action, zg_cli::AuthAction::Revoke) {
-                let count = zg_engine::authorization::revoke_all(root)?;
-                zg_cli::write_authorization_revoke_with_options(
-                    zg_cli::stdout(),
-                    count,
-                    output_options().color,
-                    zg_cli::stdout_supports_ansi(),
-                )?;
-                return Ok(ExitCode::SUCCESS);
-            }
-            if matches!(args.action, zg_cli::AuthAction::Grant { .. }) {
-                zg_engine::authorization::grant(root)?;
-            }
-            let status = zg_engine::authorization::status_snapshot(root)?;
-            zg_cli::write_authorization_status(
-                zg_cli::stdout(),
-                &status,
-                args.color.unwrap_or_default(),
-                zg_cli::stdout_supports_ansi(),
-            )?;
-            Ok(())
-        }
+        CliPlan::Auth(args) => execute_auth(&args),
         CliPlan::Server(plan) => execute_server_plan(plan).await,
         CliPlan::Install(args) => execute_install_plan(&args).await,
         CliPlan::Uninstall(args) => zg_cli::execute_uninstall(&args).map_err(Into::into),
         CliPlan::Rg(_) | CliPlan::Standalone(_) | CliPlan::Help(_) | CliPlan::Version => Ok(()),
     }?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn execute_auth(args: &zg_cli::AuthArgs) -> Result<(), Box<dyn Error>> {
+    let root = args
+        .root
+        .as_deref()
+        .ok_or_else(|| io::Error::other("auth root is required"))?;
+    if matches!(args.action, zg_cli::AuthAction::Revoke) {
+        let count = zg_engine::authorization::revoke_all(root)?;
+        zg_cli::write_authorization_revoke_with_options(
+            zg_cli::stdout(),
+            count,
+            output_options().color,
+            zg_cli::stdout_supports_ansi(),
+        )?;
+        return Ok(());
+    }
+    if let zg_cli::AuthAction::Grant { allow_media, .. } = args.action {
+        if !allow_media && args.embedding.is_some() != args.endpoint.is_some() {
+            return Err(io::Error::other(
+                "Specify both --embedding and --endpoint for a destination-specific grant",
+            )
+            .into());
+        }
+        if !allow_media && args.embedding.is_none() && args.endpoint.is_none() {
+            zg_engine::authorization::grant(root)?;
+        } else {
+            let scopes = if allow_media {
+                vec![
+                    zg_engine::authorization::AuthorizationDataScope::TextCode,
+                    zg_engine::authorization::AuthorizationDataScope::DocumentMedia,
+                ]
+            } else {
+                vec![zg_engine::authorization::AuthorizationDataScope::TextCode]
+            };
+            zg_engine::authorization::grant_with_scopes(
+                root,
+                args.embedding.as_deref(),
+                args.endpoint.as_deref(),
+                &scopes,
+            )?;
+        }
+    }
+    let status = zg_engine::authorization::status_snapshot(root)?;
+    zg_cli::write_authorization_status(
+        zg_cli::stdout(),
+        &status,
+        args.color.unwrap_or_default(),
+        zg_cli::stdout_supports_ansi(),
+    )?;
+    Ok(())
 }
 
 fn execute_config(args: zg_cli::ConfigArgs) -> Result<(), Box<dyn Error>> {
@@ -684,12 +707,201 @@ async fn execute_relationships(
     Ok(())
 }
 
+/// Publish a complete image without overwriting an existing file or following a destination symlink.
+fn save_media(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.persist_noclobber(dest).map_err(|err| err.error)?;
+    Ok(())
+}
+
+async fn execute_read_media(
+    mode: ClientMode,
+    home: Option<&Path>,
+    request: zg_engine::api::media::ReadMediaOptions,
+    output: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let media = fetch_media(mode, home, request).await?;
+    let mut stdout = zg_cli::stdout();
+    if let Some(dest) = output {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        save_media(dest, &media.bytes)?;
+        writeln!(
+            stdout,
+            "Saved {} ({}, {}x{}, {} bytes, resized={}) -> {}",
+            media.occurrence_id,
+            media.mime,
+            media.width,
+            media.height,
+            media.byte_size,
+            media.resized,
+            dest.display()
+        )?;
+    } else {
+        writeln!(
+            stdout,
+            "file: {}\noccurrence: {}\nmime: {}\ndimensions: {}x{}\nbytes: {}\nresized: {}",
+            media.relative_path.display(),
+            media.occurrence_id,
+            media.mime,
+            media.width,
+            media.height,
+            media.byte_size,
+            media.resized
+        )?;
+    }
+    Ok(())
+}
+
+async fn fetch_media(
+    mode: ClientMode,
+    home: Option<&Path>,
+    request: zg_engine::api::media::ReadMediaOptions,
+) -> Result<zg_engine::api::media::ReadMediaResult, Box<dyn Error>> {
+    if use_server(mode, home).await? {
+        let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
+        let reply = zg_daemon::execute_command(&home, DaemonCommand::ReadMedia(request)).await?;
+        let DaemonReply::ReadMedia(result) = reply else {
+            return Err(protocol_mismatch("read_media"));
+        };
+        Ok(*result)
+    } else {
+        let engine = ZvecGrep::new();
+        let result = engine.read_media(request).await;
+        engine.close();
+        Ok(result?)
+    }
+}
+
+async fn export_result_media(
+    result: &zg_engine::api::context::ContextResult,
+    export_dir: &Path,
+    server: bool,
+    home: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let mode = if server {
+        ClientMode::Server
+    } else {
+        ClientMode::Direct
+    };
+    let mut stderr = io::stderr().lock();
+    export_result_media_with_fetcher(result, export_dir, &mut stderr, |opts| async move {
+        fetch_media(mode, home, opts)
+            .await
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+/// Export all unique readable media referenced by `result` into `export_dir` using the unified
+/// response-level [`zg_app::MediaDeliveryPlan`] ordering and `M1..MN` references (S08 / T17).
+///
+/// Single-blob fetch or write failures are reported locally to `stderr` without aborting export
+/// of remaining healthy media.
+async fn export_result_media_with_fetcher<F, Fut>(
+    result: &zg_engine::api::context::ContextResult,
+    export_dir: &Path,
+    stderr: &mut impl io::Write,
+    mut fetcher: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut(zg_engine::api::media::ReadMediaOptions) -> Fut,
+    Fut: std::future::Future<Output = Result<zg_engine::api::media::ReadMediaResult, String>>,
+{
+    std::fs::create_dir_all(export_dir)?;
+    let plan = zg_app::MediaDeliveryPlan::for_text_output(result);
+    for (group_idx, item_idx, media_idx, item, media) in
+        zg_app::MediaDeliveryPlan::iter_result_media(result)
+    {
+        let Some(planned) = plan.get(group_idx, item_idx, media_idx) else {
+            continue;
+        };
+        let zg_app::MediaDeliveryStatus::AvailableByHandle { index } = planned.status else {
+            continue;
+        };
+        let Some(handle) = media.handle.as_deref() else {
+            continue;
+        };
+        let owner_root = media
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| result.root.clone());
+        let payload = match fetcher(zg_engine::api::media::ReadMediaOptions {
+            root: Some(owner_root),
+            handle: handle.to_owned(),
+            rendition: zg_engine::api::media::MediaRendition::Persisted,
+            max_bytes: None,
+            max_dimension: None,
+        })
+        .await
+        {
+            Ok(payload) => payload,
+            Err(error) => {
+                writeln!(
+                    stderr,
+                    "warning: failed to export media M{index} ({} in {}): {error}",
+                    media.occurrence_id,
+                    item.relative_path.display(),
+                )?;
+                continue;
+            }
+        };
+        let ext = match payload.mime.as_str() {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            _ => "png",
+        };
+        let safe_occ = payload.occurrence_id.replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+            "_",
+        );
+        let base = format!("{index:02}_{safe_occ}");
+        let mut dest = export_dir.join(format!("{base}.{ext}"));
+        let mut suffix = 1;
+        let saved = loop {
+            match save_media(&dest, &payload.bytes) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    dest = export_dir.join(format!("{base}-{suffix}.{ext}"));
+                }
+                result => break result,
+            }
+        };
+        if let Err(error) = saved {
+            writeln!(
+                stderr,
+                "warning: failed to write exported media M{index} ({}) to {}: {error}",
+                payload.occurrence_id,
+                dest.display(),
+            )?;
+            continue;
+        }
+        writeln!(
+            stderr,
+            "exported media M{index}: {} ({}) -> {}",
+            payload.occurrence_id,
+            payload.relative_path.display(),
+            dest.display()
+        )?;
+    }
+    Ok(())
+}
+
 async fn execute_request(
     mode: ClientMode,
     home: Option<&Path>,
     mut request: ContextOptions,
     path_lookup: bool,
     prompt_for_missing_index: bool,
+    export_media: Option<&Path>,
     output: zg_app::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     if path_lookup {
@@ -720,9 +932,30 @@ async fn execute_request(
     }
     let server = use_server(mode, home).await?;
     zg_cli::finalize_refresh(&mut request, server);
+    // Validate pure-FTS offline constraints uniformly BEFORE authorization or execution (S01 / T25).
+    zg_engine::authorization::resolve_search_refresh_policy(
+        &request,
+        if server {
+            zg_engine::api::context::options::RefreshPolicy::Background
+        } else {
+            zg_engine::api::context::options::RefreshPolicy::Wait
+        },
+    )?;
     authorize_query(&mut request, server, home).await?;
-    match execute_context(request.clone(), server, home, output).await {
+    match execute_context(request.clone(), server, home, export_media, output).await {
         Err(error) if is_engine_error(error.as_ref(), EngineError::NOT_FOUND) => {
+            // Pure FTS queries run strictly offline and must never enter implicit index setup (S01 / T25).
+            if request.is_pure_fts() {
+                let root = request
+                    .root
+                    .as_deref()
+                    .map(zg_app::output_path)
+                    .map_or_else(|| ".".to_owned(), |p| p.display().to_string());
+                return Err(EngineError::not_found(format!(
+                    "No index found in {root}. Pure FTS queries run offline and do not build indexes automatically. Run `zg --index --embedding <model>` to build an index first, then retry."
+                ))
+                .into());
+            }
             // Probing first would block searches that can borrow an active writer.
             if !ensure_query_index(&mut request, server, home, prompt_for_missing_index, output)
                 .await?
@@ -730,7 +963,7 @@ async fn execute_request(
                 return Err(error);
             }
             authorize_query(&mut request, server, home).await?;
-            execute_context(request, server, home, output).await
+            execute_context(request, server, home, export_media, output).await
         }
         result => result,
     }
@@ -762,11 +995,12 @@ async fn execute_context(
     request: ContextOptions,
     server: bool,
     home: Option<&Path>,
+    export_media: Option<&Path>,
     output: zg_app::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     if server {
-        let home = zg_daemon::resolve_home(home.map(Path::to_owned))?;
-        let reply = zg_daemon::execute_command(&home, DaemonCommand::Context(request)).await?;
+        let home_dir = zg_daemon::resolve_home(home.map(Path::to_owned))?;
+        let reply = zg_daemon::execute_command(&home_dir, DaemonCommand::Context(request)).await?;
         let DaemonReply::Context(reply) = reply else {
             return Err(protocol_mismatch("context"));
         };
@@ -777,6 +1011,9 @@ async fn execute_context(
             output,
             zg_cli::stdout_supports_ansi(),
         )?;
+        if let Some(dir) = export_media {
+            export_result_media(result, dir, true, home).await?;
+        }
         if output.workspace_status == zg_app::WorkspaceStatus::Check {
             // The daemon reports watcher and hit evidence. Cached scan counts may predate this read.
             writeln!(
@@ -794,7 +1031,7 @@ async fn execute_context(
         let _ = write_stage_traces(result);
         return Ok(());
     }
-    execute_direct_context(request, output).await
+    execute_direct_context(request, export_media, output).await
 }
 
 async fn ensure_query_index(
@@ -976,6 +1213,7 @@ async fn select_query_index(
                 request.api_key.clone()
             },
             allow_remote: request.allow_remote,
+            allow_remote_media: request.allow_remote_media,
             runtime_device: if model.local { request.device } else { None },
             runtime_model_cache: request.model_cache.clone(),
             embedding_concurrency: request.embedding_concurrency,
@@ -1031,7 +1269,9 @@ async fn authorize_query(
     home: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     // Redirected input must never block waiting for interactive consent.
-    if request.allow_remote || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    // Note: Do NOT bypass on `request.allow_remote` alone — legacy `--allow-remote` only covers
+    // `TextCode` and `query_authorization_targets` still checks `DocumentMedia` when needed (S02).
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Ok(());
     }
     authorize_query_with_io(
@@ -1132,6 +1372,7 @@ async fn grant_authorization(
 
 async fn execute_direct_context(
     mut request: ContextOptions,
+    export_media: Option<&Path>,
     output: zg_app::OutputOptions,
 ) -> Result<(), Box<dyn Error>> {
     let engine = ZvecGrep::new();
@@ -1148,6 +1389,9 @@ async fn execute_direct_context(
         zg_cli::stdout_supports_ansi(),
     )?;
     stdout.flush()?;
+    if let Some(dir) = export_media {
+        export_result_media(&result, dir, false, None).await?;
+    }
     zg_app::write_context_status_with_options(
         io::stderr().lock(),
         &result,
@@ -1309,7 +1553,9 @@ async fn authorize_index(
     server: bool,
     home: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    if request.allow_remote || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    // Do NOT bypass on `request.allow_remote` alone: `index_authorization_targets` returns empty
+    // when all required scopes are covered, and still prompts if `DocumentMedia` is uncovered (S02).
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Ok(());
     }
     let server_home = if server {
@@ -1958,5 +2204,178 @@ mod query_authorization_tests {
             .expect("existing grant");
         assert!(prompt.is_empty());
         engine.close();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn s08_cli_export_isolates_single_blob_failure_and_continues_remaining_media() {
+        use std::path::PathBuf;
+        use zg_engine::api::{
+            context::result::{
+                ContentRange, ContextCoverage, ContextDiagnostics, ContextItem, ContextItemKind,
+                ContextItemStatus, ContextMediaItem, ContextResult, ContextSource,
+                LocalPageLocation, MatchedBy, MediaKind, MediaRenderStatus, WordPageLocatorMethod,
+            },
+            media::{MediaRendition, ReadMediaResult},
+        };
+
+        let dir = tempfile::tempdir().expect("export tempdir");
+        let make_media =
+            |occ: &str, sha: &str, handle: &str, ws_root: Option<&str>| ContextMediaItem {
+                anchor_byte_offset: None,
+                occurrence_id: occ.to_owned(),
+                kind: MediaKind::Image,
+                handle: Some(handle.to_owned()),
+                workspace_root: ws_root.map(PathBuf::from),
+                blob_sha256: Some(sha.to_owned()),
+                mime: Some("image/png".to_owned()),
+                width: Some(64),
+                height: Some(64),
+                byte_size: Some(12),
+                alt_text: None,
+                title: None,
+                caption: None,
+                formula_linear: None,
+                formula_label: None,
+                location: zg_engine::api::context::result::MediaLocation::Word(
+                    LocalPageLocation::VerifiedSpan {
+                        pages: vec![1],
+                        method: WordPageLocatorMethod::DirectLayout,
+                    },
+                ),
+                render_status: MediaRenderStatus::Ready,
+                projection_status: None,
+            };
+        let make_item = |rank: usize, path: &str, media: Vec<ContextMediaItem>| ContextItem {
+            kind: ContextItemKind::IndexedEntity,
+            rank,
+            absolute_path: PathBuf::from(format!("/ws/{path}")),
+            relative_path: PathBuf::from(path),
+            range: ContentRange::File,
+            excerpt_range: None,
+            content_range: ContentRange::File,
+            match_ranges: Vec::new(),
+            content_windows: Vec::new(),
+            pdf_boxes: Vec::new(),
+            source_page_spans: Vec::new(),
+            media,
+            retrieval_evidence: Vec::new(),
+            embedding_truncated: false,
+            content: "body".into(),
+            outline: None,
+            content_role: None,
+            status: ContextItemStatus::Fresh,
+            score: Some(1.0),
+            matched_by: MatchedBy::Fts,
+            metadata: None,
+            entity_id: None,
+            container: None,
+            trace: None,
+            query_groups: Vec::new(),
+            selection_reason: None,
+            coverage_group: None,
+        };
+        let result = ContextResult {
+            query: "q".into(),
+            freshness: Some("fresh".into()),
+            background_refresh: None,
+            indexing: None,
+            root: PathBuf::from("/ws"),
+            source: ContextSource::Index,
+            coverage: ContextCoverage::RankedSample,
+            workspace_index: None,
+            items: vec![
+                make_item(
+                    1,
+                    "a.docx",
+                    vec![make_media("occ-bad", "sha-1", "h-bad", Some("/ws/sub_a"))],
+                ),
+                make_item(
+                    2,
+                    "b.docx",
+                    vec![
+                        make_media("occ-good", "sha-2", "h-good", Some("/ws/sub_b")),
+                        make_media("occ-copy", "sha-2", "h-copy", Some("/ws/sub_b")),
+                    ],
+                ),
+            ],
+            group_results: Vec::new(),
+            stage_traces: Vec::new(),
+            diagnostics: ContextDiagnostics::default(),
+        };
+
+        let mut stderr_buf = Vec::new();
+        let existing = dir.path().join("02_occ-good.png");
+        std::fs::write(&existing, b"keep").expect("existing file");
+        assert_eq!(
+            save_media(&existing, b"new")
+                .expect_err("must preserve existing file")
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let mut seen_roots = Vec::new();
+        export_result_media_with_fetcher(&result, dir.path(), &mut stderr_buf, |opts| {
+            seen_roots.push((opts.handle.clone(), opts.root.clone()));
+            async move {
+                if opts.handle == "h-bad" {
+                    Err("[media:missing] blob gone".to_owned())
+                } else {
+                    Ok(ReadMediaResult {
+                        relative_path: PathBuf::from("b.docx"),
+                        occurrence_id: "occ-good".into(),
+                        kind: MediaKind::Image,
+                        blob_sha256: "sha-2".into(),
+                        mime: "image/png".into(),
+                        width: 64,
+                        height: 64,
+                        byte_size: 4,
+                        rendition: MediaRendition::Persisted,
+                        resized: false,
+                        bytes: vec![0x89, b'P', b'N', b'G'],
+                        alt_text: None,
+                        title: None,
+                        caption: None,
+                        formula_linear: None,
+                        formula_label: None,
+                        section_path: None,
+                        nearby_context: None,
+                        location: zg_engine::api::context::result::MediaLocation::Word(
+                            LocalPageLocation::VerifiedSpan {
+                                pages: vec![1],
+                                method: WordPageLocatorMethod::DirectLayout,
+                            },
+                        ),
+                    })
+                }
+            }
+        })
+        .await
+        .expect("export continues despite single-blob failure");
+
+        assert_eq!(
+            seen_roots,
+            vec![
+                ("h-bad".to_owned(), Some(PathBuf::from("/ws/sub_a"))),
+                ("h-good".to_owned(), Some(PathBuf::from("/ws/sub_b"))),
+            ],
+            "S05: CLI media export must route each media handle to its owning workspace_root"
+        );
+
+        let log = String::from_utf8(stderr_buf).expect("utf8");
+        assert!(
+            log.contains("warning: failed to export media M1 (occ-bad in a.docx)"),
+            "bad blob must report local warning with global M1: {log}"
+        );
+        assert!(
+            log.contains("exported media M2: occ-good"),
+            "subsequent healthy blob must still export with global M2: {log}"
+        );
+        assert_eq!(std::fs::read(existing).expect("existing png"), b"keep");
+        assert!(log.contains("02_occ-good-2.png"), "{log}");
+        let exported_file = dir.path().join("02_occ-good-2.png");
+        assert_eq!(
+            std::fs::read(&exported_file).expect("exported png"),
+            vec![0x89, b'P', b'N', b'G']
+        );
     }
 }

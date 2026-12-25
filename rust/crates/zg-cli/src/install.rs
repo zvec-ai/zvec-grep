@@ -40,12 +40,13 @@ const GROK_PERMISSION_END: &str = "# ZVEC_GREP_PERMISSION_END";
 const GUIDANCE_START: &str = "<!-- ZVEC_GREP_START -->";
 const GUIDANCE_END: &str = "<!-- ZVEC_GREP_END -->";
 const CLAUDE_PERMISSION: &str = "mcp__zvec_grep__*";
-const QODER_TOOLS: [&str; 5] = [
+const QODER_TOOLS: [&str; 6] = [
     "zvec_grep_search",
     "zvec_grep_rg",
     "zvec_grep_callers",
     "zvec_grep_callees",
     "zvec_grep_find_definition",
+    "zvec_grep_read_media",
 ];
 // Persisted ownership markers stay stable across CLI grammar migrations.
 const QODER_DESCRIPTION: &str = "Managed by zg install";
@@ -1892,7 +1893,7 @@ fn has_grok_permission_table(existing: &str) -> bool {
 }
 
 fn grok_host_notes() -> &'static str {
-    "\n### Grok Build host notes\n- MCP tools are reached through `use_tool` with the catalog names `zvec_grep__zvec_grep_search`, `zvec_grep__zvec_grep_find_definition`, `zvec_grep__zvec_grep_rg`, `zvec_grep__zvec_grep_callers`, and `zvec_grep__zvec_grep_callees`.\n- When `zvec_grep__zvec_grep_search` needs `remote_embedding_authorization`, respond to the elicitation card this host renders natively instead of looking for another approval mechanism.\n- In non-interactive sessions (`grok -p`, pipelines) the card cannot appear: stop and ask the user to run `zg --auth grant \"<absolute-root>\" --capability embedding --scope workspace` with the same absolute root used by the failed search, then retry the original search once. Never grant silently and never request credentials for this.\n"
+    "\n### Grok Build host notes\n- MCP tools are reached through `use_tool` with the catalog names `zvec_grep__zvec_grep_search`, `zvec_grep__zvec_grep_find_definition`, `zvec_grep__zvec_grep_rg`, `zvec_grep__zvec_grep_callers`, `zvec_grep__zvec_grep_callees`, and `zvec_grep__zvec_grep_read_media`.\n- When `zvec_grep__zvec_grep_search` needs `remote_embedding_authorization`, respond to the elicitation card this host renders natively instead of looking for another approval mechanism.\n- In non-interactive sessions (`grok -p`, pipelines) the card cannot appear: stop and ask the user to run `zg --auth grant \"<absolute-root>\" --capability embedding --scope workspace` with the same absolute root used by the failed search, then retry the original search once. Never grant silently and never request credentials for this.\n"
 }
 
 fn guidance_block(prefix: &str, qoder_recovery: bool, host_notes: &str) -> String {

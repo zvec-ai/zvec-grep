@@ -1,21 +1,49 @@
 //! The original compact per-hit layout used within each query group.
 
-use std::io::{self, Write};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
 
-use zg_engine::api::context::result::{ContentRange, ContextItem, EntityMetadata};
+use zg_engine::api::context::result::{
+    ContentRange, ContextItem, ContextItemStatus, EntityMetadata, WordPageCompleteness,
+    WordPageUnavailableReason,
+};
 
 use crate::{
-    OutputOptions, PreviewMode, highlight::QueryHighlighter, preview::short_source_line,
+    OutputOptions, PreviewMode, highlight::QueryHighlighter, preview::compact_preview_after_prefix,
     theme::StatusTheme,
 };
 
+use super::{
+    ContextTarget,
+    media_plan::{MediaDeliveryPlan, MediaMarkers},
+    word::{PageLabel, page_label},
+};
+
+/// Optional per-item structured truncation overrides applied BEFORE `preview_pages` projection
+/// and media-line rendering so budgeted MCP/CLI outputs never emit stale `preview_pages` or
+/// split media handles mid-token (S07 / S08).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CompactRenderOverrides {
+    /// Per-item `(group_idx, item_idx)` cap on visible UTF-8 source bytes in compact preview.
+    pub item_max_source_bytes: BTreeMap<(usize, usize), usize>,
+    /// Per-item `(group_idx, item_idx)` cap on complete media lines rendered.
+    pub item_max_media: BTreeMap<(usize, usize), usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_items(
     writer: &mut impl Write,
     items: &[ContextItem],
     query: &str,
     options: OutputOptions,
     theme: StatusTheme,
-    target: super::ContextTarget,
+    target: ContextTarget,
+    group_idx: usize,
+    offset: usize,
+    media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
 ) -> io::Result<()> {
     if items.is_empty() {
         return writeln!(writer, "No matches.");
@@ -28,16 +56,22 @@ pub(super) fn write_items(
             writeln!(writer)?;
         }
         previous_path_only = path_only;
-        let location = super::context::item_location(item, options.preview, theme, target);
-        let header = format!("#{} {location}", item.rank);
-        if theme.color {
-            writeln!(writer, "\x1b[1;36m{header}\x1b[0m")?;
+        super::context::write_ranked_header(writer, item, options.preview, theme, target, "")?;
+        if path_only {
+            super::context::write_item_status(writer, item, options, theme)?;
         } else {
-            writeln!(writer, "{header}")?;
-        }
-        super::context::write_item_status(writer, item, options, theme)?;
-        if !path_only {
-            write_item_preview(writer, item, options, &highlighter, theme)?;
+            write_item_preview_with_plan(
+                writer,
+                item,
+                options,
+                &highlighter,
+                theme,
+                target,
+                group_idx,
+                offset + index,
+                media_plan,
+                overrides,
+            )?;
         }
         if options.trace {
             if let Some(score) = item.score {
@@ -56,6 +90,7 @@ pub(super) fn write_items(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn write_item_preview(
     writer: &mut impl Write,
     item: &ContextItem,
@@ -63,17 +98,129 @@ pub(super) fn write_item_preview(
     highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
-    if let ContentRange::Pdf { pages, .. } = &item.range {
-        writeln!(
-            writer,
-            "{} {}",
-            theme.metadata_label("pages:"),
-            pages
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        )?;
+    write_item_preview_with_plan(
+        writer,
+        item,
+        options,
+        highlighter,
+        theme,
+        ContextTarget::Cli { terminal: false },
+        0,
+        0,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn write_item_preview_with_plan(
+    writer: &mut impl Write,
+    item: &ContextItem,
+    options: OutputOptions,
+    highlighter: &QueryHighlighter,
+    theme: StatusTheme,
+    target: ContextTarget,
+    group_idx: usize,
+    item_idx: usize,
+    media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
+) -> io::Result<()> {
+    if options.workspace_status != crate::WorkspaceStatus::Hidden
+        && item.status == ContextItemStatus::PossiblyStale
+    {
+        writeln!(writer, "{} possibly_stale", theme.metadata_label("status:"))?;
+    }
+    let short = options.preview == PreviewMode::Short;
+    let first = item.content_range.start_line();
+    let prefix_lines = if short && matches!(target, ContextTarget::Cli { .. }) {
+        super::word::repeated_heading_lines(item)
+    } else {
+        0
+    };
+    let mut preview = compact_preview_after_prefix(item, short, prefix_lines);
+    if let Some(max_source_bytes) = overrides
+        .and_then(|o| o.item_max_source_bytes.get(&(group_idx, item_idx)))
+        .copied()
+    {
+        preview = preview.truncate_to_source_bytes(item, max_source_bytes);
+    }
+    let preview_truncated =
+        preview.truncated_before || preview.truncated_after || preview.truncated_between_windows;
+    match &item.range {
+        ContentRange::Pdf { pages, .. } => {
+            writeln!(
+                writer,
+                "{} {}",
+                theme.metadata_label("pages:"),
+                pages
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )?;
+        }
+        ContentRange::Word { .. } => {
+            if preview_truncated
+                && let Some(agg) = item.locate_preview_pages(&preview.visible_byte_spans)
+                && (!agg.verified_pages.is_empty() || !agg.coarse_evidence_pages.is_empty())
+            {
+                writeln!(
+                    writer,
+                    "{} {}",
+                    theme.metadata_label("preview_pages:"),
+                    format_word_pages(
+                        &agg.verified_pages,
+                        &agg.coarse_evidence_pages,
+                        agg.completeness,
+                        &agg.unavailable_reasons,
+                    )
+                )?;
+            }
+        }
+        _ => {}
+    }
+    if let Some(ContentRange::Word {
+        verified_pages,
+        coarse_evidence_pages,
+        completeness,
+        unavailable_reasons,
+        ..
+    }) = item.excerpt_range.as_ref()
+    {
+        if !verified_pages.is_empty() {
+            writeln!(
+                writer,
+                "{} {}",
+                theme.metadata_label("matched_pages:"),
+                verified_pages
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )?;
+        }
+        if !coarse_evidence_pages.is_empty() {
+            writeln!(
+                writer,
+                "{} {}",
+                theme.metadata_label("evidence_pages:"),
+                coarse_evidence_pages
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )?;
+        }
+        if *completeness != WordPageCompleteness::Complete
+            && has_actionable_page_unavailable_reasons(unavailable_reasons)
+        {
+            writeln!(
+                writer,
+                "{} {}",
+                theme.metadata_label("page_note:"),
+                format_unavailable_reasons(unavailable_reasons)
+            )?;
+        }
     }
     match &item.metadata {
         Some(EntityMetadata::Code(code)) => {
@@ -103,55 +250,200 @@ pub(super) fn write_item_preview(
                 writeln!(writer, "{} {scope}", theme.metadata_label("scope:"))?;
             }
         }
-        Some(EntityMetadata::Markdown(_)) | None => {}
+        Some(EntityMetadata::Word(_) | EntityMetadata::Markdown(_)) | None => {}
     }
-    let short = options.preview == PreviewMode::Short;
-    let max_lines = if short { 10 } else { usize::MAX };
-    let first = item.content_range.start_line();
-    let lines: Vec<_> = item.content.lines().collect();
-    let anchor = crate::preview::pdf_excerpt_position(item)
-        .map_or_else(
-            || {
-                item.excerpt_range
-                    .as_ref()
-                    .unwrap_or(&item.range)
-                    .start_line()
-                    .zip(first)
-                    .map_or(0, |(matched, first)| matched.saturating_sub(first))
-            },
-            |(line, _)| line,
-        )
-        .min(lines.len().saturating_sub(1));
-    let from = if short {
-        let matched_lines = crate::preview::pdf_excerpt_lines(item)
-            .map(|range| range.len())
-            .or_else(|| {
-                item.excerpt_range
-                    .as_ref()
-                    .and_then(ContentRange::line_count)
-            })
-            .unwrap_or(1);
-        // Surrounding context must not displace fragment lines within the limit.
-        let before = 3.min(max_lines.saturating_sub(matched_lines));
-        anchor.saturating_sub(before)
-    } else {
-        0
-    };
-    for (offset, line) in lines.iter().enumerate().skip(from).take(max_lines) {
-        let line = if short {
-            short_source_line(item, offset, line)
-        } else {
-            (*line).to_owned()
-        };
-        let line = highlighter.highlight(&line);
+    if item.embedding_truncated {
+        writeln!(
+            writer,
+            "{} embedding_input_truncated",
+            theme.metadata_label("note:")
+        )?;
+    }
+    if short && preview.from > prefix_lines && first.is_none() {
+        writeln!(writer, "  …")?;
+    }
+    let media_limit = overrides
+        .and_then(|o| o.item_max_media.get(&(group_idx, item_idx)))
+        .copied()
+        .unwrap_or(item.media.len())
+        .min(item.media.len());
+    let markers = MediaMarkers::new(
+        &item.media[..media_limit],
+        media_plan,
+        (group_idx, item_idx),
+    );
+    let mut prev_window: Option<usize> = None;
+    for ((offset, bounded), meta) in preview.lines.iter_mut().zip(preview.line_meta.iter()) {
+        if prev_window.is_some_and(|w| w != meta.window_index) {
+            writeln!(writer, "  …")?;
+        }
+        prev_window = Some(meta.window_index);
+        markers.decorate(bounded, meta.line_start_in_content);
+        let line = highlighter.highlight(&bounded.text);
         if let Some(first) = first {
-            writeln!(writer, "  {}: {line}", first + offset)?;
+            writeln!(writer, "  {}: {line}", first + *offset)?;
         } else {
             writeln!(writer, "  {line}")?;
         }
     }
-    if short && lines.len() > from + max_lines {
+    if preview.lines_truncated_after {
         writeln!(writer, "  …")?;
     }
+    let Some(plan) = media_plan else {
+        return Ok(());
+    };
+    if !markers.related.is_empty() {
+        writeln!(writer, "  {}", markers.related)?;
+    }
+    if matches!(target, ContextTarget::Mcp) {
+        plan.write_lines(
+            writer,
+            &item.media[..media_limit],
+            (group_idx, item_idx),
+            "",
+            theme,
+        )?;
+    }
+    if item.media.len() > media_limit {
+        let omitted = item.media.len() - media_limit;
+        let noun = if omitted == 1 { "entry" } else { "entries" };
+        writeln!(
+            writer,
+            "  [... {omitted} media {noun} omitted to fit serialized response budget]"
+        )?;
+    }
     Ok(())
+}
+
+#[must_use]
+pub fn format_word_section(scope: Option<&str>, heading: Option<&str>) -> Option<String> {
+    match (scope, heading) {
+        (Some(s), Some(h)) if !s.is_empty() => Some(format!("{} > {h}", s.replace("::", " > "))),
+        (None | Some(""), Some(h)) => Some(h.to_owned()),
+        (Some(s), None) if !s.is_empty() => Some(s.replace("::", " > ")),
+        _ => None,
+    }
+}
+
+/// Format sorted page numbers into compact ranges (e.g. `[8]` -> `"8"`, `[8, 9, 10]` -> `"8-10"`).
+#[must_use]
+pub fn format_page_numbers_compact(pages: &[u32]) -> String {
+    if pages.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let mut run_start = pages[0];
+    let mut run_end = pages[0];
+    for &p in &pages[1..] {
+        if p == run_end || p == run_end.saturating_add(1) {
+            run_end = p;
+        } else {
+            if run_start == run_end {
+                parts.push(run_start.to_string());
+            } else {
+                parts.push(format!("{run_start}-{run_end}"));
+            }
+            run_start = p;
+            run_end = p;
+        }
+    }
+    if run_start == run_end {
+        parts.push(run_start.to_string());
+    } else {
+        parts.push(format!("{run_start}-{run_end}"));
+    }
+    parts.join(",")
+}
+
+/// True when `reasons` contains an actionable pagination failure rather than simply
+/// default-disabled pagination (`PaginationDisabled`).
+#[must_use]
+pub fn has_actionable_page_unavailable_reasons(reasons: &[WordPageUnavailableReason]) -> bool {
+    reasons
+        .iter()
+        .any(|r| !matches!(r, WordPageUnavailableReason::PaginationDisabled))
+}
+
+/// Build the compact bracketed structural coordinate shown beside a Word (`.docx`) path:
+/// - `[3. 违约责任 > 3.2.1 赔偿上限 | body p#42-45 | ~p.8]`
+/// - `[3. 违约责任 > 3.2.1 赔偿上限 | table#2 r1-6]`
+/// - `[3. 违约责任 > 3.2.1 赔偿上限 | comment by Legal]`
+///
+/// Pagination is included only when verified pages exist (`p.N`) or cached
+/// `<w:lastRenderedPageBreak/>` / coarse evidence pages exist (`~p.N`).
+#[must_use]
+pub fn format_word_header_bracket(item: &ContextItem, range: &ContentRange) -> String {
+    let word = match &item.metadata {
+        Some(EntityMetadata::Word(w)) => Some(w),
+        _ => None,
+    };
+    let label = word.map_or_else(
+        || "body".to_owned(),
+        zg_engine::api::context::result::WordMetadata::location_label,
+    );
+    match page_label(word, range) {
+        Some(PageLabel::Verified(pages)) => format!("[{label} | p.{pages}]"),
+        Some(PageLabel::Approximate(pages)) => format!("[{label} | ~p.{pages}]"),
+        None => format!("[{label}]"),
+    }
+}
+
+#[must_use]
+pub fn format_word_pages(
+    verified_pages: &[u32],
+    coarse_evidence_pages: &[u32],
+    completeness: WordPageCompleteness,
+    unavailable_reasons: &[WordPageUnavailableReason],
+) -> String {
+    let join = |pages: &[u32]| {
+        pages
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    if !verified_pages.is_empty() && coarse_evidence_pages.is_empty() {
+        if completeness == WordPageCompleteness::Complete {
+            return join(verified_pages);
+        }
+        return format!(
+            "{} (incomplete: {})",
+            join(verified_pages),
+            format_unavailable_reasons(unavailable_reasons)
+        );
+    }
+    if !verified_pages.is_empty() && !coarse_evidence_pages.is_empty() {
+        return format!(
+            "{} (evidence: {}; {})",
+            join(verified_pages),
+            join(coarse_evidence_pages),
+            if completeness == WordPageCompleteness::Complete {
+                "complete".to_owned()
+            } else {
+                format!(
+                    "incomplete: {}",
+                    format_unavailable_reasons(unavailable_reasons)
+                )
+            }
+        );
+    }
+    if !coarse_evidence_pages.is_empty() {
+        return format!("evidence:{}", join(coarse_evidence_pages));
+    }
+    format!(
+        "unavailable ({})",
+        format_unavailable_reasons(unavailable_reasons)
+    )
+}
+
+#[must_use]
+pub fn format_unavailable_reasons(reasons: &[WordPageUnavailableReason]) -> String {
+    if reasons.is_empty() {
+        return "unknown".to_owned();
+    }
+    reasons
+        .iter()
+        .map(|r| r.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }

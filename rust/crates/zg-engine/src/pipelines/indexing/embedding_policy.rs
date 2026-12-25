@@ -175,7 +175,7 @@ pub(super) async fn analyze(
                 other_files += 1;
                 continue;
             };
-            if !supports_text_indexing(&formats)
+            if !supports_text_indexing(&file.relative_path, &formats)
                 || file.size_bytes
                     > scan
                         .max_file_size_bytes()

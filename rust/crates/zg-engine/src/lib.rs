@@ -24,6 +24,7 @@ use api::{
     files::{FilesOptions, FilesResult},
     index::{IndexOptions, IndexResult},
     info::{DropResult, InfoOptions, InfoResult},
+    media::{ReadMediaOptions, ReadMediaResult},
     paths::{PathLookupResult, PathsOptions, PathsResult},
     relationships::{Direction, GraphEdgeKind, RelationshipOptions, RelationshipResult},
 };
@@ -66,6 +67,17 @@ impl ZvecGrep {
             .map_err(|error| error.report_here())
     }
 
+    /// Reads one media resource (embedded image or rendered formula PNG) by its
+    /// workspace-signed [`crate::api::media::ReadMediaOptions::handle`].
+    ///
+    /// Strictly read-only: never refreshes the index, loads models, or makes network calls.
+    pub async fn read_media(&self, options: ReadMediaOptions) -> EngineResult<ReadMediaResult> {
+        self.service
+            .read_media(options)
+            .await
+            .map_err(|error| error.report_here())
+    }
+
     /// Run the process-level rg interface once, before starting a logger or runtime.
     /// Use [`Self::context`] with `rg` enabled for structured results.
     #[must_use]
@@ -73,7 +85,7 @@ impl ZvecGrep {
         zg_pattern::run_pattern_cli(
             args,
             |root| Ok(workspace::location::storage_exclusions(root)?),
-            pipelines::direct_search::register_pdf_source,
+            |plan| pipelines::direct_search::register_document_source(plan, args),
         )
     }
 

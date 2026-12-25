@@ -11,10 +11,10 @@ fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
     let file_id = FileId::new(1);
     let content = Content::Code(source.to_owned());
     let id = EntityId::new(file_id, &content, &Range::Full).expect("entity ID");
-    let fragment = EntityFragment {
-        id: FragmentId::new(&id, 0),
-        range: Range::Byte(ByteRange::new(start as u64, end as u64).expect("fragment offsets")),
-    };
+    let fragment = EntityFragment::simple(
+        FragmentId::new(&id, 0),
+        Range::Byte(ByteRange::new(start as u64, end as u64).expect("fragment offsets")),
+    );
     // Keep the entity valid while allowing malformed search evidence in validation tests.
     let stored_fragment = EntityFragment {
         range: Range::Full,
@@ -42,7 +42,7 @@ fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
             FileIndexStatus::NotIndexed,
         )
         .expect("file"),
-        evidence: vec![SearchEvidence { fragment }],
+        evidence: vec![SearchEvidence::simple(fragment)],
         nested_excerpt: None,
         covered_hits: Vec::new(),
         rank: 1,
@@ -131,7 +131,7 @@ fn overlapping_python_fragments_preserve_the_entire_entity() {
             continue;
         };
         for fragment in entity.fragments {
-            let Range::Byte(bytes) = fragment else {
+            let Range::Byte(bytes) = fragment.range else {
                 continue;
             };
             let start = usize::try_from(bytes.start_offset()).expect("start");

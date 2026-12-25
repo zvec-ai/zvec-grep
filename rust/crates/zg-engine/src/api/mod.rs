@@ -5,6 +5,7 @@ pub mod definitions;
 pub mod files;
 pub mod index;
 pub mod info;
+pub mod media;
 mod native_path;
 pub mod paths;
 pub mod pattern;

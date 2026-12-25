@@ -247,6 +247,10 @@ pub mod options {
         /// Explicit refresh policy; absent preserves the legacy auto-update behavior.
         #[serde(default)]
         pub refresh: Option<RefreshPolicy>,
+        /// True when the caller explicitly passed `auto_update` (distinguishes omitted default
+        /// `auto_update: true` from an explicit opt-in conflicting with pure-FTS offline mode, T25).
+        #[serde(default)]
+        pub auto_update_explicit: bool,
         /// Compare the workspace with the queried index and report drift in the result.
         /// In-process only. Resident callers track indexing status separately.
         #[serde(skip)]
@@ -275,9 +279,16 @@ pub mod options {
         /// Restrict remote requests to services configured by the operator. Set by MCP.
         #[serde(skip)]
         pub configured_endpoints_only: bool,
-        /// Allows remote embedding for this operation without persisting a grant.
+        /// Allows remote embedding for text/code in this operation without persisting a grant.
+        /// Never authorizes `document_media` (embedded images or rendered formulas).
         #[serde(default)]
         pub allow_remote: bool,
+        /// Explicitly allows uploading embedded document images and rendered formula PNGs
+        /// (`document_media`) for this operation without persisting a workspace grant.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub allow_remote_media: bool,
+        /// Exact destinations approved by interactive consent for this operation.
+        /// Separate from the explicit blanket `allow_remote` option.
         /// Destinations approved for the query input. Also applies to refreshes unless scoped below.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub authorized_remote: Vec<crate::authorization::IndexAuthorization>,
@@ -301,6 +312,56 @@ pub mod options {
     }
 
     impl ContextOptions {
+        /// Returns `true` when this search request runs strictly in pure-FTS mode
+        /// (no `--rg`, no positional/hybrid query, and all explicit routes are FTS).
+        #[must_use]
+        pub fn is_pure_fts(&self) -> bool {
+            !self.rg
+                && self.query_image.is_none()
+                && self.query.is_none()
+                && self.queries.is_empty()
+                && !self.routes.is_empty()
+                && self
+                    .routes
+                    .iter()
+                    .all(|route| route.mode == ContextRouteMode::Fts)
+        }
+
+        /// Resolve effective refresh policy while enforcing pure-FTS offline mode (v2.2 §7.3 / T25).
+        ///
+        /// Pure FTS queries (no vector route) ALWAYS run strictly offline across direct, server,
+        /// and MCP modes (regardless of local/remote workspace or `allow_remote`):
+        /// - Omitted refresh/auto-update defaults to `RefreshPolicy::Off` with zero refresh,
+        ///   model initialization, or remote calls.
+        /// - Explicit `RefreshPolicy::Wait`, `RefreshPolicy::Background`, or explicit
+        ///   `auto_update: true` returns `INVALID_ARGUMENT`.
+        ///
+        /// # Errors
+        /// Returns `INVALID_ARGUMENT` when a pure FTS query explicitly requests refresh or auto-update.
+        pub fn effective_refresh_policy(
+            &self,
+            uses_vectors: bool,
+            default_auto_policy: RefreshPolicy,
+        ) -> crate::EngineResult<RefreshPolicy> {
+            if !uses_vectors {
+                let explicit_refresh = matches!(
+                    self.refresh,
+                    Some(RefreshPolicy::Wait | RefreshPolicy::Background)
+                ) || (self.auto_update_explicit && self.auto_update);
+                if explicit_refresh {
+                    return Err(crate::EngineError::invalid_argument(
+                        "pure FTS queries run offline and conflict with explicit refresh/auto-update; omit refresh/auto-update or include a vector route",
+                    ));
+                }
+                return Ok(RefreshPolicy::Off);
+            }
+            Ok(self.refresh.unwrap_or(if self.auto_update {
+                default_auto_policy
+            } else {
+                RefreshPolicy::Off
+            }))
+        }
+
         /// Pin a user-selected file before waiting for interactive consent.
         /// MCP must use `snapshot_workspace_query_image` to enforce its root.
         ///
@@ -488,6 +549,7 @@ pub mod options {
                 root: None,
                 limit: None,
                 auto_update: true,
+                auto_update_explicit: false,
                 refresh: None,
                 inspect_index_status: false,
                 trace: false,
@@ -507,6 +569,7 @@ pub mod options {
                 lock_timeout_ms: None,
                 configured_endpoints_only: false,
                 allow_remote: false,
+                allow_remote_media: false,
                 authorized_remote: Vec::new(),
                 authorized_refresh: None,
                 api_key: None,
@@ -613,6 +676,7 @@ pub mod options {
             for (query_image, workspace_images) in [(true, false), (false, true)] {
                 let scope = QueryAuthorization {
                     target: IndexAuthorization {
+                        data_scopes: vec![crate::authorization::AuthorizationDataScope::TextCode],
                         root: "/project".into(),
                         workspace_roots: vec!["/project".into()],
                         index_dir: None,
@@ -754,7 +818,12 @@ pub mod options {
 
 /// Values returned by [`crate::ZvecGrep::context`].
 pub mod result {
-    pub use crate::domain::{CodeMetadata, EntityMetadata, MarkdownMetadata};
+    pub use crate::domain::{
+        CodeMetadata, EntityMetadata, LocalPageLocation, MarkdownMetadata, MediaKind,
+        MediaLocation, MediaRenderStatus, PageLocateAggregate, WordAttachedMedia,
+        WordDocumentPaginationStatus, WordFieldOrigin, WordLocationPart, WordMetadata,
+        WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason, WordUnitKind,
+    };
 
     use std::path::PathBuf;
 
@@ -971,6 +1040,17 @@ pub mod result {
         pub bbox: PdfRect,
     }
 
+    /// Content-relative UTF-8 byte interval mapped to its page provenance (S07 / T17).
+    ///
+    /// Populated only for paged document formats (Word, PDF) so CLI and MCP presentation layers
+    /// can project exact `preview_pages` from the final visible preview text after truncation.
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct ContextPageSpan {
+        pub start_byte: usize,
+        pub end_byte: usize,
+        pub location: LocalPageLocation,
+    }
+
     #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
     pub struct ContextItem {
         pub kind: ContextItemKind,
@@ -995,6 +1075,19 @@ pub mod result {
         /// Entity block geometry for detailed PDF presentation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub pdf_boxes: Vec<PdfBox>,
+        /// Content-relative UTF-8 byte spans to page provenance for paged documents (Word/PDF),
+        /// enabling exact `preview_pages` projection after CLI/MCP preview truncation (S07 / T17).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub source_page_spans: Vec<ContextPageSpan>,
+        /// Resolved media attachments associated with this item (e.g. Word figures & display formulas).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub media: Vec<ContextMediaItem>,
+        /// Per-route structured retrieval evidence preserving verified vs coarse page provenance.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub retrieval_evidence: Vec<ContextRetrievalEvidence>,
+        /// True when any retrieved fragment had its embedding input truncated by the model.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub embedding_truncated: bool,
         /// Complete stored entity for indexed hits; context window for lexical matches.
         pub content: String,
         /// Optional structural context supplied with the retrieved source.
@@ -1013,6 +1106,74 @@ pub mod result {
         pub query_groups: Vec<ContextQueryGroupMatch>,
         pub selection_reason: Option<ContextSelectionReason>,
         pub coverage_group: Option<String>,
+    }
+
+    /// Media item attached to a [`ContextItem`] (decoupled from blob bytes; carries handle for on-demand reads).
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct ContextMediaItem {
+        /// UTF-8 insertion point in this result's content, absent for related media from other entities.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub anchor_byte_offset: Option<usize>,
+        pub occurrence_id: String,
+        pub kind: MediaKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub handle: Option<String>,
+        /// Canonical root of the workspace that owns and signed this media handle (S05).
+        /// Essential when a cross-workspace search (`--rg` from a parent directory) merges items
+        /// from multiple independent workspaces so media reads and exports route to the owning root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workspace_root: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub blob_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub byte_size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub alt_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub caption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub formula_linear: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub formula_label: Option<String>,
+        pub location: MediaLocation,
+        pub render_status: MediaRenderStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub projection_status: Option<crate::domain::MediaProjectionStatus>,
+    }
+
+    /// Per-route structured retrieval evidence attached to a [`ContextItem`] (v2.2 §7.1).
+    ///
+    /// Preserves pre-fuse query-group identity, route identity, field origin, and lossless
+    /// separation between verbatim verified `matched_pages` and coarse/semantic `evidence_pages`.
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub struct ContextRetrievalEvidence {
+        pub original_query_group_id: String,
+        pub route_id: String,
+        pub route_mode: super::options::ContextRouteMode,
+        pub query: String,
+        pub fragment_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub occurrence_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub field_origin: Option<WordFieldOrigin>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub match_ranges: Vec<ContentRange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub matched_pages: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub evidence_pages: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub completeness: Option<WordPageCompleteness>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub unavailable_reasons: Vec<WordPageUnavailableReason>,
     }
 
     #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1152,6 +1313,19 @@ pub mod result {
             start_byte_offset: usize,
             end_byte_offset: usize,
         },
+        /// Physical/logical Word (`.docx`) page provenance with lossless separation between
+        /// verified exact pages, coarse evidence pages, and unavailable reasons.
+        Word {
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            verified_pages: Vec<u32>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            coarse_evidence_pages: Vec<u32>,
+            completeness: WordPageCompleteness,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            unavailable_reasons: Vec<WordPageUnavailableReason>,
+            start_byte_offset: usize,
+            end_byte_offset: usize,
+        },
         /// Half-open UTF-8 byte offsets and columns; endpoint lines are one-based.
         Text {
             start_line: usize,
@@ -1182,7 +1356,7 @@ pub mod result {
                     start_offset,
                     end_offset,
                 } => (start_offset, end_offset),
-                Self::File | Self::Pdf { .. } => return None,
+                Self::File | Self::Pdf { .. } | Self::Word { .. } => return None,
             };
             (start < end).then_some((start, end))
         }
@@ -1206,6 +1380,9 @@ pub mod result {
                 }
                 | Self::Pdf {
                     start_byte_offset, ..
+                }
+                | Self::Word {
+                    start_byte_offset, ..
                 } => Some(*start_byte_offset),
                 Self::Byte { start_offset, .. } => usize::try_from(*start_offset).ok(),
                 Self::File => None,
@@ -1220,6 +1397,9 @@ pub mod result {
                 }
                 | Self::Pdf {
                     end_byte_offset, ..
+                }
+                | Self::Word {
+                    end_byte_offset, ..
                 } => Some(*end_byte_offset),
                 Self::Byte { end_offset, .. } => usize::try_from(*end_offset).ok(),
                 Self::File => None,
@@ -1231,7 +1411,7 @@ pub mod result {
         pub fn start_line(&self) -> Option<usize> {
             match self {
                 Self::Text { start_line, .. } => Some(*start_line),
-                Self::File | Self::Byte { .. } | Self::Pdf { .. } => None,
+                Self::File | Self::Byte { .. } | Self::Pdf { .. } | Self::Word { .. } => None,
             }
         }
 
@@ -1249,7 +1429,7 @@ pub mod result {
                 } => Some(end_line.saturating_sub(usize::from(
                     *end_byte_column == 0 && start_byte_offset < end_byte_offset,
                 ))),
-                Self::File | Self::Byte { .. } | Self::Pdf { .. } => None,
+                Self::File | Self::Byte { .. } | Self::Pdf { .. } | Self::Word { .. } => None,
             }
         }
 
@@ -1266,9 +1446,12 @@ pub mod result {
 }
 
 impl result::ContextItem {
-    /// Selected context as UTF-8 ranges relative to `content`, with borrowed text.
-    /// Empty `content_windows` selects the complete returned content.
-    pub fn visible_content(&self) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    /// Selected context windows paired with their projected [`result::ContentRange`], UTF-8 byte
+    /// span relative to `content`, and borrowed text slice.
+    /// Empty `content_windows` yields a single entry backed by `content_range`.
+    pub fn visible_content_windows(
+        &self,
+    ) -> impl Iterator<Item = (&result::ContentRange, std::ops::Range<usize>, &str)> {
         let origin = self.content_range.start_byte_offset().unwrap_or(0);
         let windows = if self.content_windows.is_empty() {
             std::slice::from_ref(&self.content_range)
@@ -1284,8 +1467,157 @@ impl result::ContextItem {
                 .end_byte_offset()
                 .unwrap_or(origin + self.content.len())
                 .checked_sub(origin)?;
-            Some((start..end, self.content.get(start..end)?))
+            Some((window, start..end, self.content.get(start..end)?))
         })
+    }
+
+    /// Selected context as UTF-8 ranges relative to `content`, with borrowed text.
+    /// Empty `content_windows` selects the complete returned content.
+    pub fn visible_content(&self) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+        self.visible_content_windows()
+            .map(|(_, range, text)| (range, text))
+    }
+
+    /// Project the final visible UTF-8 preview slices inside `self.content` to a lossless
+    /// [`result::PageLocateAggregate`] using [`Self::source_page_spans`] (S07 / T17).
+    ///
+    /// Returns `None` when no page provenance spans are attached or when the visible preview
+    /// contains no non-whitespace mapped text (`NoTextEvidence`). Proper sub-spans of atomic
+    /// multi-page `VerifiedSpan` parts conservatively downgrade to `CoarseEvidenceOnly`.
+    #[must_use]
+    pub fn locate_preview_pages(
+        &self,
+        visible_spans: &[std::ops::Range<usize>],
+    ) -> Option<result::PageLocateAggregate> {
+        if self.source_page_spans.is_empty() || visible_spans.is_empty() {
+            return None;
+        }
+        let mut combined: Option<result::PageLocateAggregate> = None;
+        for span in visible_spans {
+            if span.start >= span.end {
+                continue;
+            }
+            let Some(slice) = self.content.get(span.clone()) else {
+                continue;
+            };
+            if slice.trim().is_empty() {
+                continue;
+            }
+            for part in &self.source_page_spans {
+                if part.start_byte >= span.end || span.start >= part.end_byte {
+                    continue;
+                }
+                let ov_start = span.start.max(part.start_byte);
+                let ov_end = span.end.min(part.end_byte);
+                if ov_start >= ov_end {
+                    continue;
+                }
+                let Some(overlap_text) = self.content.get(ov_start..ov_end) else {
+                    continue;
+                };
+                if overlap_text.trim().is_empty() {
+                    continue;
+                }
+                let covers_full_part = span.start <= part.start_byte && span.end >= part.end_byte;
+                let effective = match &part.location {
+                    result::LocalPageLocation::VerifiedSpan { pages, .. }
+                        if pages.len() > 1 && !covers_full_part =>
+                    {
+                        result::LocalPageLocation::CoarseEvidenceOnly {
+                            pages: pages.clone(),
+                            reason: result::WordPageUnavailableReason::LocalAlignmentFailed,
+                        }
+                    }
+                    other => other.clone(),
+                };
+                let agg = effective.to_aggregate();
+                match combined.as_mut() {
+                    Some(existing) => existing.merge(&agg),
+                    None => combined = Some(agg),
+                }
+            }
+        }
+        combined
+    }
+}
+
+impl result::ContextPageSpan {
+    pub(crate) fn from_entity<I>(entity: &crate::domain::Entity<I>) -> Vec<Self> {
+        if let Some(word_map) = entity.word_source_map() {
+            return word_map
+                .parts
+                .iter()
+                .filter(|part| part.origin != result::WordFieldOrigin::SyntheticSeparator)
+                .map(|part| Self {
+                    start_byte: part.range.start,
+                    end_byte: part.range.end,
+                    location: part.location.clone(),
+                })
+                .collect();
+        }
+        if let Some(pdf_map) = entity.source_map() {
+            let mut spans: Vec<Self> = Vec::new();
+            for part in &pdf_map.parts {
+                let page = part.block.page;
+                if let Some(last) = spans.last_mut()
+                    && last.end_byte == part.range.start
+                    && matches!(
+                        &last.location,
+                        result::LocalPageLocation::VerifiedSpan { pages, .. }
+                            if pages.as_slice() == [page]
+                    )
+                {
+                    last.end_byte = part.range.end;
+                } else {
+                    spans.push(Self {
+                        start_byte: part.range.start,
+                        end_byte: part.range.end,
+                        location: result::LocalPageLocation::VerifiedSpan {
+                            pages: vec![page],
+                            method: result::WordPageLocatorMethod::DirectLayout,
+                        },
+                    });
+                }
+            }
+            return spans;
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn from_entity_slice<I>(
+        entity: &crate::domain::Entity<I>,
+        slice: std::ops::Range<usize>,
+    ) -> Vec<Self> {
+        if slice.start >= slice.end {
+            return Vec::new();
+        }
+        Self::from_entity(entity)
+            .into_iter()
+            .filter_map(|part| {
+                let start = part.start_byte.max(slice.start);
+                let end = part.end_byte.min(slice.end);
+                if start >= end {
+                    return None;
+                }
+                let covers_full = slice.start <= part.start_byte && slice.end >= part.end_byte;
+                let location = match part.location {
+                    result::LocalPageLocation::VerifiedSpan { pages, .. }
+                        if pages.len() > 1 && !covers_full =>
+                    {
+                        result::LocalPageLocation::CoarseEvidenceOnly {
+                            pages,
+                            reason: result::WordPageUnavailableReason::LocalAlignmentFailed,
+                        }
+                    }
+                    other => other,
+                };
+                Some(Self {
+                    start_byte: start - slice.start,
+                    end_byte: end - slice.start,
+                    location,
+                })
+            })
+            .collect()
     }
 }
 
@@ -1325,6 +1657,18 @@ impl result::ContentRange {
             *start_byte_offset = map.markdown_start;
             *end_byte_offset = map.markdown_start + map.text_len;
         }
+        if let (
+            Self::Word {
+                start_byte_offset,
+                end_byte_offset,
+                ..
+            },
+            Some(map),
+        ) = (&mut range, entity.word_source_map())
+        {
+            *start_byte_offset = map.document_start;
+            *end_byte_offset = map.document_start + map.text_len;
+        }
         range
     }
 }
@@ -1336,6 +1680,14 @@ impl From<crate::domain::Range> for result::ContentRange {
             Range::Full => Self::File,
             Range::Pdf(location) => Self::Pdf {
                 pages: location.page_numbers(),
+                start_byte_offset: 0,
+                end_byte_offset: 0,
+            },
+            Range::Word(location) => Self::Word {
+                verified_pages: location.pages.verified_pages.clone(),
+                coarse_evidence_pages: location.pages.coarse_evidence_pages.clone(),
+                completeness: location.pages.completeness,
+                unavailable_reasons: location.pages.unavailable_reasons.clone(),
                 start_byte_offset: 0,
                 end_byte_offset: 0,
             },

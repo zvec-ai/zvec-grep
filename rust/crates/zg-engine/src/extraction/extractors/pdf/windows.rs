@@ -98,7 +98,7 @@ fn append_windows(
             let map = source.entity_map(start..end)?;
             entities.push(ExtractedEntity {
                 source_range: SourceRange::Pdf(map.locate(0..content.len())?.into()),
-                source_map: Some(map.into()),
+                source_map: Some(std::sync::Arc::new(map).into()),
                 fragments: text_fragments(content, fragment_max, fragment_overlap),
                 content: Content::Text(content.to_owned()),
                 metadata: metadata.cloned(),

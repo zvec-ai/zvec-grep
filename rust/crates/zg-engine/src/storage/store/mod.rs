@@ -47,6 +47,7 @@ static STORES: OnceLock<StoreRegistry> = OnceLock::new();
 struct SharedStore {
     state: Mutex<StoreState>,
     schema: Vec<ContentIndex>,
+    fts: crate::domain::FtsConfig,
     read_only: bool,
     graph_enabled: OnceLock<bool>,
     // The native handles must close before the operating-system lock is released.
@@ -67,6 +68,7 @@ struct StoreState {
 
 pub(crate) struct IndexStore {
     shared: Mutex<Option<Arc<SharedStore>>>,
+    storage_dir: PathBuf,
     read_only: bool,
 }
 
@@ -156,11 +158,17 @@ fn validate_write_options(options: &WorkspaceIndexStorageOptions) -> EngineResul
 }
 
 impl IndexStore {
+    /// Absolute canonical directory backing this store (index dir or staged build dir).
+    pub(crate) fn storage_dir(&self) -> &Path {
+        &self.storage_dir
+    }
+
     /// Whether indexing can persist extracted graphs in this store.
     pub(crate) fn graph_enabled(&self) -> bool {
         self.read(|state| Ok(state.graph.is_ok())).unwrap_or(false)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn open(options: WorkspaceIndexStorageOptions) -> EngineResult<Self> {
         Self::open_with(options, false)
     }
@@ -242,6 +250,7 @@ impl IndexStore {
         }
         Ok(Self {
             shared: Mutex::new(Some(shared)),
+            storage_dir: options.storage_path().to_path_buf(),
             read_only: true,
         })
     }
@@ -332,6 +341,7 @@ impl IndexStore {
                 closed: false,
             }),
             schema: schema.indexes,
+            fts: schema.fts,
             read_only,
             graph_enabled: if inspect_only {
                 OnceLock::new()
@@ -340,10 +350,11 @@ impl IndexStore {
             },
             _lock: lock,
         });
-        registry.insert(path, Arc::downgrade(&shared));
+        registry.insert(path.clone(), Arc::downgrade(&shared));
         tracing::debug!(read_only, "opened index storage");
         Ok(Self {
             shared: Mutex::new(Some(shared)),
+            storage_dir: path,
             read_only,
         })
     }
@@ -370,6 +381,11 @@ impl IndexStore {
         }
         registry.remove(&path);
         Ok(())
+    }
+
+    pub(crate) fn fts_config(&self) -> Option<crate::domain::FtsConfig> {
+        let guard = self.shared.lock().ok()?;
+        guard.as_ref().map(|shared| shared.fts.clone())
     }
 
     fn shared(&self) -> EngineResult<Arc<SharedStore>> {
@@ -961,7 +977,7 @@ fn validate_batch(
             ));
         }
         if kinds
-            .insert(entity.id(), CollectionKind::from(entity.content().kind()))
+            .insert(entity.id(), entity.content().collection())
             .is_some()
         {
             return Err(EngineError::invalid_argument("duplicate entity id"));

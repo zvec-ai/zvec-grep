@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, Write};
-use zg_engine::authorization::{IndexAuthorization, QueryAuthorization};
+use zg_engine::authorization::{AuthorizationDataScope, IndexAuthorization, QueryAuthorization};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthorizationDecision {
@@ -82,6 +82,14 @@ fn write_destination(
     data: &str,
 ) -> io::Result<()> {
     use crate::theme::{clean, display_path};
+    let data = if target
+        .data_scopes
+        .contains(&AuthorizationDataScope::DocumentMedia)
+    {
+        format!("{data}, embedded document images and rendered formulas (document_media)")
+    } else {
+        data.to_owned()
+    };
     writeln!(
         output,
         "  Send {data}?\n\n  Workspace  {}\n  Model      {}\n  Endpoint   {}\n",
@@ -134,6 +142,7 @@ mod tests {
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://dashscope.aliyuncs.com/embeddings".into(),
             endpoint_host: "dashscope.aliyuncs.com".into(),
+            data_scopes: vec![AuthorizationDataScope::TextCode],
         };
         let authorization = QueryAuthorization {
             target,
@@ -220,6 +229,7 @@ mod tests {
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://dashscope.aliyuncs.com/embeddings".into(),
             endpoint_host: "dashscope.aliyuncs.com".into(),
+            data_scopes: vec![AuthorizationDataScope::TextCode],
         };
         let vision = IndexAuthorization {
             images: true,
@@ -265,6 +275,7 @@ mod tests {
             model: "remote/\x1b[2Jmodel".into(),
             endpoint: "https://example.test/embeddings".into(),
             endpoint_host: "example.test\r\nfake prompt".into(),
+            data_scopes: vec![AuthorizationDataScope::TextCode],
         };
         let mut output = Vec::new();
         assert_eq!(

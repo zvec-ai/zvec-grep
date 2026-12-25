@@ -765,9 +765,9 @@ async fn indexed_cli_queries_do_not_wait_for_incremental_writer() {
             }
         }).await.map_err(|error| format!("index did not reach embedding gate: {error}"))??;
         for mode in ["server", "auto"] {
-            for refresh in ["off", "background"] {
+            for (route, refresh) in [("--fts", "off"), ("--hybrid", "background")] {
                 let mut query = spawn_cli(fixture.command(&[
-                    "--mode", mode, "--fts", "orchard", "--refresh", refresh,
+                    "--mode", mode, route, "orchard", "--refresh", refresh,
                     "--allow-remote", "--api-key", "local-test-key", "--color", "never",
                 ]))?;
                 // The unreleased gate proves nonblocking behavior without timing process startup.
@@ -840,7 +840,18 @@ fn metal_startup_reexec_depends_on_the_query_and_environment() {
     let status = success(command(&["--status"]).output().expect("run direct status"));
     assert_eq!(image_loads(&status), 1);
     assert_eq!(query(&["--fts", "needle"], None), 1);
-    assert_eq!(query(&["--fts", "needle", "--refresh", "wait"], None), 2);
+    // S01 / T25: Pure FTS with explicit `--refresh wait` rejects offline BEFORE touching any model!
+    let fts_conflict = command(&["--fts", "needle", "--refresh", "wait"])
+        .output()
+        .expect("run pure fts conflict");
+    assert!(!fts_conflict.status.success());
+    let fts_conflict_stderr = String::from_utf8_lossy(&fts_conflict.stderr);
+    assert!(
+        fts_conflict_stderr.contains("pure FTS")
+            || fts_conflict_stderr.contains("INVALID_ARGUMENT"),
+        "{fts_conflict_stderr}"
+    );
+    assert_eq!(image_loads(&fts_conflict), 1);
     assert_eq!(query(&["--hybrid", "needle"], None), 2);
     assert_eq!(query(&["--fts", "needle", "--vector", "pin"], None), 2);
     let vector = ["--vector", "needle"];
@@ -851,10 +862,21 @@ fn metal_startup_reexec_depends_on_the_query_and_environment() {
         1
     );
 
-    // An interactive FTS query can build a missing index with a Metal model.
-    let mut interactive = command(&["--fts", "needle"]);
-    interactive.env("TERM", "xterm");
-    let cancelled = terminal::run(interactive, &[("Esc Cancel", b"\x1b")]);
+    // S01 / T25: Even in an interactive TTY, pure FTS NEVER enters implicit index setup or loads Metal!
+    let mut interactive_fts = command(&["--fts", "needle"]);
+    interactive_fts.env("TERM", "xterm");
+    let fts_tty = terminal::run(interactive_fts, &[]);
+    assert!(!fts_tty.status.success());
+    assert!(
+        String::from_utf8_lossy(&fts_tty.stderr).contains("No index found"),
+        "{fts_tty:?}"
+    );
+    assert_eq!(image_loads(&fts_tty), 1);
+
+    // An interactive hybrid query can still build a missing index with a Metal model.
+    let mut interactive_hybrid = command(&["--hybrid", "needle"]);
+    interactive_hybrid.env("TERM", "xterm");
+    let cancelled = terminal::run(interactive_hybrid, &[("Esc Cancel", b"\x1b")]);
     assert_eq!(cancelled.status.code(), Some(130));
     assert_eq!(image_loads(&cancelled), 2);
 }
@@ -907,6 +929,7 @@ async fn denied_scan_change_preserves_previously_indexed_files() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn direct_queries_skip_workspace_discovery_unless_checked() {
     let embedding = GatedEmbedding::start().await;
     let fixture = Fixture::new();
@@ -938,13 +961,13 @@ async fn direct_queries_skip_workspace_discovery_unless_checked() {
             "local-test-key",
         ])
     };
-    let checked = |text, refresh| {
-        let mut command = query("--fts", text);
+    let checked = |route, text, refresh| {
+        let mut command = query(route, text);
         command.args(["--refresh", refresh, "--check-workspace"]);
         command
     };
     let clean = success(
-        checked("kumquat", "off")
+        checked("--fts", "kumquat", "off")
             .env("RUST_LOG", "zg_engine::storage::store=debug")
             .output()
             .expect("run direct query"),
@@ -969,7 +992,9 @@ async fn direct_queries_skip_workspace_discovery_unless_checked() {
         );
         assert!(hit.stderr.is_empty(), "{hit:?}");
     }
-    let failed = checked("kumquat", "off").output().expect("checked query");
+    let failed = checked("--fts", "kumquat", "off")
+        .output()
+        .expect("checked query");
     assert!(!failed.status.success());
     assert!(
         String::from_utf8_lossy(&failed.stderr).contains("scan.ignore"),
@@ -979,7 +1004,11 @@ async fn direct_queries_skip_workspace_discovery_unless_checked() {
     fs::write(&rules, "").expect("restore scan rules");
     fs::write(fixture.root.path().join("unmatched.txt"), "vineyard grapes")
         .expect("unindexed source");
-    let stale = success(checked("kumquat", "off").output().expect("checked query"));
+    let stale = success(
+        checked("--fts", "kumquat", "off")
+            .output()
+            .expect("checked query"),
+    );
     assert_eq!(stale.stdout, b"No matches.\n");
     assert_eq!(
         String::from_utf8_lossy(&stale.stderr),
@@ -987,7 +1016,7 @@ async fn direct_queries_skip_workspace_discovery_unless_checked() {
     );
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let tty = success(terminal::run(checked("kumquat", "off"), &[]));
+        let tty = success(terminal::run(checked("--fts", "kumquat", "off"), &[]));
         assert_eq!(
             String::from_utf8_lossy(&tty.stderr)
                 .replace("\r\n", "\n")
@@ -996,7 +1025,7 @@ async fn direct_queries_skip_workspace_discovery_unless_checked() {
         );
     }
     let refreshed = success(
-        checked("vineyard", "wait")
+        checked("--hybrid", "vineyard", "wait")
             .output()
             .expect("refreshed query"),
     );
@@ -1068,7 +1097,7 @@ fn workspace_checks_follow_the_selected_transport() {
     let reconciled = fixture.success(&[
         "--mode",
         "server",
-        "--fts",
+        "--hybrid",
         "needle",
         "--refresh",
         "wait",
@@ -1129,30 +1158,30 @@ async fn check_scan_rule_repair(refresh: &str) {
         "local-test-key",
     ]);
     fixture.start_server();
-    let check = |mode, refresh| {
+    let check = |mode, route, refresh| {
         [
             "--mode",
             mode,
-            "--fts",
+            route,
             "needle",
             "--refresh",
             refresh,
             "--check-workspace",
         ]
     };
-    let warm = fixture.success(&check("server", "wait"));
+    let warm = fixture.success(&check("server", "--hybrid", "wait"));
     assert_eq!(warm.stderr, b"status: fresh\n");
     fixture.success(&["--index", "--mode", "direct", "--hidden"]);
     fs::write(hidden.join("new.txt"), "needle").expect("file outside watcher policy");
     for mode in ["server", "auto"] {
-        let result = fixture.success(&check(mode, "off"));
+        let result = fixture.success(&check(mode, "--fts", "off"));
         assert_eq!(result.stdout, b"No matches.\n");
         assert_eq!(result.stderr, b"status: possibly_stale\n");
     }
     let wait_for_hit = |name: &str| {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let result = fixture.success(&check("auto", "off"));
+            let result = fixture.success(&check("auto", "--fts", "off"));
             if String::from_utf8_lossy(&result.stdout).contains(name)
                 && result.stderr == b"status: fresh\n"
             {
@@ -1162,7 +1191,7 @@ async fn check_scan_rule_repair(refresh: &str) {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    let result = fixture.success(&check("server", refresh));
+    let result = fixture.success(&check("server", "--hybrid", refresh));
     if refresh == "wait" {
         assert!(
             String::from_utf8_lossy(&result.stdout).contains("new.txt"),
@@ -1179,7 +1208,7 @@ async fn check_scan_rule_repair(refresh: &str) {
     fs::write(hidden.join("later.txt"), "needle").expect("new hidden file");
     wait_for_hit("later.txt");
     fixture.success(&["--index", "--mode", "direct", "--reset-paths"]);
-    let narrowed = fixture.success(&check("server", "wait"));
+    let narrowed = fixture.success(&check("server", "--hybrid", "wait"));
     assert_eq!(narrowed.stdout, b"No matches.\n");
     assert_eq!(narrowed.stderr, b"status: fresh\n");
 }
@@ -1359,7 +1388,8 @@ fn implicit_query_index_progress_does_not_blank_the_live_line() {
         if server {
             fixture.start_server();
         }
-        let mut command = fixture.command(&["--mode", mode, "--fts", "needle", "--color", "never"]);
+        let mut command =
+            fixture.command(&["--mode", mode, "--hybrid", "needle", "--color", "never"]);
         command.env_remove("RUST_LOG");
         let output = success(terminal::run(command, &[("Enter Build", b"\r")]));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1417,7 +1447,7 @@ fn configured_local_models_follow_environment_then_global_default_precedence() {
         let fixture = Fixture::new();
         fixture.success(&["--config", "model", "set", configured, "--default"]);
         let mut command =
-            fixture.command(&["--mode", "direct", "--fts", "needle", "--color", "never"]);
+            fixture.command(&["--mode", "direct", "--hybrid", "needle", "--color", "never"]);
         if let Some(reference) = environment {
             command.env("ZVEC_GREP_EMBEDDING", reference);
         }
@@ -1444,7 +1474,8 @@ fn auto_and_server_build_at_the_query_root_not_the_daemon_working_directory() {
             fixture.start_server();
         }
         let workspace = TempDir::new().expect("query workspace distinct from daemon cwd");
-        let mut command = fixture.command(&["--mode", mode, "--fts", "needle", "--color", "never"]);
+        let mut command =
+            fixture.command(&["--mode", mode, "--hybrid", "needle", "--color", "never"]);
         command.current_dir(workspace.path());
         if mode == "server" {
             // Query-process defaults must take precedence over the daemon's environment.
@@ -1606,7 +1637,7 @@ fn implicit_build_does_not_persist_local_overrides_or_query_credentials() {
         let mut command = fixture.command(&[
             "--mode",
             mode,
-            "--fts",
+            "--hybrid",
             "needle",
             "--device",
             "cpu",
@@ -1675,7 +1706,7 @@ fn query_refresh_keeps_saved_model_preferences() {
             .command(&[
                 "--mode",
                 mode,
-                "--fts",
+                "--hybrid",
                 "needle",
                 "--refresh",
                 "wait",
@@ -1803,7 +1834,7 @@ fn cancelling_model_selection_exits_without_error_or_index() {
                 fixture.start_server();
             }
             let output = terminal::run(
-                fixture.command(&["--mode", mode, "--fts", "needle", "--color", "never"]),
+                fixture.command(&["--mode", mode, "--hybrid", "needle", "--color", "never"]),
                 &[("Esc Cancel", cancellation)],
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1855,7 +1886,7 @@ fn remote_authorization_can_return_to_model_selection_without_sending_data() {
         fixture.command(&[
             "--mode",
             "direct",
-            "--fts",
+            "--hybrid",
             "needle",
             "--device",
             "cpu",
@@ -2066,7 +2097,7 @@ fn cancelling_missing_credential_input_does_not_save_or_build() {
                 fixture.start_server();
             }
             let output = terminal::run(
-                fixture.command(&["--mode", mode, "--fts", "needle", "--color", "never"]),
+                fixture.command(&["--mode", mode, "--hybrid", "needle", "--color", "never"]),
                 &[
                     ("Enter Build", b"\x1b[C"),
                     ("Enter Continue", b"\r"),
@@ -2102,7 +2133,7 @@ fn escaping_remote_authorization_leaves_no_index_or_grant() {
         fixture.command(&[
             "--mode",
             "direct",
-            "--fts",
+            "--hybrid",
             "needle",
             "--api-key",
             "setup-test-secret",
@@ -2205,7 +2236,7 @@ async fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         fixture.command(&[
             "--mode",
             "direct",
-            "--fts",
+            "--hybrid",
             "needle",
             "--api-key",
             "setup-test-secret",
@@ -2215,9 +2246,10 @@ async fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         &[("Enter Continue", b"\r")],
     ));
     fixture.assert_model("direct", "qwen/text-embedding-v4");
-    assert_eq!(embedding.authorized_requests.load(Ordering::SeqCst), 1);
+    // The grant covers both the document and the hybrid query embedding.
+    assert_eq!(embedding.authorized_requests.load(Ordering::SeqCst), 2);
     assert!(!String::from_utf8_lossy(&output.stderr).contains("Remote embedding authorization"));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "No matches.\n");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("guide.txt"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

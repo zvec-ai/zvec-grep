@@ -1,5 +1,15 @@
 mod compact;
 mod context;
+mod media_plan;
+mod word;
+pub use compact::{
+    CompactRenderOverrides, format_page_numbers_compact, format_unavailable_reasons,
+    format_word_header_bracket, format_word_pages, format_word_section,
+    has_actionable_page_unavailable_reasons,
+};
+pub use media_plan::{MediaDeliveryPlan, MediaDeliveryStatus, PlannedMediaEntry};
+pub(crate) use word::write_fields as write_word_fields;
+
 mod definitions;
 mod relationships;
 
@@ -94,6 +104,7 @@ fn write_rg_context_result(
     mut writer: impl Write,
     result: &ContextResult,
     color: bool,
+    target: ContextTarget,
 ) -> io::Result<()> {
     if result.items.is_empty() {
         writeln!(writer, "No matches.")?;
@@ -117,6 +128,10 @@ fn write_rg_context_result(
         }
         if matches!(item.range, ContentRange::Pdf { .. }) {
             write_pdf_rg_preview(&mut writer, item, color)?;
+            continue;
+        }
+        if matches!(item.range, ContentRange::Word { .. }) {
+            write_word_rg_preview(&mut writer, item, color, target)?;
             continue;
         }
         let content = if revision {
@@ -182,6 +197,78 @@ pub(crate) fn write_pdf_rg_preview(
         let end = window.end;
         if index > 0 {
             writeln!(writer, "    …")?;
+        }
+        let content = content.trim_end();
+        let content = if color {
+            highlight_ranges(
+                content,
+                lexical_content_ranges(item).filter_map(|(a, b)| {
+                    let a = a.max(start);
+                    let b = b.min(end);
+                    (a < b).then_some((a.saturating_sub(start), b.saturating_sub(start)))
+                }),
+            )
+        } else {
+            content.into()
+        };
+        for line in content.lines() {
+            writeln!(writer, "    {line}")?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes one Word (`.docx`) lexical entity's section, pages, and selected context windows (T06 / T17).
+///
+/// # Errors
+/// Returns the underlying writer error.
+pub(crate) fn write_word_rg_preview(
+    writer: &mut impl Write,
+    item: &ContextItem,
+    color: bool,
+    target: ContextTarget,
+) -> io::Result<()> {
+    let active_range = item.excerpt_range.as_ref().unwrap_or(&item.range);
+    match target {
+        ContextTarget::Cli { .. } => {
+            write_word_fields(writer, item, active_range, StatusTheme { color })?;
+        }
+        ContextTarget::Mcp => writeln!(
+            writer,
+            "  {}",
+            compact::format_word_header_bracket(item, active_range)
+        )?,
+    }
+    if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
+        writeln!(writer, "  status: possibly_stale")?;
+    }
+    let show_window_pages = item.content_windows.len() > 1;
+    for (index, (window_range, window, content)) in item.visible_content_windows().enumerate() {
+        let start = window.start;
+        let end = window.end;
+        if index > 0 {
+            writeln!(writer, "    …")?;
+        }
+        if show_window_pages
+            && let ContentRange::Word {
+                verified_pages,
+                coarse_evidence_pages,
+                completeness,
+                unavailable_reasons,
+                ..
+            } = window_range
+            && (!verified_pages.is_empty() || !coarse_evidence_pages.is_empty())
+        {
+            writeln!(
+                writer,
+                "    [pages: {}]",
+                compact::format_word_pages(
+                    verified_pages,
+                    coarse_evidence_pages,
+                    *completeness,
+                    unavailable_reasons
+                )
+            )?;
         }
         let content = content.trim_end();
         let content = if color {
@@ -365,8 +452,81 @@ pub fn write_mcp_context(
     write_context(writer, result, options, ContextTarget::Mcp)
 }
 
+/// Writes context using an explicit response-level [`MediaDeliveryPlan`] (S08 / T16 / T17).
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_context_with_options_and_media_plan(
+    writer: impl Write,
+    result: &ContextResult,
+    options: crate::OutputOptions,
+    terminal: bool,
+    media_plan: &MediaDeliveryPlan,
+) -> io::Result<()> {
+    write_context_with_options_media_plan_and_overrides(
+        writer,
+        result,
+        options,
+        terminal,
+        Some(media_plan),
+        None,
+    )
+}
+
+/// Writes context using an optional response-level [`MediaDeliveryPlan`] and per-item
+/// [`CompactRenderOverrides`] applied structurally before `preview_pages` calculation (S07 / S08).
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_context_with_options_media_plan_and_overrides(
+    mut writer: impl Write,
+    result: &ContextResult,
+    options: crate::OutputOptions,
+    terminal: bool,
+    media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
+) -> io::Result<()> {
+    use zg_engine::api::context::result::ContextSource;
+    let theme = StatusTheme::new(options.color, terminal);
+    if result.source == ContextSource::Rg {
+        return write_rg_context_result(
+            writer,
+            result,
+            theme.color,
+            ContextTarget::Cli { terminal },
+        );
+    }
+    context::write(
+        &mut writer,
+        result,
+        options,
+        ContextTarget::Cli { terminal },
+        media_plan,
+        overrides,
+    )
+}
+
+/// Writes MCP context with the selected media and preview limits.
+///
+/// # Errors
+/// Returns any error from the output writer.
+pub fn write_mcp_context_with_media(
+    mut writer: impl Write,
+    result: &ContextResult,
+    options: crate::OutputOptions,
+    media_plan: Option<&MediaDeliveryPlan>,
+    overrides: Option<&CompactRenderOverrides>,
+) -> io::Result<()> {
+    context::write(
+        &mut writer,
+        result,
+        options,
+        ContextTarget::Mcp,
+        media_plan,
+        overrides,
+    )
+}
+
 #[derive(Clone, Copy)]
-enum ContextTarget {
+pub(crate) enum ContextTarget {
     Cli { terminal: bool },
     Mcp,
 }
@@ -386,9 +546,9 @@ fn write_context(
     use zg_engine::api::context::result::ContextSource;
     let theme = StatusTheme::new(options.color, target.terminal());
     if result.source == ContextSource::Rg {
-        return write_rg_context_result(writer, result, theme.color);
+        return write_rg_context_result(writer, result, theme.color, target);
     }
-    context::write(&mut writer, result, options, target)
+    context::write(&mut writer, result, options, target, None, None)
 }
 
 #[cfg(test)]
@@ -443,6 +603,10 @@ mod output_tests {
                 .join("\n"),
             content_windows: Vec::new(),
             pdf_boxes: Vec::new(),
+            media: Vec::new(),
+            source_page_spans: Vec::new(),
+            embedding_truncated: false,
+            retrieval_evidence: Vec::new(),
             content_role: Some(ContextContentRole::Source),
             status: ContextItemStatus::Fresh,
             score: Some(0.75),
@@ -1074,5 +1238,705 @@ mod output_tests {
             let rendered = String::from_utf8(buffer).expect("UTF-8");
             assert_eq!(rendered.lines().next(), Some(expected));
         }
+    }
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn t06_t17_word_short_preview_marks_top_truncation_media_and_rg_windows() {
+        use zg_engine::api::context::result::{
+            ContextMediaItem, LocalPageLocation, MediaKind, MediaRenderStatus, WordMetadata,
+            WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason, WordUnitKind,
+        };
+
+        // T17: Short preview where match is near the bottom (top truncated, bottom not truncated),
+        // with long single line, embedding_truncated, and omitted media handle.
+        let mut lines: Vec<String> = (1..=14)
+            .map(|i| format!("Paragraph {i} body text."))
+            .collect();
+        lines[11] = format!("{}needle_target{}", "a".repeat(220), "z".repeat(220));
+        let content = lines.join("\n");
+        let needle_off = content.find("needle_target").expect("needle");
+
+        let mut item = indexed_item();
+        item.relative_path = "guide.docx".into();
+        item.range = ContentRange::Word {
+            verified_pages: vec![8, 9, 10],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: 0,
+            end_byte_offset: content.len(),
+        };
+        item.content_range = item.range.clone();
+        item.excerpt_range = Some(ContentRange::Word {
+            verified_pages: vec![9],
+            coarse_evidence_pages: vec![10],
+            completeness: WordPageCompleteness::Incomplete,
+            unavailable_reasons: vec![WordPageUnavailableReason::LocalAlignmentFailed],
+            start_byte_offset: needle_off,
+            end_byte_offset: needle_off + "needle_target".len(),
+        });
+        item.metadata = Some(EntityMetadata::Word(WordMetadata {
+            unit_kind: WordUnitKind::Section,
+            heading: Some("Rollback".into()),
+            level: Some(3),
+            scope: Some("Deployment::Canary".into()),
+            ..WordMetadata::default()
+        }));
+        item.content = content;
+        item.embedding_truncated = true;
+        item.media = vec![ContextMediaItem {
+            anchor_byte_offset: None,
+            occurrence_id: "occ-formula-1".into(),
+            kind: MediaKind::Formula,
+            blob_sha256: Some("b".repeat(64)),
+            mime: Some("image/png".into()),
+            width: Some(240),
+            height: Some(60),
+            byte_size: Some(2048),
+            alt_text: None,
+            title: None,
+            caption: Some("Eq (1)".into()),
+            formula_linear: Some("x^2 + y^2 = r^2".into()),
+            formula_label: Some("(1)".into()),
+            render_status: MediaRenderStatus::Ready,
+            projection_status: None,
+            location: zg_engine::api::context::result::MediaLocation::Word(
+                LocalPageLocation::VerifiedSpan {
+                    pages: vec![9],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            ),
+            handle: Some("zgmv1.signed.handle".into()),
+            workspace_root: None,
+        }];
+
+        let mut buf = Vec::new();
+        write_item_preview(
+            &mut buf,
+            &item,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            &QueryHighlighter::default(),
+            crate::theme::StatusTheme::new(crate::ColorMode::Never, false),
+        )
+        .expect("render word short preview");
+        let rendered = String::from_utf8(buf).expect("UTF-8");
+        assert!(rendered.contains("matched_pages: 9"), "{rendered}");
+        assert!(rendered.contains("evidence_pages: 10"), "{rendered}");
+        assert!(
+            rendered.contains("note: embedding_input_truncated"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("\n  …\n"),
+            "top truncation marker missing: {rendered}"
+        );
+        assert!(
+            rendered.contains("..."),
+            "single-line truncation missing: {rendered}"
+        );
+        assert!(rendered.contains("needle_target"), "{rendered}");
+        assert!(!rendered.contains("media:"), "{rendered}");
+        assert!(!rendered.contains("zgmv1."), "{rendered}");
+
+        let mut indexed_wrap = indexed_result();
+        indexed_wrap.items = vec![item.clone()];
+        let mut indexed_buf = Vec::new();
+        write_context_with_options(
+            &mut indexed_buf,
+            &indexed_wrap,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render full word compact item");
+        let indexed_rendered = String::from_utf8(indexed_buf).expect("UTF-8");
+        assert!(
+            indexed_rendered.contains(
+                "  section: Deployment > Canary > Rollback\n  location: body page=8-10\n"
+            ),
+            "{indexed_rendered}"
+        );
+
+        // T06 + S07: Word `--rg` non-contiguous windows at page 2 and page 9 must omit gap text
+        // and label each window's page range explicitly.
+        let mut rg_res = indexed_result();
+        rg_res.source = ContextSource::Rg;
+        rg_res.coverage = ContextCoverage::RgExhaustive;
+        let rg_content = "page two match\nSECRET_GAP_TEXT_OMITTED\npage nine match\n";
+        let mut rg_item = indexed_item();
+        rg_item.kind = ContextItemKind::LexicalMatch;
+        rg_item.relative_path = "plan.docx".into();
+        rg_item.content = rg_content.into();
+        rg_item.metadata = item.metadata.clone();
+        rg_item.range = ContentRange::Word {
+            verified_pages: vec![2, 9],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: 0,
+            end_byte_offset: rg_content.len(),
+        };
+        rg_item.content_range = rg_item.range.clone();
+        rg_item.content_windows = vec![
+            ContentRange::Word {
+                verified_pages: vec![2],
+                coarse_evidence_pages: Vec::new(),
+                completeness: WordPageCompleteness::Complete,
+                unavailable_reasons: Vec::new(),
+                start_byte_offset: 0,
+                end_byte_offset: 15,
+            },
+            ContentRange::Word {
+                verified_pages: vec![9],
+                coarse_evidence_pages: Vec::new(),
+                completeness: WordPageCompleteness::Complete,
+                unavailable_reasons: Vec::new(),
+                start_byte_offset: 39,
+                end_byte_offset: rg_content.len(),
+            },
+        ];
+        rg_res.items = vec![rg_item];
+
+        let mut rg_buf = Vec::new();
+        write_context_with_options(
+            &mut rg_buf,
+            &rg_res,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render word rg");
+        let rg_out = String::from_utf8(rg_buf).expect("UTF-8");
+        assert!(
+            rg_out
+                .contains("  section: Deployment > Canary > Rollback\n  location: body page=2,9\n"),
+            "{rg_out}"
+        );
+        assert!(
+            rg_out.contains("[pages: 2]"),
+            "window 1 page label missing: {rg_out}"
+        );
+        assert!(
+            rg_out.contains("[pages: 9]"),
+            "window 2 page label missing: {rg_out}"
+        );
+        assert!(rg_out.contains("page two match"), "{rg_out}");
+        assert!(rg_out.contains("page nine match"), "{rg_out}");
+        assert!(rg_out.contains("…"), "{rg_out}");
+        assert!(
+            !rg_out.contains("SECRET_GAP_TEXT_OMITTED"),
+            "gap text leaked: {rg_out}"
+        );
+    }
+
+    #[test]
+    fn cli_word_fields_preserve_mcp_headers_and_the_short_body_budget() {
+        use zg_engine::api::context::result::{WordMetadata, WordPageCompleteness};
+
+        let mut item = indexed_item();
+        item.relative_path = "20180728103258315055.docx".into();
+        let body = (1..=10)
+            .map(|n| format!("第{n}行"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        item.content = format!("2．读研准备：\n\n{body}");
+        item.metadata = Some(EntityMetadata::Word(WordMetadata {
+            scope: Some("二、专业培养要求、目标".into()),
+            heading: Some("2．读研准备：".into()),
+            body_para_range: Some((444, 461)),
+            approx_page: Some(16),
+            ..WordMetadata::default()
+        }));
+        item.range = ContentRange::Word {
+            verified_pages: vec![],
+            coarse_evidence_pages: vec![],
+            completeness: WordPageCompleteness::Unavailable,
+            unavailable_reasons: vec![],
+            start_byte_offset: 0,
+            end_byte_offset: item.content.len(),
+        };
+        item.content_range = item.range.clone();
+        let mut result = indexed_result();
+        result.items = vec![item];
+        let fields = "  section: 二、专业培养要求、目标 > 2．读研准备：\n  location: body paragraphs=444-461 page_approx=16\n";
+        for preview in [
+            PreviewMode::None,
+            PreviewMode::Short,
+            PreviewMode::Full,
+            PreviewMode::Detail,
+        ] {
+            let mut out = Vec::new();
+            write_context_with_options(
+                &mut out,
+                &result,
+                OutputOptions {
+                    preview,
+                    color: crate::ColorMode::Never,
+                    ..OutputOptions::default()
+                },
+                false,
+            )
+            .expect("render CLI");
+            let text = String::from_utf8(out).expect("UTF-8");
+            assert!(text.contains(fields), "{preview:?}: {text}");
+            assert!(!text.contains("p#444"), "{preview:?}: {text}");
+            if preview == PreviewMode::Short {
+                assert_eq!(
+                    text,
+                    format!(
+                        "#1 20180728103258315055.docx\n{fields}  {}\n",
+                        body.replace('\n', "\n  ")
+                    )
+                );
+            } else if preview == PreviewMode::Full {
+                assert!(text.contains("  2．读研准备：\n  \n  第1行"), "{text}");
+            }
+        }
+
+        let mut out = Vec::new();
+        write_mcp_context(&mut out, &result, PreviewMode::Short).expect("render MCP");
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert!(text.starts_with("#1 20180728103258315055.docx [二、专业培养要求、目标 > 2．读研准备： | body p#444-461 | ~p.16]\n  2．读研准备：\n"), "{text}");
+        assert!(text.ends_with("  第8行\n  …\n"), "{text}");
+    }
+
+    #[test]
+    fn docx_entity_header_shows_structural_coordinates_and_omits_disabled_pagination() {
+        use zg_engine::api::context::result::{
+            WordLocationPart, WordMetadata, WordPageCompleteness, WordPageUnavailableReason,
+        };
+
+        let make_word_item = |rank: usize, metadata: WordMetadata, content: &str| {
+            let mut item = indexed_item();
+            item.rank = rank;
+            item.relative_path = "docs/msa.docx".into();
+            item.content = content.to_owned();
+            item.range = ContentRange::Word {
+                verified_pages: Vec::new(),
+                coarse_evidence_pages: Vec::new(),
+                completeness: WordPageCompleteness::Unavailable,
+                unavailable_reasons: vec![WordPageUnavailableReason::PaginationDisabled],
+                start_byte_offset: 0,
+                end_byte_offset: content.len(),
+            };
+            item.content_range = item.range.clone();
+            item.excerpt_range = Some(item.range.clone());
+            item.metadata = Some(EntityMetadata::Word(metadata));
+            item
+        };
+
+        let body_item = make_word_item(
+            1,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: WordLocationPart::Body,
+                body_para_range: Some((42, 45)),
+                approx_page: Some(8),
+                ..WordMetadata::default()
+            },
+            "违约赔偿总额不超过合同总价的 20%。",
+        );
+        let table_item = make_word_item(
+            2,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: WordLocationPart::Table,
+                body_table_index: Some(2),
+                table_row_range: Some((1, 6)),
+                ..WordMetadata::default()
+            },
+            "| 违约情形 | 赔偿比例 |",
+        );
+        let comment_item = make_word_item(
+            3,
+            WordMetadata {
+                heading: Some("3.2.1 赔偿上限".into()),
+                scope: Some("3. 违约责任".into()),
+                location_part: WordLocationPart::Comment,
+                author: Some("Legal".into()),
+                ..WordMetadata::default()
+            },
+            "请确认间接损失豁免条款。",
+        );
+        let untitled = make_word_item(
+            4,
+            WordMetadata {
+                body_para_range: Some((7, 7)),
+                ..WordMetadata::default()
+            },
+            "没有标题的段落。",
+        );
+
+        let mut res = indexed_result();
+        res.items = vec![body_item, table_item, comment_item, untitled];
+        let mut out = Vec::new();
+        write_context_with_options(&mut out, &res, OutputOptions::default(), false)
+            .expect("render docx items");
+        let rendered = String::from_utf8(out).expect("UTF-8");
+        for (rank, location) in [
+            (1, "body paragraphs=42-45 page_approx=8"),
+            (2, "table index=2 rows=1-6"),
+            (3, "comment author=\"Legal\""),
+        ] {
+            let expected = format!(
+                "#{rank} docs/msa.docx\n  section: 3. 违约责任 > 3.2.1 赔偿上限\n  location: {location}\n"
+            );
+            assert!(rendered.contains(&expected), "{rendered}");
+        }
+        assert!(
+            rendered
+                .contains("#4 docs/msa.docx\n  location: body paragraphs=7\n  没有标题的段落。"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("pagination_disabled")
+                && !rendered.contains("pages: unavailable")
+                && !rendered.contains("preview_pages:")
+                && !rendered.contains("page_note:"),
+            "disabled pagination must stay completely silent: {rendered}"
+        );
+        assert!(
+            !rendered.contains("docs/msa.docx:1"),
+            "never emit derived line numbers for docx: {rendered}"
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn indexed_word_result_with_media() -> ContextResult {
+        use zg_engine::api::context::result::{
+            ContextMediaItem, ContextPageSpan, LocalPageLocation, MediaKind, MediaRenderStatus,
+            WordMetadata, WordPageCompleteness, WordPageLocatorMethod,
+        };
+
+        // S07: Cross-page section (pages 8 and 9). Lines 0..14 live on page 8; lines 14..20 live
+        // on page 9, and the excerpt sits at line 17 (page 9) so short preview (anchor-3 = line 14)
+        // ONLY displays page 9 lines!
+        let mut lines = Vec::new();
+        for i in 0..14 {
+            lines.push(format!("page eight preamble line {i}"));
+        }
+        let p8_end = lines.join("\n").len();
+        for i in 14..20 {
+            if i == 17 {
+                lines.push("page nine rollback_anchor target".to_owned());
+            } else {
+                lines.push(format!("page nine body line {i}"));
+            }
+        }
+        let content = lines.join("\n");
+        let match_start = content.find("rollback_anchor").expect("match offset");
+        let match_end = match_start + "rollback_anchor".len();
+
+        let make_media = |occ: &str, sha: &str, handle: &str| ContextMediaItem {
+            anchor_byte_offset: Some(match_start),
+            occurrence_id: occ.to_owned(),
+            kind: MediaKind::Image,
+            handle: Some(handle.to_owned()),
+            workspace_root: None,
+            blob_sha256: Some(sha.to_owned()),
+            mime: Some("image/png".to_owned()),
+            width: Some(120),
+            height: Some(80),
+            byte_size: Some(4096),
+            alt_text: Some(format!("Alt {occ}")),
+            title: None,
+            caption: Some(format!("Caption {occ}")),
+            formula_linear: None,
+            formula_label: None,
+            location: zg_engine::api::context::result::MediaLocation::Word(
+                LocalPageLocation::VerifiedSpan {
+                    pages: vec![9],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            ),
+            render_status: MediaRenderStatus::Ready,
+            projection_status: None,
+        };
+
+        let mut item1 = indexed_item();
+        item1.rank = 1;
+        item1.relative_path = "runbook.docx".into();
+        item1.content = content.clone();
+        item1.range = ContentRange::Word {
+            verified_pages: vec![8, 9],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: 0,
+            end_byte_offset: content.len(),
+        };
+        item1.content_range = item1.range.clone();
+        item1.excerpt_range = Some(ContentRange::Word {
+            verified_pages: vec![9],
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: match_start,
+            end_byte_offset: match_end,
+        });
+        item1.source_page_spans = vec![
+            ContextPageSpan {
+                start_byte: 0,
+                end_byte: p8_end,
+                location: LocalPageLocation::VerifiedSpan {
+                    pages: vec![8],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            },
+            ContextPageSpan {
+                start_byte: p8_end + 1,
+                end_byte: content.len(),
+                location: LocalPageLocation::VerifiedSpan {
+                    pages: vec![9],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            },
+        ];
+        item1.metadata = Some(EntityMetadata::Word(WordMetadata {
+            heading: Some("Rollback".into()),
+            level: Some(2),
+            scope: Some("Deploy".into()),
+            ..WordMetadata::default()
+        }));
+        item1.media = vec![make_media("occ-a", "sha-aaa", "zgmv1.handle.a")];
+
+        // Hit 2 carries a distinct image B AND a duplicate of image A (same blob_sha256)!
+        let mut item2 = item1.clone();
+        item2.rank = 2;
+        item2.relative_path = "appendix.docx".into();
+        item2.media = vec![
+            make_media("occ-b", "sha-bbb", "zgmv1.handle.b"),
+            make_media("occ-a-dup", "sha-aaa", "zgmv1.handle.a2"),
+        ];
+
+        let mut res = indexed_result();
+        res.items = vec![item1, item2];
+        res
+    }
+
+    #[test]
+    fn cli_previews_show_only_short_media_references_on_terminals_and_pipes() {
+        let res = indexed_word_result_with_media();
+        let mut text_only = res.clone();
+        for item in &mut text_only.items {
+            item.media.clear();
+        }
+        for preview in [
+            PreviewMode::None,
+            PreviewMode::Short,
+            PreviewMode::Full,
+            PreviewMode::Detail,
+        ] {
+            for terminal in [false, true] {
+                let render = |result: &ContextResult| {
+                    let mut out = Vec::new();
+                    let options = OutputOptions {
+                        preview,
+                        ..OutputOptions::default()
+                    };
+                    write_context_with_options(&mut out, result, options, terminal)
+                        .expect("render");
+                    String::from_utf8(out).expect("utf8")
+                };
+                let rendered = render(&res);
+                assert!(rendered.contains("page nine [image:M1]"), "{rendered}");
+                assert!(
+                    rendered.contains("page nine [image:M2] [image:M1]"),
+                    "{rendered}"
+                );
+                assert_eq!(
+                    rendered
+                        .replace("[image:M2] [image:M1]", "")
+                        .replace("[image:M1]", ""),
+                    render(&text_only),
+                    "{preview:?}, terminal={terminal}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn word_markers_respect_utf8_crlf_truncation_and_unanchored_media() {
+        use zg_engine::api::context::result::MediaKind;
+
+        let mut result = indexed_word_result_with_media();
+        result.items.remove(0);
+        let item = &mut result.items[0];
+        item.content = format!("标题\r\n流程图说明{}\r\n", "数据".repeat(150));
+        item.excerpt_range = None;
+        item.source_page_spans.clear();
+        item.media[0].anchor_byte_offset = Some("标题\r\n流程".len());
+        item.media[1].kind = MediaKind::Formula;
+        item.media[1].anchor_byte_offset = Some(item.content.len() - 2);
+        let mut sibling = item.media[0].clone();
+        sibling.anchor_byte_offset = None;
+        item.media.push(sibling);
+        for preview in [PreviewMode::Short, PreviewMode::Full, PreviewMode::Detail] {
+            let mut out = Vec::new();
+            write_context_with_options(
+                &mut out,
+                &result,
+                OutputOptions {
+                    preview,
+                    color: crate::ColorMode::Never,
+                    ..OutputOptions::default()
+                },
+                false,
+            )
+            .expect("render");
+            let rendered = String::from_utf8(out).expect("utf8");
+            assert!(rendered.contains("流程[image:M1]图说明"), "{rendered}");
+            assert_eq!(rendered.matches("[image:M1]").count(), 2, "{rendered}");
+            assert_eq!(
+                rendered.contains("数据[formula:M2]"),
+                preview != PreviewMode::Short,
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn s07_short_preview_truncation_projects_exact_preview_pages_and_s08_unifies_media_indices() {
+        let res = indexed_word_result_with_media();
+        // 1. CLI short preview projects only page 9.
+        let mut out = Vec::new();
+        write_context_with_options(
+            &mut out,
+            &res,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render");
+        let rendered = String::from_utf8(out).expect("utf8");
+        assert!(
+            rendered.contains(
+                "#1 runbook.docx\n  section: Deploy > Rollback\n  location: body page=8-9\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("preview_pages: 9\n"),
+            "short preview showing only page 9 lines must project preview_pages: 9: {rendered}"
+        );
+        // MCP assigns global media numbers and deduplicates across hits.
+        let mut out = Vec::new();
+        write_mcp_context(&mut out, &res, PreviewMode::Short).expect("render MCP");
+        let rendered = String::from_utf8(out).expect("utf8");
+        assert!(rendered.contains("media: M1 [image] occ-a"), "{rendered}");
+        assert!(rendered.contains("media: M2 [image] occ-b"), "{rendered}");
+        assert!(
+            rendered.contains("media: M1 [image] occ-a-dup")
+                && rendered.contains("(deduplicated -> M1)"),
+            "{rendered}"
+        );
+        // Must NOT reset numbering to M1 on hit 2's distinct image B!
+        assert!(
+            !rendered.contains("media: M1 [image] occ-b"),
+            "distinct media on hit 2 must be M2, not M1: {rendered}"
+        );
+
+        // 2. Full preview (untruncated) does NOT emit redundant `preview_pages:`!
+        let mut full_out = Vec::new();
+        write_context_with_options(
+            &mut full_out,
+            &res,
+            OutputOptions {
+                preview: PreviewMode::Full,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            false,
+        )
+        .expect("render full");
+        let full_rendered = String::from_utf8(full_out).expect("utf8");
+        assert!(
+            !full_rendered.contains("preview_pages:"),
+            "untruncated full preview should not emit preview_pages: {full_rendered}"
+        );
+
+        // 3. Explicit MCP MediaDeliveryPlan: attached #1 & #2 never say `omitted`!
+        let mut plan = MediaDeliveryPlan::new();
+        plan.insert(
+            0,
+            0,
+            0,
+            PlannedMediaEntry {
+                index: Some(1),
+                status: MediaDeliveryStatus::Attached {
+                    index: 1,
+                    width: 120,
+                    height: 80,
+                    byte_size: 4096,
+                    resized: false,
+                },
+            },
+        );
+        plan.insert(
+            0,
+            1,
+            0,
+            PlannedMediaEntry {
+                index: Some(2),
+                status: MediaDeliveryStatus::Attached {
+                    index: 2,
+                    width: 120,
+                    height: 80,
+                    byte_size: 4096,
+                    resized: false,
+                },
+            },
+        );
+        plan.insert(
+            0,
+            1,
+            1,
+            PlannedMediaEntry {
+                index: Some(1),
+                status: MediaDeliveryStatus::Deduplicated { target_index: 1 },
+            },
+        );
+        let mut mcp_out = Vec::new();
+        write_mcp_context_with_media(
+            &mut mcp_out,
+            &res,
+            OutputOptions {
+                preview: PreviewMode::Short,
+                color: crate::ColorMode::Never,
+                ..OutputOptions::default()
+            },
+            Some(&plan),
+            None,
+        )
+        .expect("render with plan");
+        let mcp_rendered = String::from_utf8(mcp_out).expect("utf8");
+        assert!(
+            mcp_rendered.contains("media: M1 [image] occ-a")
+                && mcp_rendered.contains("(attached #1,")
+        );
+        assert!(
+            mcp_rendered.contains("media: M2 [image] occ-b")
+                && mcp_rendered.contains("(attached #2,")
+        );
+        assert!(
+            !mcp_rendered.contains("omitted"),
+            "attached media must never emit contradictory omitted wording: {mcp_rendered}"
+        );
     }
 }

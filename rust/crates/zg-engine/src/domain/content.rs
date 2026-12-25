@@ -1,6 +1,6 @@
 use crate::{EngineError, EngineResult};
 
-use super::{FileCategory, FileFormat};
+use super::{CollectionKind, FileCategory, FileFormat, MediaEntityRef};
 
 #[derive(
     Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
@@ -36,15 +36,26 @@ pub enum Content<I = ImageContent> {
     Text(String),
     Code(String),
     Image(I),
+    /// Content-addressed external media blob reference (zero inline image bytes).
+    MediaRef(MediaEntityRef),
 }
 
 impl<I> Content<I> {
+    /// Document media shares its parent's embedding space and carries searchable
+    /// proxy text. Only standalone images belong in the image-only collection.
+    pub(crate) fn collection(&self) -> CollectionKind {
+        match self {
+            Self::MediaRef(_) => CollectionKind::Text,
+            _ => CollectionKind::from(self.kind()),
+        }
+    }
+
     #[must_use]
     pub fn kind(&self) -> ContentKind {
         match self {
             Self::Text(_) => ContentKind::Text,
             Self::Code(_) => ContentKind::Code,
-            Self::Image(_) => ContentKind::Image,
+            Self::Image(_) | Self::MediaRef(_) => ContentKind::Image,
         }
     }
 }
@@ -56,6 +67,7 @@ impl Content {
             Self::Text(text) => crate::utils::sha256_parts([b"text", text.as_bytes()]),
             Self::Code(text) => crate::utils::sha256_parts([b"code", text.as_bytes()]),
             Self::Image(image) => image.fingerprint(),
+            Self::MediaRef(media) => media.fingerprint(),
         }
     }
 }
