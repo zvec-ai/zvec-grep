@@ -107,6 +107,11 @@ impl QueryFeatures {
             tests: [
                 "unit test",
                 "unit tests",
+                "integration test",
+                "integration tests",
+                "e2e test",
+                "e2e tests",
+                "end-to-end test",
                 "test case",
                 "test cases",
                 "test file",
@@ -490,6 +495,32 @@ fn php_method(name: &str) -> bool {
         })
 }
 
+fn strip_source_location(term: &str) -> &str {
+    let is_positive_int = |s: &str| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.bytes().any(|b| b != b'0')
+    };
+    let Some((before_last, last)) = term.rsplit_once(':') else {
+        return term;
+    };
+    if !is_positive_int(last) || before_last.is_empty() || before_last.ends_with([':', '/', '\\']) {
+        return term;
+    }
+    if let Some((before_prev, prev)) = before_last.rsplit_once(':')
+        && is_positive_int(prev)
+    {
+        if before_prev.is_empty()
+            || before_prev.ends_with([':', '/', '\\'])
+            || before_prev
+                .rsplit_once(':')
+                .is_some_and(|(_, prior)| is_positive_int(prior))
+        {
+            return term;
+        }
+        return before_prev;
+    }
+    before_last
+}
+
 fn literal_path(term: &str) -> Option<&str> {
     let term = term
         .trim()
@@ -505,6 +536,7 @@ fn literal_path(term: &str) -> Option<&str> {
     {
         return None;
     }
+    let term = strip_source_location(term);
     (term.contains(['/', '\\'])
         || (term.contains('.')
             && !term.contains('(')
