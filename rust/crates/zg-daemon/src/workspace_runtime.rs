@@ -921,12 +921,7 @@ impl WorkspaceRuntimeManager {
                 return Ok(true);
             }
             drop(refresh);
-            let completed = self
-                .inner
-                .scheduler
-                .wait_with_progress(submitted.job.id, reporter.clone())
-                .await
-                .map_err(|error| WorkspaceRuntimeError::from(error).into_engine_error())?;
+            let completed = submitted.handle.wait_with_progress(reporter.clone()).await;
             runtime.complete_job(&completed);
             ensure_refresh_succeeded(&completed.job)?;
             if completed
@@ -4712,9 +4707,9 @@ mod tests {
 
     struct FlushPendingBlocksUntilCloseSession {
         flush_pending_started: Arc<tokio::sync::Notify>,
-        closed: Arc<tokio::sync::Notify>,
         close: tokio_util::sync::CancellationToken,
-        close_calls: Arc<AtomicUsize>,
+        close_calls: AtomicUsize,
+        flush_pending_calls: AtomicUsize,
     }
 
     #[async_trait]
@@ -4726,8 +4721,9 @@ mod tests {
             Ok(())
         }
         async fn flush_pending(&self) -> Result<(), HostError> {
+            self.flush_pending_calls.fetch_add(1, Ordering::AcqRel);
             self.flush_pending_started.notify_one();
-            self.closed.notified().await;
+            self.close.cancelled().await;
             Err(HostError::resource_closed("closed"))
         }
         async fn next_changes(
@@ -4742,12 +4738,27 @@ mod tests {
         async fn close(&self) -> Result<(), HostError> {
             self.close_calls.fetch_add(1, Ordering::AcqRel);
             self.close.cancel();
-            self.closed.notify_waiters();
             Ok(())
         }
     }
 
-    struct FlushPendingBlockingFactory(Arc<FlushPendingBlocksUntilCloseSession>);
+    struct FlushPendingBlockingFactory {
+        flush_pending_started: Arc<tokio::sync::Notify>,
+        sessions: Mutex<Vec<Arc<FlushPendingBlocksUntilCloseSession>>>,
+    }
+
+    impl FlushPendingBlockingFactory {
+        fn new(flush_pending_started: Arc<tokio::sync::Notify>) -> Self {
+            Self {
+                flush_pending_started,
+                sessions: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sessions(&self) -> Vec<Arc<FlushPendingBlocksUntilCloseSession>> {
+            super::lock(&self.sessions).clone()
+        }
+    }
 
     #[async_trait]
     impl super::RuntimeWatcherFactory for FlushPendingBlockingFactory {
@@ -4756,8 +4767,15 @@ mod tests {
             _root: &Path,
             _control: &TaskControl,
         ) -> Result<super::WorkspaceWatch, HostError> {
+            let session = Arc::new(FlushPendingBlocksUntilCloseSession {
+                flush_pending_started: Arc::clone(&self.flush_pending_started),
+                close: tokio_util::sync::CancellationToken::new(),
+                close_calls: AtomicUsize::new(0),
+                flush_pending_calls: AtomicUsize::new(0),
+            });
+            super::lock(&self.sessions).push(Arc::clone(&session));
             Ok(super::WorkspaceWatch {
-                session: Arc::clone(&self.0) as Arc<dyn WorkspaceWatchSessionPort>,
+                session: session as Arc<dyn WorkspaceWatchSessionPort>,
                 scan: ScanRules::default(),
                 images_enabled: false,
             })
@@ -4769,16 +4787,12 @@ mod tests {
         let workspace = tempdir().expect("workspace");
         let root = workspace.path().canonicalize().expect("root");
         let flush_pending_started = Arc::new(tokio::sync::Notify::new());
-        let close_calls = Arc::new(AtomicUsize::new(0));
-        let session = Arc::new(FlushPendingBlocksUntilCloseSession {
-            flush_pending_started: Arc::clone(&flush_pending_started),
-            closed: Arc::new(tokio::sync::Notify::new()),
-            close: tokio_util::sync::CancellationToken::new(),
-            close_calls: Arc::clone(&close_calls),
-        });
+        let factory = Arc::new(FlushPendingBlockingFactory::new(Arc::clone(
+            &flush_pending_started,
+        )));
         let manager = WorkspaceRuntimeManager::new(
             Arc::new(RecordingExecutor::default()),
-            Arc::new(FlushPendingBlockingFactory(session)),
+            Arc::clone(&factory) as Arc<dyn super::RuntimeWatcherFactory>,
             SchedulerConfig::default(),
         );
 
@@ -4821,7 +4835,37 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), flush_pending_started.notified())
             .await
             .expect("background repair entered flush_pending");
-        let closes_before_shutdown = close_calls.load(Ordering::Acquire);
+
+        let sessions = factory.sessions();
+        assert_eq!(
+            sessions.len(),
+            2,
+            "initial watch and replacement watch must create two distinct sessions"
+        );
+        let initial = &sessions[0];
+        let replacement = &sessions[1];
+        assert!(
+            !Arc::ptr_eq(initial, replacement),
+            "replacement watch must use a fresh session"
+        );
+        assert_eq!(
+            initial.close_calls.load(Ordering::Acquire),
+            1,
+            "watcher replacement must close session #1 once"
+        );
+        assert!(initial.close.is_cancelled());
+        assert_eq!(initial.flush_pending_calls.load(Ordering::Acquire), 0);
+        assert!(
+            !replacement.close.is_cancelled(),
+            "closing session #1 must not cancel session #2"
+        );
+        assert_eq!(
+            replacement.close_calls.load(Ordering::Acquire),
+            0,
+            "session #2 must remain open while blocked in flush_pending"
+        );
+        assert_eq!(replacement.flush_pending_calls.load(Ordering::Acquire), 1);
+
         let runtime = super::lock(&manager.inner.runtimes)
             .get(&root)
             .cloned()
@@ -4832,10 +4876,16 @@ mod tests {
             .expect("shutdown_all must not deadlock on background flush_pending")
             .expect("shutdown ok");
         assert_eq!(
-            close_calls.load(Ordering::Acquire),
-            closes_before_shutdown + 1,
+            initial.close_calls.load(Ordering::Acquire),
+            1,
+            "session #1 must still have been closed only once"
+        );
+        assert_eq!(
+            replacement.close_calls.load(Ordering::Acquire),
+            1,
             "shutdown must close the replacement session that was blocked in flush_pending"
         );
+        assert!(replacement.close.is_cancelled());
         assert!(
             runtime.watcher.try_lock().is_ok(),
             "watcher mutex must be released cleanly after shutdown"

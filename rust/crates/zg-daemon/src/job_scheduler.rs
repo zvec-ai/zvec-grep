@@ -168,6 +168,14 @@ struct SchedulerState {
 }
 
 impl SchedulerState {
+    fn tail_for_root(&self, canonical_root: &PathBuf) -> Option<Arc<ScheduledJob>> {
+        self.followup_by_root
+            .get(canonical_root)
+            .and_then(VecDeque::back)
+            .or_else(|| self.active_by_root.get(canonical_root))
+            .cloned()
+    }
+
     fn remove_finished_job(&mut self, id: Uuid) {
         // Existing waiters own the job independently of these lookup tables.
         if let Some(job) = self.jobs.remove(&id)
@@ -246,21 +254,16 @@ impl IndexJobScheduler {
         }
         // Reject already-cancelled requests inside the scheduler mutex so they
         // cannot mutate queued shared jobs or reserve slots.
-        if options
-            .signal
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
+        if is_request_cancelled(&options) {
             return Err(SchedulerError::Cancelled);
         }
         self.prune_cancelled_exclusive_tail(&mut state, &canonical_root);
-        if let Some(tail) = state
-            .followup_by_root
-            .get(&canonical_root)
-            .and_then(VecDeque::back)
-            .or_else(|| state.active_by_root.get(&canonical_root))
-            .cloned()
-        {
+        // Re-check after pruning so a request cancelled before (or during) an
+        // exclusive tail cancellation cannot coalesce into an earlier queued job.
+        if is_request_cancelled(&options) {
+            return Err(SchedulerError::Cancelled);
+        }
+        if let Some(tail) = state.tail_for_root(&canonical_root) {
             let snapshot = lock(&tail.snapshot).clone();
             // A graph switch cannot be absorbed by a job already running
             // under the other value.
@@ -346,13 +349,7 @@ impl IndexJobScheduler {
     }
 
     fn prune_cancelled_exclusive_tail(&self, state: &mut SchedulerState, canonical_root: &PathBuf) {
-        while let Some(tail) = state
-            .followup_by_root
-            .get(canonical_root)
-            .and_then(VecDeque::back)
-            .or_else(|| state.active_by_root.get(canonical_root))
-            .cloned()
-        {
+        while let Some(tail) = state.tail_for_root(canonical_root) {
             // If an exclusive tail job's submitting request is already cancelled
             // (e.g. its HTTP future dropped before the async forwarder ran),
             // cancel it now instead of upgrading it to `shared = true`.
@@ -552,6 +549,13 @@ impl IndexJobScheduler {
         }
         Ok(())
     }
+}
+
+fn is_request_cancelled(options: &IndexOptions) -> bool {
+    options
+        .signal
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
 }
 
 fn create_job(
@@ -3263,6 +3267,129 @@ mod tests {
             scheduler
                 .submit(root, IndexOptions::default(), JobReason::Manual)
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_rechecks_cancellation_after_pruning_cancelled_exclusive_tail() {
+        struct CancelOnDrop(tokio_util::sync::CancellationToken);
+
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let executor = Arc::new(RecordingExecutor {
+            calls: Mutex::new(Vec::new()),
+            started: Notify::new(),
+            releases: tokio::sync::Semaphore::new(0),
+        });
+        let scheduler = IndexJobScheduler::new(
+            executor.clone(),
+            SchedulerConfig {
+                concurrency: 1,
+                queue_capacity: 8,
+            },
+        );
+        let root = std::env::temp_dir().join("recheck-after-prune");
+
+        // Hold the active root slot so followup jobs remain queued.
+        let active = scheduler
+            .submit(root.clone(), IndexOptions::default(), JobReason::Manual)
+            .expect("active job");
+        executor.started.notified().await;
+
+        // Queued shared followup job A behind the active job.
+        let queued_a = scheduler
+            .submit(root.clone(), IndexOptions::default(), JobReason::Watch)
+            .expect("queued shared job A");
+        assert!(scheduler.is_shared(queued_a.job.id));
+
+        // Queued exclusive tail job B behind A (`allow_remote` forces a separate job).
+        // When B is pruned during C's submit, dropping B's options cancels C's
+        // signal between the pre-prune check and coalescing into A.
+        let signal_b = tokio_util::sync::CancellationToken::new();
+        let signal_c = tokio_util::sync::CancellationToken::new();
+        let cancel_c_on_drop = CancelOnDrop(signal_c.clone());
+        let queued_b = scheduler
+            .submit(
+                root.clone(),
+                IndexOptions {
+                    signal: Some(signal_b.clone()),
+                    allow_remote: true,
+                    on_progress: Some(zg_engine::api::index::progress::IndexProgressReporter::new(
+                        move |_| {
+                            let _ = &cancel_c_on_drop;
+                        },
+                    )),
+                    ..Default::default()
+                },
+                JobReason::Manual,
+            )
+            .expect("queued exclusive tail B");
+
+        // Cancel B without yielding so B's async forwarder has not pruned it yet.
+        signal_b.cancel();
+
+        // Pre-prune check: an already-cancelled request exits without mutating state.
+        let already_cancelled = tokio_util::sync::CancellationToken::new();
+        already_cancelled.cancel();
+        assert!(matches!(
+            scheduler.submit(
+                root.clone(),
+                IndexOptions {
+                    signal: Some(already_cancelled),
+                    reset_paths: true,
+                    ..Default::default()
+                },
+                JobReason::Manual,
+            ),
+            Err(SchedulerError::Cancelled)
+        ));
+        assert!(
+            !super::lock(&scheduler.inner.state).jobs[&queued_b.job.id]
+                .finished
+                .load(std::sync::atomic::Ordering::Acquire),
+            "pre-prune cancellation check should exit without pruning the queue"
+        );
+
+        // Post-prune check: C is uncancelled on entry, then cancelled while B is pruned.
+        let err = scheduler
+            .submit(
+                root.clone(),
+                IndexOptions {
+                    signal: Some(signal_c),
+                    reset_paths: true,
+                    scan: ScanRulesUpdate {
+                        include_hidden: Some(true),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                JobReason::Manual,
+            )
+            .expect_err("request cancelled during tail pruning must be rejected");
+        assert!(matches!(err, SchedulerError::Cancelled));
+
+        assert_eq!(queued_b.handle.wait().await.job.state, JobState::Cancelled);
+        assert!(
+            !queued_a.handle.reconfigure_watcher(),
+            "queued shared job A must not be marked for watcher reconfiguration"
+        );
+
+        executor.releases.add_permits(2);
+        assert_eq!(active.handle.wait().await.job.state, JobState::Succeeded);
+        let completed_a = queued_a.handle.wait().await;
+        assert_eq!(completed_a.job.state, JobState::Succeeded);
+        assert_eq!(completed_a.job.reason, JobReason::Watch);
+        scheduler.shutdown().await;
+
+        let calls = executor.calls.lock().expect("recorded calls");
+        assert_eq!(calls.len(), 2);
+        assert!(
+            !calls[1].reset_paths && calls[1].scan.include_hidden.is_none(),
+            "queued shared job A must not inherit options from cancelled request C"
         );
     }
 }
