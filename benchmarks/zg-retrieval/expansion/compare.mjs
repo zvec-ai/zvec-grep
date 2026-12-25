@@ -405,6 +405,10 @@ export function markdownVersionComparison(
       if (!result.rows.some((row) => row.suite === suite)) continue;
       if (suite === "pdf") {
         const { name, corpus } = getPdfProfile(result.pdf_identity.profile);
+        const fileRule =
+          result.pdf_identity.protocol === "vidore-v3-hr-retrieval-only-v3"
+            ? "File MRR retains native entity ranks."
+            : "File MRR@10 uses the first ten distinct paths in native order.";
         lines.push(
           "",
           `### ${title}`,
@@ -416,7 +420,7 @@ export function markdownVersionComparison(
             result.rows.find((row) => row.suite === "pdf")?.model,
           ),
           "",
-          `${name} profile · ${corpus.queries} original English queries · ${corpus.documents} complete PDFs · ${corpus.pages.toLocaleString("en-US")} pages · ${corpus.positive_qrels.toLocaleString("en-US")} graded page judgments · one call per query/mode (${corpus.queries * MODES.length} calls; three page-scoring runs). Repeat stability is N/A. File MRR retains native entity ranks; page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page MRR@100 and Page MRR@10 average reciprocal ranks across queries at cutoffs of 100 and 10 pages. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.`,
+          `${name} profile · ${corpus.queries} original English queries · ${corpus.documents} complete PDFs · ${corpus.pages.toLocaleString("en-US")} pages · ${corpus.positive_qrels.toLocaleString("en-US")} graded page judgments · one call per query/mode (${corpus.queries * MODES.length} calls; three page-scoring runs). Repeat stability is N/A. ${fileRule} Page metrics use the same Matched/fallback projection and linear graded nDCG on both versions. Page MRR@100 and Page MRR@10 average reciprocal ranks across queries at cutoffs of 100 and 10 pages. Internal retrieval stages are unavailable; the trace contains observed native-to-page ranks.`,
           "",
           `| Mode | ${PDF_METRIC_LABELS.map(([label]) => label).join(" | ")} |`,
           `| --- | ${PDF_METRICS.map(() => "---:").join(" | ")} |`,

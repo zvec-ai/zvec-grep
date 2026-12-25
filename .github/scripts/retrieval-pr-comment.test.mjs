@@ -173,6 +173,40 @@ function fiveSuiteReport(profile = "small") {
   return value;
 }
 
+// #481 used native entity ranks for PDF File MRR.
+const v3PdfBlob = "3302edbe08fd7005df6bbb526b2f132d991abf36";
+function nativeRankReport() {
+  const value = fiveSuiteReport();
+  value.pdf_identity.protocol = "vidore-v3-hr-retrieval-only-v3";
+  value.pdf_identity.scoring = {
+    ...value.pdf_identity.scoring,
+    file_scorer_sha256:
+      "055ad3204d69605fd5ae4437261b1e24f826ca2c3affc50059c3cfeb6e1987c4",
+  };
+  return value;
+}
+
+test("only the pinned PDF v3 runner can republish native File MRR", async (t) => {
+  const historical = nativeRankReport();
+  const current = fiveSuiteReport();
+  const wrongScorer = structuredClone(historical);
+  wrongScorer.pdf_identity.scoring = current.pdf_identity.scoring;
+  for (const [value, blob, expected] of [
+    [historical, v3PdfBlob, /File MRR retains native entity ranks/],
+    [wrongScorer, v3PdfBlob, /Failed \/ incomplete/],
+    [current, v3PdfBlob, /Failed \/ incomplete/],
+    [current, "", /Failed \/ incomplete/],
+    [historical, undefined, /Failed \/ incomplete/],
+  ]) {
+    const x = await fixture(t);
+    x.workflow = currentWorkflow;
+    x.pdfRunnerBlob = blob;
+    await x.write("comparison/summary.json", value);
+    await publish(x);
+    assert.match(x.messages()[0][1].body, expected);
+  }
+});
+
 // Scoring metadata and Quarry Hybrid row from #540, run 50242374815.
 const v2Blob = "5d78048992cf88c13b3ac89fda2c16f37a45d5fb";
 const { quarry, ...v2Metadata } = JSON.parse(
@@ -235,7 +269,7 @@ const goldBlobs = {
 };
 
 function legacyReport({ pdf = true, queries = 10 } = {}) {
-  const value = pdf ? fiveSuiteReport() : structuredClone(report);
+  const value = pdf ? nativeRankReport() : structuredClone(report);
   value.schema_version = pdf ? 3 : 2;
   value.pilot_qa_scoring = structuredClone(v2Metadata.pilot_qa_scoring);
   value.aacr_scope = {
@@ -289,11 +323,13 @@ for (const [pdf, queries] of [
     const x = await fixture(t);
     x.workflow = legacyWorkflow(pdf);
     x.goldBlob = goldBlobs[queries];
+    x.pdfRunnerBlob = v3PdfBlob;
     const value = legacyReport({ pdf, queries });
     const checked = validateComparison(value, request, {
       includesAacr: true,
       aacrGoldBlob: x.goldBlob,
       includesPdf: pdf,
+      pdfRunnerBlob: x.pdfRunnerBlob,
     });
     assert.equal(checked.rows.length, pdf ? 18 : 15);
     await x.write("comparison/summary.json", value);
@@ -337,6 +373,7 @@ test("the pinned Gold rejects swapped seven- and ten-query reports", async (t) =
     const x = await fixture(t);
     x.workflow = legacyWorkflow(pdf);
     x.goldBlob = goldBlobs[pinned];
+    x.pdfRunnerBlob = v3PdfBlob;
     await x.write(
       "comparison/summary.json",
       legacyReport({ pdf, queries: reported }),
@@ -367,6 +404,7 @@ test("legacy publication validates frozen corpora, both diagnostics and separate
   const version = {
     includesAacr: true,
     includesPdf: true,
+    pdfRunnerBlob: v3PdfBlob,
     aacrGoldBlob: goldBlobs[10],
   };
   const value = legacyReport();
@@ -497,7 +535,7 @@ test("current pinned workflow requires all fifteen rows and validates PDF identi
   const value = fiveSuiteReport();
   const checked = validateComparison(value, request, { includesPdf: true });
   assert.equal(checked.rows.length, 15);
-  assert.equal(checked.pdf_identity.protocol, "vidore-v3-hr-retrieval-only-v3");
+  assert.equal(checked.pdf_identity.protocol, "vidore-v3-hr-retrieval-only-v4");
   assert.equal(checked.pdf_identity.profile, "small");
   assert.equal(checked.pdf_identity.corpus.queries, 50);
   assert.equal(checked.pdf_identity.repetitions, 1);
@@ -506,6 +544,10 @@ test("current pinned workflow requires all fifteen rows and validates PDF identi
   await publish(x);
   assert.match(x.messages()[0][1].body, /✅ Complete/);
   assert.match(x.messages()[0][1].body, /ViDoRe v3 HR · PDF/);
+  assert.match(
+    x.messages()[0][1].body,
+    /first ten distinct paths in native order/,
+  );
   assert.match(x.messages()[0][1].body, /Page nDCG@10/);
   assert.match(
     x.messages()[0][1].body,
@@ -546,6 +588,9 @@ test("current pinned workflow requires all fifteen rows and validates PDF identi
       r.pdf_identity.scoring.scorer_sha256 = "0".repeat(64);
     },
     (r) => {
+      r.pdf_identity.scoring.file_scorer_sha256 = "0".repeat(64);
+    },
+    (r) => {
       r.pdf_identity.repetitions = 5;
     },
     (r) => {
@@ -556,6 +601,9 @@ test("current pinned workflow requires all fifteen rows and validates PDF identi
     },
     (r) => {
       r.pdf_identity.protocol = "vidore-v3-hr-retrieval-only-v2";
+    },
+    (r) => {
+      r.pdf_identity.protocol = "vidore-v3-hr-retrieval-only-v3";
     },
     (r) => {
       r.pdf_identity.model_identity = { kind: "provider-alias" };
@@ -649,6 +697,16 @@ async function fixture(t) {
       },
       repos: {
         async getContent(input) {
+          if (input.path === "benchmarks/zg-retrieval/pdf/ci-run.mjs") {
+            assert.deepEqual(input, {
+              ...context.repo,
+              ref: run.referenced_workflows[0].sha,
+              path: input.path,
+            });
+            return {
+              data: { type: "file", sha: x.pdfRunnerBlob ?? "e".repeat(40) },
+            };
+          }
           if (input.path === "benchmarks/zg-retrieval/core/suite.mjs") {
             assert.equal(input.ref, run.referenced_workflows[0].sha);
             return {
