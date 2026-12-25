@@ -1,34 +1,12 @@
-//! Per-operation resolver access; no store lock escapes these methods.
-//!
-//! The indexing service must recover unfinished files and retain its workspace
-//! write lock from the first reference/candidate read through the last writeback.
-//! Individual calls do not protect a resolution from intervening file updates.
-//!
-//! Entity names, ownership and paths are read from zvec, the canonical store;
-//! graph.sqlite holds edges alone. One sweep reads them into
-//! [`ResolutionSnapshot`] instead of maintaining duplicate SQLite tables, and
-//! answers every writeback visibility check from that same snapshot: the
-//! caller's workspace write lock freezes visibility for the whole sweep, so
-//! re-reading endpoints from zvec per page would only repeat the snapshot.
+//! In-memory workspace facts used for one cross-file resolution sweep.
 
 use std::collections::{HashMap, HashSet};
 
-use tokio_util::sync::CancellationToken;
-
-use super::{IndexStore, StoreState, graph_disabled, graph_error};
-use crate::{
-    EngineError, EngineResult,
-    domain::{FileFormat, FileId, SymbolType, formats_for_path},
-    storage::{
-        graph::{
-            DeclaredBinding, EntityRecord, ImportReference, NameIndexEntry, PendingRefPage,
-            Resolution, ResolutionStats, parse_file_endpoint,
-        },
-        types::ResolutionCandidate,
-    },
+use super::{
+    CodeMetadata, FileFormat, FileId, FileRecord, MemberAlias, SymbolType, formats_for_path,
 };
 
-/// Resolver-facing state of one workspace instant, read from zvec.
+/// Resolver-facing state of one workspace instant.
 ///
 /// A sweep builds this once and answers every name, ownership, path and
 /// import-scope question from memory, so all of its rules reason over one
@@ -52,6 +30,33 @@ pub(crate) struct ResolutionSnapshot {
 }
 
 impl ResolutionSnapshot {
+    pub(crate) fn new(
+        paths: PathIndex,
+        symbols: SymbolIndex,
+        resolved_imports: Vec<(u32, String)>,
+    ) -> Self {
+        let hidden_names = symbols
+            .names
+            .iter()
+            .filter(|(_, candidates)| {
+                candidates
+                    .iter()
+                    .any(|candidate| !paths.indexed.contains(&candidate.file_id))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let imports = import_scopes(resolved_imports, &symbols.owners, &paths.indexed);
+        Self {
+            names: symbols.names,
+            hidden_names,
+            records: symbols.records,
+            owners: symbols.owners,
+            conditional_entities: symbols.conditional_entities,
+            paths,
+            imports,
+        }
+    }
+
     pub(crate) fn is_conditional(&self, entity_id: &str) -> bool {
         self.conditional_entities.contains(entity_id)
     }
@@ -188,7 +193,7 @@ impl ResolutionSnapshot {
 
 /// Path spellings of every file snapshot, partitioned by publication state.
 #[derive(Default)]
-struct PathIndex {
+pub(crate) struct PathIndex {
     /// IDs of files that finished indexing.
     indexed: HashSet<u32>,
     /// Path of every Indexed file, by ID.
@@ -207,9 +212,9 @@ struct IndexedPath {
 }
 
 impl PathIndex {
-    fn read(state: &StoreState) -> EngineResult<Self> {
+    pub(crate) fn from_files(files: Vec<FileRecord>) -> Self {
         let mut index = Self::default();
-        for file in state.files.list()? {
+        for file in files {
             let path = file
                 .relative_path()
                 .as_path()
@@ -229,14 +234,90 @@ impl PathIndex {
             }
             index.known.insert(path);
         }
-        Ok(index)
+        index
     }
+}
+
+/// One workspace name-index hit for a symbol name.
+// Each flag is one extracted fact a resolver rule reads on its own.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate extracted fact read by a different rule"
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NameIndexEntry {
+    pub entity_id: String,
+    pub file_id: u32,
+    pub qualified_name: String,
+    /// What the entity declares. Read through a qualified name's owner: a
+    /// class scope holds members, while any other scope holds lexical
+    /// bindings that shadow an import of the same name.
+    pub symbol_type: Option<SymbolType>,
+    pub is_exported: bool,
+    pub arity: Option<u32>,
+    /// Pure declaration without a body (C/C++ prototypes).
+    pub is_declaration: bool,
+    /// Java constructor signature, distinct from a method named after its class.
+    /// Derived for the in-memory snapshot; no extra persisted field.
+    pub is_constructor: bool,
+    /// C# `partial` type declaration, distinct from unrelated same-named types
+    /// in other files. Derived for the in-memory snapshot; no extra persisted
+    /// field.
+    pub is_partial: bool,
+    pub is_csharp_struct: bool,
+    /// C# generic type-parameter count (`class C` → `Some(0)`, `class C<T>` →
+    /// `Some(1)`, `void Parse<T>()` → `Some(1)`). Derived for the in-memory
+    /// snapshot; `None` for other languages.
+    pub csharp_generic_arity: Option<u32>,
+    /// Required parameter count and whether a trailing C# `params` accepts
+    /// additional arguments. Absent for fixed-arity declarations.
+    pub csharp_variable_arity: Option<(u32, bool)>,
+    /// The parameter list the declared signature states, whitespace and
+    /// pointer/reference spacing normalized; `None` when the signature carries
+    /// no parameter list. An equal count can describe a different C++ overload,
+    /// so this is the evidence that pairs a declaration with its definition.
+    pub parameters: Option<String>,
+    /// The Java `package` the declaring file states, empty for the default
+    /// package; `None` for other languages and for indexes written before the
+    /// field existed. A Java name carries no package, so import binding reads
+    /// the package from here rather than from the name.
+    pub package: Option<String>,
+    /// Whether the declaring C/C++ entity has internal linkage (unnamed
+    /// namespace or file-scope `static`), so only its own translation unit can
+    /// address it by name.
+    pub has_internal_linkage: bool,
+    /// Whether this entity introduces a type's name rather than carrying it
+    /// over from the type it belongs to (`impl Target`, a Rust `impl` block).
+    pub declares_type: bool,
+    /// Name this entity is another spelling of, when its initializer is a bare
+    /// name (`export const dispatch = send`). A call bound to this entity
+    /// reaches the aliased one, so import binding follows the link instead of
+    /// settling on the alias.
+    pub alias_of: Option<String>,
+    /// Properties this entity's object literal initializer binds
+    /// (`{ run: right }`), a later property replacing an earlier one of its
+    /// key. A member call on the entity reaches the value its key last named.
+    pub object_members: Vec<MemberAlias>,
+    /// Value a later property of the same key replaces this declaration with.
+    pub overwritten_by: Option<String>,
+}
+
+/// Name-index record for one entity. Entities without a symbol name are
+/// omitted; `name` shares the namespace with the pending-ref `name_tail`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EntityRecord {
+    pub entity_id: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub is_exported: bool,
+    pub arity: Option<u32>,
+    pub is_declaration: bool,
 }
 
 /// The workspace name index: named entities by name, one record by ID, and
 /// every metadata-bearing entity's owning file.
 #[derive(Default)]
-struct SymbolIndex {
+pub(crate) struct SymbolIndex {
     names: HashMap<String, Vec<NameIndexEntry>>,
     records: HashMap<String, EntityRecord>,
     owners: HashMap<String, u32>,
@@ -244,9 +325,9 @@ struct SymbolIndex {
 }
 
 impl SymbolIndex {
-    fn read(state: &StoreState, signal: Option<&CancellationToken>) -> EngineResult<Self> {
+    pub(crate) fn from_projection(projection: Vec<(String, FileId, Option<CodeMetadata>)>) -> Self {
         let mut index = Self::default();
-        for (entity_id, file_id, metadata) in state.entities.list_symbol_projection(signal)? {
+        for (entity_id, file_id, metadata) in projection {
             index.owners.insert(entity_id.clone(), file_id.get());
             // Unnamed entities cannot be referenced by name, so they stay out
             // of both views, matching the file graph's name index. Entities
@@ -352,7 +433,7 @@ impl SymbolIndex {
         for candidates in index.names.values_mut() {
             candidates.sort_by(|left, right| left.entity_id.cmp(&right.entity_id));
         }
-        Ok(index)
+        index
     }
 }
 
@@ -1039,17 +1120,27 @@ fn is_parameter_name(token: &str) -> bool {
         )
 }
 
+/// A file endpoint `f{file_id}`. Entity IDs are long hex digests whose
+/// digits-only tails of bounded length never collide with this shape.
+fn parse_file_endpoint(target: &str) -> Option<u32> {
+    let digits = target.strip_prefix('f')?;
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// Files whose modules one file's resolved imports point at, deduplicated:
 /// `f{file_id}` endpoints from import-scoped resolution plus the owning files
 /// of name-unique entity targets. This is the import scope that anchors
 /// bare-name resolution.
 fn import_scopes(
-    state: &StoreState,
+    resolved_imports: Vec<(u32, String)>,
     owners: &HashMap<String, u32>,
     indexed: &HashSet<u32>,
-) -> EngineResult<HashMap<u32, Vec<u32>>> {
+) -> HashMap<u32, Vec<u32>> {
     let mut scopes: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (file_id, target) in graph(state)?.resolved_imports().map_err(graph_error)? {
+    for (file_id, target) in resolved_imports {
         let target = parse_file_endpoint(&target).or_else(|| owners.get(&target).copied());
         let Some(target) = target.filter(|target| indexed.contains(target)) else {
             continue;
@@ -1059,350 +1150,58 @@ fn import_scopes(
             targets.push(target);
         }
     }
-    Ok(scopes)
-}
-
-impl IndexStore {
-    /// One consistent read of every resolver input that lives outside the
-    /// graph. Build it once per sweep; writeback revalidates visibility
-    /// against this same snapshot. The entity projection dominates the read
-    /// and honors `signal`, so a pass cancelled while the snapshot builds
-    /// returns the cancellation instead of filling an index it will discard.
-    pub(crate) fn resolution_snapshot(
-        &self,
-        signal: Option<&CancellationToken>,
-    ) -> EngineResult<ResolutionSnapshot> {
-        self.read(|state| {
-            let paths = PathIndex::read(state)?;
-            let symbols = SymbolIndex::read(state, signal)?;
-            let hidden_names = symbols
-                .names
-                .iter()
-                .filter(|(_, candidates)| {
-                    candidates
-                        .iter()
-                        .any(|candidate| !paths.indexed.contains(&candidate.file_id))
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            let imports = import_scopes(state, &symbols.owners, &paths.indexed)?;
-            Ok(ResolutionSnapshot {
-                names: symbols.names,
-                hidden_names,
-                records: symbols.records,
-                owners: symbols.owners,
-                conditional_entities: symbols.conditional_entities,
-                paths,
-                imports,
-            })
-        })
-    }
-
-    /// Read one bounded page, hiding refs whose source file is not Indexed.
-    /// A filtered-out page may be empty while `next_cursor` still advances.
-    /// Visibility is answered from the sweep's snapshot: the caller's
-    /// workspace write lock keeps it current for the whole pass.
-    /// Requires writable storage and the outer workspace write lock.
-    pub(crate) fn list_pending_refs(
-        &self,
-        limit: usize,
-        cursor: i64,
-        snapshot: &ResolutionSnapshot,
-    ) -> EngineResult<PendingRefPage> {
-        self.write(|state| {
-            let mut page = state
-                .graph
-                .as_ref()
-                .map_err(|_| graph_disabled())?
-                .list_pending_refs(limit, cursor)
-                .map_err(graph_error)?;
-            page.refs
-                .retain(|r| snapshot.visible_file_id(&r.reference.owner_id) == Some(r.file_id));
-            Ok(page)
-        })
-    }
-
-    /// Return every visible exact-name definition, deduplicated across fragments/models.
-    /// The resolver selects scope, language and other constraints from metadata.
-    /// No search-result cap may be used to infer uniqueness.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn find_resolution_candidates(
-        &self,
-        name: &str,
-    ) -> EngineResult<Vec<ResolutionCandidate>> {
-        if name.trim().is_empty() {
-            return Err(EngineError::invalid_argument(
-                "reference name must not be empty",
-            ));
-        }
-        self.read(|state| {
-            let ids = state.fragments.find_symbol_entity_ids(name, None)?;
-            let mut result = Vec::new();
-            for batch in ids.chunks(128) {
-                let mut metadata = state.entities.fetch_code_metadata(batch)?;
-                let file_ids = metadata
-                    .values()
-                    .map(|(file_id, _)| *file_id)
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                let files = state.files.fetch(&file_ids)?;
-                for id in batch {
-                    if let Some((file_id, metadata)) = metadata.remove(id)
-                        && metadata.symbol_name.as_deref() == Some(name)
-                        && let Some(file) = files.get(&file_id)
-                        && file.index_status().is_indexed()
-                    {
-                        result.push(ResolutionCandidate {
-                            entity_id: id.clone(),
-                            file: file.clone(),
-                            metadata,
-                        });
-                    }
-                }
-            }
-            Ok(result)
-        })
-    }
-
-    /// Recheck current pending rows and both endpoints before one atomic graph writeback.
-    /// This catches missing/hidden endpoints, not changes to name uniqueness: callers
-    /// must retain the outer workspace write lock throughout lookup and computation,
-    /// which also keeps the snapshot's visibility answers current.
-    pub(crate) fn apply_resolutions(
-        &self,
-        resolutions: &[Resolution],
-        snapshot: &ResolutionSnapshot,
-    ) -> EngineResult<ResolutionStats> {
-        self.write(|state| {
-            let ids = resolutions.iter().map(|r| r.ref_id).collect::<Vec<_>>();
-            let refs = state
-                .graph
-                .as_ref()
-                .map_err(|_| graph_disabled())?
-                .get_pending_refs(&ids)
-                .map_err(graph_error)?;
-            let eligible = refs
-                .iter()
-                .filter(|r| snapshot.visible_file_id(&r.reference.owner_id) == Some(r.file_id))
-                .map(|r| r.id)
-                .collect::<HashSet<_>>();
-            let valid = resolutions
-                .iter()
-                .filter(|r| {
-                    eligible.contains(&r.ref_id) && snapshot.visible_file_id(&r.target_id).is_some()
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut stats = state
-                .graph
-                .as_mut()
-                .map_err(|_| graph_disabled())?
-                .apply_resolutions(&valid)
-                .map_err(graph_error)?;
-            stats.stale += resolutions.len() - valid.len();
-            Ok(stats)
-        })
-    }
-
-    /// Import statements of one Indexed file, pending or resolved.
-    pub(crate) fn import_references(&self, file_id: u32) -> EngineResult<Vec<ImportReference>> {
-        self.read(|state| {
-            if !is_indexed(state, file_id)? {
-                return Ok(Vec::new());
-            }
-            graph(state)?
-                .import_references(file_id)
-                .map_err(graph_error)
-        })
-    }
-
-    /// The preprocessor directives of one Indexed file, in source order.
-    pub(crate) fn preprocessor_directives(
-        &self,
-        file_id: u32,
-    ) -> EngineResult<Vec<crate::domain::PreprocessorDirective>> {
-        self.read(|state| {
-            if !is_indexed(state, file_id)? {
-                return Ok(Vec::new());
-            }
-            graph(state)?
-                .preprocessor_directives(file_id)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Names of the bare calls one file still leaves pending, the watch set of
-    /// the macro replay.
-    pub(crate) fn pending_call_names(&self, file_id: u32) -> EngineResult<Vec<String>> {
-        self.read(|state| {
-            if !is_indexed(state, file_id)? {
-                return Ok(Vec::new());
-            }
-            graph(state)?
-                .pending_call_names(file_id)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Type bindings one entity declares, the resolver's receiver evidence.
-    pub(crate) fn declared_bindings(&self, owner_id: &str) -> EngineResult<Vec<DeclaredBinding>> {
-        self.read(|state| {
-            graph(state)?
-                .declared_bindings(owner_id)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Inheritance evidence of one class entity: the base entity IDs whose
-    /// extends/implements edges have resolved, plus the base names still
-    /// pending. The resolver merges both views against its snapshot, so a
-    /// pending base name binds only when it is workspace-unique there.
-    pub(crate) fn inheritance_bases(
-        &self,
-        entity_id: &str,
-    ) -> EngineResult<(Vec<String>, Vec<String>)> {
-        self.read(|state| {
-            graph(state)?
-                .inheritance_bases(entity_id)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Direct parent entity containing `entity_id` via a `contains` edge.
-    pub(crate) fn containing_entity(&self, entity_id: &str) -> EngineResult<Option<String>> {
-        self.read(|state| {
-            graph(state)?
-                .containing_entity(entity_id)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Reads one resolver-owned state entry persisted across sweeps.
-    pub(crate) fn resolver_state(&self, key: &str) -> EngineResult<Option<String>> {
-        self.read(|state| graph(state)?.resolver_state(key).map_err(graph_error))
-    }
-
-    /// Persists one resolver-owned state entry across sweeps.
-    pub(crate) fn set_resolver_state(&self, key: &str, value: &str) -> EngineResult<()> {
-        self.write(|state| {
-            state
-                .graph
-                .as_mut()
-                .map_err(|_| graph_disabled())?
-                .set_resolver_state(key, value)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Deletes one resolver-owned state entry.
-    pub(crate) fn delete_resolver_state(&self, key: &str) -> EngineResult<()> {
-        self.write(|state| {
-            state
-                .graph
-                .as_mut()
-                .map_err(|_| graph_disabled())?
-                .delete_resolver_state(key)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Requeues every resolved or failed reference for `language`.
-    pub(crate) fn requeue_language_resolutions(&self, language: &str) -> EngineResult<usize> {
-        self.write(|state| {
-            state
-                .graph
-                .as_mut()
-                .map_err(|_| graph_disabled())?
-                .requeue_language_resolutions(language)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Terminate pending references whose specifier addresses no workspace
-    /// module. Only visible rows change, so hidden files stay queued.
-    pub(crate) fn apply_failures(
-        &self,
-        failures: &[i64],
-        snapshot: &ResolutionSnapshot,
-    ) -> EngineResult<usize> {
-        self.write(|state| {
-            let eligible = eligible_ref_ids(state, failures, snapshot)?;
-            let valid = failures
-                .iter()
-                .filter(|id| eligible.contains(id))
-                .copied()
-                .collect::<Vec<_>>();
-            state
-                .graph
-                .as_mut()
-                .expect("writable graph")
-                .apply_failures(&valid)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Record ambiguity candidates for still-pending visible rows. Entries
-    /// whose candidates are hidden are dropped: they describe a workspace the
-    /// resolver could not see completely.
-    pub(crate) fn record_candidates(
-        &self,
-        entries: &[(i64, Vec<String>)],
-        snapshot: &ResolutionSnapshot,
-    ) -> EngineResult<usize> {
-        self.write(|state| {
-            let ids = entries.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-            let eligible = eligible_ref_ids(state, &ids, snapshot)?;
-            let valid = entries
-                .iter()
-                .filter(|(id, candidates)| {
-                    eligible.contains(id)
-                        && !candidates.is_empty()
-                        && candidates
-                            .iter()
-                            .all(|id| snapshot.visible_file_id(id).is_some())
-                })
-                .map(|(id, candidates)| (*id, candidates.as_slice()))
-                .collect::<Vec<_>>();
-            state
-                .graph
-                .as_mut()
-                .expect("writable graph")
-                .record_candidates(&valid)
-                .map_err(graph_error)
-        })
-    }
-}
-
-fn graph(state: &StoreState) -> EngineResult<&super::super::graph::SqliteGraphStorage> {
-    state.graph.as_ref().map_err(|_| graph_disabled())
-}
-
-fn is_indexed(state: &StoreState, file_id: u32) -> EngineResult<bool> {
-    let id = FileId::new(file_id);
-    let mut files = state.files.fetch(&[id])?;
-    Ok(files
-        .remove(&id)
-        .is_some_and(|file| file.index_status().is_indexed()))
-}
-
-/// Pending rows that still exist and whose owning file is Indexed.
-fn eligible_ref_ids(
-    state: &StoreState,
-    ids: &[i64],
-    snapshot: &ResolutionSnapshot,
-) -> EngineResult<HashSet<i64>> {
-    let refs = graph(state)?.get_pending_refs(ids).map_err(graph_error)?;
-    Ok(refs
-        .iter()
-        .filter(|r| snapshot.visible_file_id(&r.reference.owner_id) == Some(r.file_id))
-        .map(|r| r.id)
-        .collect())
+    scopes
 }
 
 #[cfg(test)]
 mod endpoint_visibility_tests {
-    use super::ResolutionSnapshot;
+    use super::{CodeMetadata, FileId, FileRecord, PathIndex, ResolutionSnapshot, SymbolIndex};
+    use crate::domain::{FileIndexStatus, FileSnapshot, SourcePath};
+
+    #[test]
+    fn snapshot_keeps_hidden_candidates_out_of_name_and_import_resolution() {
+        let file = |id, path: &str| {
+            FileRecord::new(
+                FileId::new(id),
+                SourcePath::new(path).expect("relative path"),
+                FileSnapshot {
+                    size_bytes: 1,
+                    modified_epoch_ms: None,
+                    content_hash: Some("hash".into()),
+                },
+                FileIndexStatus::Indexed {
+                    indexed_epoch_ms: 1,
+                    entity_count: 1,
+                },
+            )
+            .expect("indexed file")
+        };
+        let paths = PathIndex::from_files(vec![file(1, "main.ts"), file(2, "lib.ts")]);
+        let metadata = CodeMetadata {
+            symbol_name: Some("run".into()),
+            exported_as: vec!["start".into()],
+            ..CodeMetadata::default()
+        };
+        let symbols = SymbolIndex::from_projection(vec![
+            ("visible".into(), FileId::new(2), Some(metadata.clone())),
+            ("hidden".into(), FileId::new(3), Some(metadata)),
+            ("other".into(), FileId::new(1), None),
+        ]);
+        let snapshot = ResolutionSnapshot::new(
+            paths,
+            symbols,
+            vec![
+                (1, "visible".into()),
+                (1, "f2".into()),
+                (1, "hidden".into()),
+            ],
+        );
+
+        assert_eq!(snapshot.lookup_candidates("run"), None);
+        assert_eq!(snapshot.lookup_candidates("start"), None);
+        assert_eq!(snapshot.imported_file_ids(1), &[2]);
+        assert_eq!(snapshot.visible_file_id("other"), Some(1));
+    }
 
     #[test]
     fn canonical_file_endpoints_do_not_require_entity_owners() {

@@ -16,8 +16,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::domain::resolution::ResolutionSnapshot;
 use crate::domain::{PreprocessorDirective, PreprocessorKind};
-use crate::storage::{IndexStore, ResolutionSnapshot};
+use crate::storage::IndexStore;
 
 use super::graph_resolver::import_target_file;
 
