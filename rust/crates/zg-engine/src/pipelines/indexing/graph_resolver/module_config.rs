@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::{RuleCaches, importing_dir, join_specifier};
+use super::{ConfigScope, RuleCaches, importing_dir, join_specifier};
 
 #[derive(Clone, Default)]
 pub(super) struct TsConfig {
@@ -26,7 +26,9 @@ pub(super) fn read(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<Val
     }
     let loaded = match std::fs::read_to_string(root.join(path)) {
         Ok(source) => {
-            caches.config_deps.record_content(path, &source);
+            caches
+                .config_deps
+                .record_content(ConfigScope::JsTs, path, &source);
             let options = jsonc_parser::ParseOptions {
                 allow_comments: true,
                 allow_trailing_commas: true,
@@ -52,7 +54,7 @@ pub(super) fn read(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<Val
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            caches.config_deps.record_missing(path);
+            caches.config_deps.record_missing(ConfigScope::JsTs, path);
             Ok(None)
         }
         Err(error) => {

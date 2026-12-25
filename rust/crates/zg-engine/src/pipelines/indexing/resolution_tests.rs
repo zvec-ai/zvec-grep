@@ -2878,3 +2878,334 @@ fn ts_deep_shared_tsconfig_extends_converges_in_both_orders() {
         );
     }
 }
+
+#[test]
+fn go_mod_change_requeues_previously_resolved_edges_and_matches_rebuild() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("go workspace");
+    let go_mod = root.path().join("go.mod");
+    std::fs::write(&go_mod, "module example.com/app/v1\n").expect("initial go.mod");
+    let store = open(&root.path().join("index"));
+    let lib = index_source(&store, "lib/lib.go", "package lib\nfunc Work() {}\n");
+    let v1_lib = index_source(&store, "v1/lib/lib.go", "package lib\nfunc Work() {}\n");
+    let cmd_lib = index_source(&store, "cmd/lib/lib.go", "package lib\nfunc Work() {}\n");
+    let main_go = index_source(
+        &store,
+        "cmd/main.go",
+        "package main\nimport \"example.com/app/v1/lib\"\nfunc run() { lib.Work() }\n",
+    );
+    let owner = pending_call_owner(&store, main_go, "Work");
+
+    // 1. Initial sweep resolves `lib.Work()` against `lib/lib.go`.
+    resolve_pending(&store, Some(root.path()), None).expect("initial sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![lib]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("settled 1"));
+
+    // 2. Renaming the module in `go.mod` makes the previously resolved call
+    // unresolvable: the stale edge must be cleared instead of remaining stuck.
+    std::fs::write(&go_mod, "module example.com/wrong\n").expect("rename go.mod");
+    assert!(
+        needs_resolution_sweep(&store, Some(root.path()), None).expect("rename detected"),
+        "go.mod rename must request a sweep"
+    );
+    resolve_pending(&store, Some(root.path()), None).expect("unresolvable sweep");
+    assert!(
+        call_target_files(&store, &owner).is_empty(),
+        "stale Go call edge must be removed when go.mod no longer matches"
+    );
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("settled 2"));
+
+    // 3. Switching module path prefix rebinds `lib.Work()` to `v1/lib/lib.go`.
+    std::fs::write(&go_mod, "module example.com/app\n").expect("retarget go.mod");
+    assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("retarget detected"));
+    resolve_pending(&store, Some(root.path()), None).expect("retarget sweep");
+    assert_eq!(
+        call_target_files(&store, &owner),
+        vec![v1_lib],
+        "switching go.mod module prefix must rebind call to v1/lib/lib.go"
+    );
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("settled 3"));
+
+    // 4. Adding a nested `cmd/go.mod` rebinds `lib.Work()` to `cmd/lib/lib.go`
+    // and replaces tracked Go config deps (dropping root `go.mod`).
+    std::fs::create_dir_all(root.path().join("cmd")).expect("cmd dir");
+    std::fs::write(
+        root.path().join("cmd/go.mod"),
+        "module example.com/app/v1\n",
+    )
+    .expect("nested go.mod");
+    assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("nested go.mod"));
+    resolve_pending(&store, Some(root.path()), None).expect("nested sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![cmd_lib]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("settled 4"));
+
+    // Root `go.mod` is no longer consulted once `cmd/go.mod` owns `cmd/main.go`.
+    std::fs::write(&go_mod, "module example.com/unused\n").expect("unused root edit");
+    assert!(
+        !needs_resolution_sweep(&store, Some(root.path()), None).expect("unused root ignored"),
+        "stale root go.mod dependency must be dropped after Go scope requeue"
+    );
+
+    // 5. Fresh rebuild against the final disk state agrees with the incremental index.
+    let rebuild_store = open(&root.path().join("rebuild_index"));
+    index_source(
+        &rebuild_store,
+        "lib/lib.go",
+        "package lib\nfunc Work() {}\n",
+    );
+    index_source(
+        &rebuild_store,
+        "v1/lib/lib.go",
+        "package lib\nfunc Work() {}\n",
+    );
+    let rebuild_cmd_lib = index_source(
+        &rebuild_store,
+        "cmd/lib/lib.go",
+        "package lib\nfunc Work() {}\n",
+    );
+    let rebuild_main = index_source(
+        &rebuild_store,
+        "cmd/main.go",
+        "package main\nimport \"example.com/app/v1/lib\"\nfunc run() { lib.Work() }\n",
+    );
+    let rebuild_owner = pending_call_owner(&rebuild_store, rebuild_main, "Work");
+    resolve_pending(&rebuild_store, Some(root.path()), None).expect("rebuild sweep");
+    assert_eq!(
+        call_target_files(&rebuild_store, &rebuild_owner),
+        vec![rebuild_cmd_lib]
+    );
+}
+
+#[test]
+fn tsconfig_paths_change_requeues_previously_resolved_ts_edges_and_converges() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("ts workspace");
+    std::fs::create_dir_all(root.path().join("app/src")).expect("app/src");
+    std::fs::create_dir_all(root.path().join("app/other")).expect("app/other");
+    let tsconfig = root.path().join("app/tsconfig.json");
+    std::fs::write(
+        &tsconfig,
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+    )
+    .expect("initial tsconfig");
+
+    let store = open(&root.path().join("index"));
+    let src_foo = index_source(&store, "app/src/foo.ts", "export class Foo { run() {} }\n");
+    let other_foo = index_source(
+        &store,
+        "app/other/foo.ts",
+        "export class Foo { run() {} }\n",
+    );
+    let user = index_source(
+        &store,
+        "app/src/u.ts",
+        "import { Foo } from '@/foo';\nexport function u(x: Foo) { x.run(); }\n",
+    );
+    let tsx_user = index_source(
+        &store,
+        "app/src/view.tsx",
+        "import { Foo } from '@/foo';\nexport function render(x: Foo) { x.run(); }\n",
+    );
+    let owner = pending_call_owner(&store, user, "run");
+    let tsx_owner = pending_call_owner(&store, tsx_user, "run");
+
+    // 1. Initial sweep resolves both `.ts` and `.tsx` callers to `app/src/foo.ts`.
+    resolve_pending(&store, Some(root.path()), None).expect("ts sweep 1");
+    assert_eq!(call_target_files(&store, &owner), vec![src_foo]);
+    assert_eq!(call_target_files(&store, &tsx_owner), vec![src_foo]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("ts settled 1"));
+
+    // 2. Switching `@/*` alias to `other/*` rebinds previously resolved calls.
+    std::fs::write(
+        &tsconfig,
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["other/*"]}}}"#,
+    )
+    .expect("retarget tsconfig");
+    assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("ts changed 2"));
+    resolve_pending(&store, Some(root.path()), None).expect("ts sweep 2");
+    assert_eq!(call_target_files(&store, &owner), vec![other_foo]);
+    assert_eq!(call_target_files(&store, &tsx_owner), vec![other_foo]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("ts settled 2"));
+
+    // 3. Removing the alias clears the stale resolved edges.
+    std::fs::write(&tsconfig, r#"{"compilerOptions":{}}"#).expect("remove alias");
+    assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("ts changed 3"));
+    resolve_pending(&store, Some(root.path()), None).expect("ts sweep 3");
+    assert!(call_target_files(&store, &owner).is_empty());
+    assert!(call_target_files(&store, &tsx_owner).is_empty());
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("ts settled 3"));
+}
+
+#[test]
+fn unrelated_file_edit_preserves_config_dependencies_across_incremental_passes() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("polyglot workspace");
+    std::fs::create_dir_all(root.path().join("app/src")).expect("app/src");
+    std::fs::create_dir_all(root.path().join("app/other")).expect("app/other");
+    let go_mod = root.path().join("go.mod");
+    let tsconfig = root.path().join("app/tsconfig.json");
+    std::fs::write(&go_mod, "module example.com/app\n").expect("go.mod");
+    std::fs::write(
+        &tsconfig,
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+    )
+    .expect("tsconfig.json");
+
+    let store = open(&root.path().join("index"));
+    let go_lib = index_source(&store, "lib/lib.go", "package lib\nfunc Work() {}\n");
+    index_source(&store, "other/other.go", "package other\nfunc Work() {}\n");
+    let go_main = index_source(
+        &store,
+        "cmd/main.go",
+        "package main\nimport \"example.com/app/lib\"\nfunc run() { lib.Work() }\n",
+    );
+    let ts_src = index_source(&store, "app/src/foo.ts", "export class Foo { run() {} }\n");
+    let ts_other = index_source(
+        &store,
+        "app/other/foo.ts",
+        "export class Foo { run() {} }\n",
+    );
+    let ts_user = index_source(
+        &store,
+        "app/src/u.ts",
+        "import { Foo } from '@/foo';\nexport function u(x: Foo) { x.run(); }\n",
+    );
+    let py_helper = index_source(&store, "py/helper.py", "def ping():\n    pass\n");
+    let py_main = index_source(
+        &store,
+        "py/script.py",
+        "from helper import ping\ndef go():\n    ping()\n",
+    );
+
+    let go_owner = pending_call_owner(&store, go_main, "Work");
+    let ts_owner = pending_call_owner(&store, ts_user, "run");
+    let py_owner = pending_call_owner(&store, py_main, "ping");
+
+    // Pass 1: Initial build resolves Go, TS, and Python and persists config deps.
+    store.clear_stale_resolutions().expect("clear build stale");
+    resolve_pending(&store, Some(root.path()), None).expect("pass 1");
+    assert_eq!(call_target_files(&store, &go_owner), vec![go_lib]);
+    assert_eq!(call_target_files(&store, &ts_owner), vec![ts_src]);
+    assert_eq!(call_target_files(&store, &py_owner), vec![py_helper]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("settled 1"));
+
+    // Pass 2: Edit ONLY the Python file. Go and TS have no pending edges, so
+    // neither `go.mod` nor `tsconfig.json` is consulted during Pass 2.
+    index_source(
+        &store,
+        "py/script.py",
+        "from helper import ping\ndef go():\n    # unrelated edit\n    ping()\n",
+    );
+    store.requeue_stale_resolutions().expect("requeue py");
+    resolve_pending(&store, Some(root.path()), None).expect("pass 2");
+    assert_eq!(call_target_files(&store, &go_owner), vec![go_lib]);
+    assert_eq!(call_target_files(&store, &ts_owner), vec![ts_src]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("settled 2"));
+
+    // Pass 3: Edit `go.mod`. Go's config dependency must still be tracked!
+    std::fs::write(&go_mod, "module example.com/wrong\n").expect("break go.mod");
+    assert!(
+        needs_resolution_sweep(&store, Some(root.path()), None).expect("go.mod change detected"),
+        "unrelated Python edit must not wipe Go's recorded go.mod dependency"
+    );
+    resolve_pending(&store, Some(root.path()), None).expect("pass 3");
+    assert!(call_target_files(&store, &go_owner).is_empty());
+    assert_eq!(call_target_files(&store, &ts_owner), vec![ts_src]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("settled 3"));
+
+    // Pass 4: Edit `tsconfig.json`. JS/TS's dependency must have survived BOTH
+    // the Python edit AND the Go-only config sweep!
+    std::fs::write(
+        &tsconfig,
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["other/*"]}}}"#,
+    )
+    .expect("switch tsconfig");
+    assert!(
+        needs_resolution_sweep(&store, Some(root.path()), None).expect("tsconfig change detected"),
+        "unrelated Python edit and Go config sweep must preserve JS/TS config deps"
+    );
+    resolve_pending(&store, Some(root.path()), None).expect("pass 4");
+    assert_eq!(call_target_files(&store, &ts_owner), vec![ts_other]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("settled 4"));
+}
+
+#[test]
+fn rust_cargo_toml_rebinds_resolved_edges_and_recovers_from_dirty_or_corrupt_state() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("rust workspace");
+    std::fs::write(root.path().join("Cargo.toml"), "[workspace]\n").expect("root cargo");
+    std::fs::create_dir_all(root.path().join("crates/sub/src")).expect("sub crate");
+
+    let store = open(&root.path().join("index"));
+    let root_helper = index_source(
+        &store,
+        "helper.rs",
+        "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+    );
+    let sub_helper = index_source(
+        &store,
+        "crates/sub/src/helper.rs",
+        "pub struct Worker;\nimpl Worker { pub fn run(&self) {} }\n",
+    );
+    let sub_extra = index_source(
+        &store,
+        "crates/sub/src/extra.rs",
+        "use crate::helper::Worker;\nimpl Worker { pub fn go(&self) { self.run(); } }\n",
+    );
+    let owner = pending_call_owner(&store, sub_extra, "run");
+
+    // 1. Without `crates/sub/Cargo.toml`, `crate::helper` resolves to root `helper.rs`.
+    resolve_pending(&store, Some(root.path()), None).expect("rs sweep 1");
+    assert_eq!(call_target_files(&store, &owner), vec![root_helper]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("rs settled 1"));
+
+    // 2. Creating `crates/sub/Cargo.toml` requeues the previously resolved Rust
+    // call and rebinds it to `crates/sub/src/helper.rs`.
+    let sub_cargo = root.path().join("crates/sub/Cargo.toml");
+    std::fs::write(&sub_cargo, "[package]\nname = \"sub\"\n").expect("add sub cargo");
+    assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("sub cargo added"));
+    resolve_pending(&store, Some(root.path()), None).expect("rs sweep 2");
+    assert_eq!(call_target_files(&store, &owner), vec![sub_helper]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("rs settled 2"));
+
+    // 3. Simulate a mid-sweep interruption after marking Rust dirty (e.g. a
+    // cancelled sweep after partial commit) followed by reverting `Cargo.toml`
+    // before recovery: the `dirty` state must still force a requeue and converge.
+    store
+        .requeue_languages_and_update_state(&[], "config_dependencies", Some(r#"{"rust":"dirty"}"#))
+        .expect("simulate dirty config state");
+    std::fs::remove_file(&sub_cargo).expect("remove sub cargo");
+    assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("dirty needs sweep"));
+    resolve_pending(&store, Some(root.path()), None).expect("dirty recovery sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![root_helper]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("rs settled 3"));
+
+    // 4. Malformed persisted JSON must safely requeue config-dependent languages
+    // and settle on the reconstructed state.
+    std::fs::write(&sub_cargo, "[package]\nname = \"sub\"\n").expect("re-add sub cargo");
+    store
+        .requeue_languages_and_update_state(&[], "config_dependencies", Some("not-valid-json"))
+        .expect("corrupt config state");
+    assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("corrupt needs sweep"));
+    resolve_pending(&store, Some(root.path()), None).expect("corrupt recovery sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![sub_helper]);
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("rs settled 4"));
+
+    // 5. Deleting all Rust files prunes Rust's recorded config dependencies so
+    // subsequent Cargo.toml edits no longer trigger sweeps.
+    store.delete_file(root_helper).expect("delete root_helper");
+    store.delete_file(sub_helper).expect("delete sub_helper");
+    store.delete_file(sub_extra).expect("delete sub_extra");
+    store.requeue_stale_resolutions().expect("requeue delete");
+    resolve_pending(&store, Some(root.path()), None).expect("prune sweep");
+    assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("pruned settled"));
+    std::fs::remove_file(&sub_cargo).expect("delete unused cargo");
+    assert!(
+        !needs_resolution_sweep(&store, Some(root.path()), None).expect("unused cargo ignored"),
+        "deleting all Rust files must prune Rust config dependencies"
+    );
+}

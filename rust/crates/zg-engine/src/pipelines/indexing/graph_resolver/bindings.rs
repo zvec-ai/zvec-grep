@@ -14,7 +14,7 @@
 #[cfg(test)]
 mod tests;
 use super::{
-    AliasBinding, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
+    AliasBinding, ConfigScope, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
     ResolutionSnapshot, Rule, RuleCaches, StoredPendingRef, SymbolType, alias_target_file,
     bind_hierarchy_member, collect_base_scopes, declares_in, importing_dir, is_type_scope,
     member_resolution, shadows_import, visible_scopes,
@@ -1749,11 +1749,15 @@ fn enclosing_go_module(
             };
             let loaded = match std::fs::read_to_string(root.join(&relative)) {
                 Ok(source) => {
-                    caches.config_deps.record_content(&relative, &source);
+                    caches
+                        .config_deps
+                        .record_content(ConfigScope::Go, &relative, &source);
                     parse_go_module(&source)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    caches.config_deps.record_missing(&relative);
+                    caches
+                        .config_deps
+                        .record_missing(ConfigScope::Go, &relative);
                     None
                 }
                 Err(_) => {

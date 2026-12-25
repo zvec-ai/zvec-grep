@@ -307,23 +307,45 @@ impl SqliteGraphStorage {
         value: &str,
         requeue_language: bool,
     ) -> Result<usize> {
+        let languages: &[&str] = if requeue_language { &[language] } else { &[] };
+        self.requeue_languages_and_update_state(languages, key, Some(value))
+    }
+
+    /// Atomically requeues every resolved or failed reference belonging to any
+    /// language in `languages`, invalidates `sweep_complete`, and updates or
+    /// removes one resolver-state key in the same transaction.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub(crate) fn requeue_languages_and_update_state(
+        &mut self,
+        languages: &[&str],
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<usize> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let requeued = if requeue_language {
-            requeue_language_resolutions_tx(&tx, language)?
-        } else {
-            0
-        };
+        let mut requeued = 0;
+        for language in languages {
+            requeued += requeue_language_resolutions_tx(&tx, language)?;
+        }
         tx.execute(
             "DELETE FROM zg_resolver_state WHERE key = ?1",
             [SWEEP_COMPLETE_KEY],
         )?;
-        tx.execute(
-            "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        match value {
+            Some(value) => {
+                tx.execute(
+                    "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )?;
+            }
+            None => {
+                tx.execute("DELETE FROM zg_resolver_state WHERE key = ?1", [key])?;
+            }
+        }
         tx.commit()?;
         Ok(requeued)
     }

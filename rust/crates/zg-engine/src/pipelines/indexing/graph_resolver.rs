@@ -25,7 +25,7 @@ mod rust_types;
 
 use std::borrow::Borrow;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -71,6 +71,40 @@ pub(crate) struct ResolutionSweep {
 const CONFIG_DEPENDENCIES_KEY: &str = "config_dependencies";
 const MAX_CONVERGENCE_PASSES: usize = 64;
 
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ConfigScope {
+    Go,
+    JsTs,
+    Rust,
+}
+
+impl ConfigScope {
+    const ALL: [Self; 3] = [Self::Go, Self::JsTs, Self::Rust];
+
+    const fn edge_languages(self) -> &'static [&'static str] {
+        match self {
+            Self::Go => &["go"],
+            Self::JsTs => &["typescript", "javascript"],
+            Self::Rust => &["rust"],
+        }
+    }
+
+    fn matches_formats(self, formats: &[FileFormat]) -> bool {
+        match self {
+            Self::Go => formats.contains(&FileFormat::Go),
+            Self::JsTs => {
+                !formats.contains(&FileFormat::Json)
+                    && (formats.contains(&FileFormat::TypeScript)
+                        || formats.contains(&FileFormat::JavaScript))
+            }
+            Self::Rust => formats.contains(&FileFormat::Rust),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConfigFingerprint {
@@ -79,41 +113,79 @@ enum ConfigFingerprint {
     Content(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ScopeConfigState {
+    /// Requeued after a config change or mid-sweep drift and awaiting a
+    /// converged sweep against the current on-disk configuration.
+    Dirty,
+    /// External config paths consulted for this scope as of the last converged
+    /// sweep.
+    Tracked(BTreeMap<String, ConfigFingerprint>),
+}
+
+type PersistedConfigDependencies = BTreeMap<ConfigScope, ScopeConfigState>;
+
+#[derive(Default)]
+struct ConfigSyncPlan {
+    preserved: PersistedConfigDependencies,
+    changed_scopes: BTreeSet<ConfigScope>,
+}
+
 /// Disk-read external configuration files consulted during a resolution sweep
-/// (`tsconfig.json`, inherited bases, `package.json`, `go.mod`, `Cargo.toml`).
+/// (`tsconfig.json`, inherited bases, `jsconfig.json`, `package.json`,
+/// `go.mod`, `Cargo.toml`), grouped by affected language scope.
 #[derive(Default)]
 pub(super) struct ConfigDependencies {
-    entries: BTreeMap<String, ConfigFingerprint>,
+    entries: BTreeMap<ConfigScope, BTreeMap<String, ConfigFingerprint>>,
     had_io_error: bool,
 }
 
 impl ConfigDependencies {
-    pub(super) fn record_missing(&mut self, path: &str) {
+    pub(super) fn record_missing(&mut self, scope: ConfigScope, path: &str) {
         self.entries
+            .entry(scope)
+            .or_default()
             .entry(path.to_owned())
             .or_insert(ConfigFingerprint::Missing);
     }
 
-    pub(super) fn record_exists(&mut self, path: &str) {
+    pub(super) fn record_exists(&mut self, scope: ConfigScope, path: &str) {
         self.entries
+            .entry(scope)
+            .or_default()
             .insert(path.to_owned(), ConfigFingerprint::Exists);
     }
 
-    pub(super) fn record_content(&mut self, path: &str, contents: &str) {
+    pub(super) fn record_content(&mut self, scope: ConfigScope, path: &str, contents: &str) {
         let digest = hex::encode(Sha256::digest(contents.as_bytes()));
         self.entries
+            .entry(scope)
+            .or_default()
             .insert(path.to_owned(), ConfigFingerprint::Content(digest));
     }
 
     pub(super) fn record_io_error(&mut self) {
         self.had_io_error = true;
     }
+}
 
-    fn to_json(&self) -> Option<String> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        serde_json::to_string(&self.entries).ok()
+fn config_fingerprint_changed(root: &Path, relative: &str, expected: &ConfigFingerprint) -> bool {
+    let full_path = root.join(relative);
+    match expected {
+        ConfigFingerprint::Missing => match std::fs::metadata(&full_path) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        },
+        ConfigFingerprint::Exists => match std::fs::metadata(&full_path) {
+            Ok(metadata) => !metadata.is_file(),
+            Err(_) => true,
+        },
+        ConfigFingerprint::Content(expected_digest) => match std::fs::read_to_string(&full_path) {
+            Ok(source) => hex::encode(Sha256::digest(source.as_bytes())) != *expected_digest,
+            Err(_) => true,
+        },
     }
 }
 
@@ -128,34 +200,176 @@ fn config_dependencies_changed(
     let Some(raw) = store.resolver_state(CONFIG_DEPENDENCIES_KEY)? else {
         return Ok(false);
     };
-    let Ok(recorded) = serde_json::from_str::<BTreeMap<String, ConfigFingerprint>>(&raw) else {
+    let Ok(recorded) = serde_json::from_str::<PersistedConfigDependencies>(&raw) else {
         return Ok(true);
     };
-    for (relative, expected) in recorded {
-        throw_if_cancelled(signal)?;
-        let full_path = root.join(&relative);
-        let changed = match expected {
-            ConfigFingerprint::Missing => match std::fs::metadata(&full_path) {
-                Ok(metadata) => metadata.is_file(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            },
-            ConfigFingerprint::Exists => match std::fs::metadata(&full_path) {
-                Ok(metadata) => !metadata.is_file(),
-                Err(_) => true,
-            },
-            ConfigFingerprint::Content(expected_digest) => {
-                match std::fs::read_to_string(&full_path) {
-                    Ok(source) => hex::encode(Sha256::digest(source.as_bytes())) != expected_digest,
-                    Err(_) => true,
+    for state in recorded.values() {
+        match state {
+            ScopeConfigState::Dirty => return Ok(true),
+            ScopeConfigState::Tracked(entries) => {
+                for (relative, expected) in entries {
+                    throw_if_cancelled(signal)?;
+                    if config_fingerprint_changed(root, relative, expected) {
+                        return Ok(true);
+                    }
                 }
             }
-        };
-        if changed {
-            return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn inspect_config_dependencies(
+    store: &IndexStore,
+    root: &Path,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<ConfigSyncPlan> {
+    let Some(raw) = store.resolver_state(CONFIG_DEPENDENCIES_KEY)? else {
+        return Ok(ConfigSyncPlan::default());
+    };
+    let Ok(recorded) = serde_json::from_str::<PersistedConfigDependencies>(&raw) else {
+        // Malformed or unreadable persisted config state: requeue every
+        // config-dependent language scope safely so the sweep rebuilds it.
+        return Ok(ConfigSyncPlan {
+            preserved: PersistedConfigDependencies::new(),
+            changed_scopes: ConfigScope::ALL.into_iter().collect(),
+        });
+    };
+    let mut changed_scopes = BTreeSet::new();
+    for (&scope, state) in &recorded {
+        match state {
+            ScopeConfigState::Dirty => {
+                changed_scopes.insert(scope);
+            }
+            ScopeConfigState::Tracked(entries) => {
+                for (relative, expected) in entries {
+                    throw_if_cancelled(signal)?;
+                    if config_fingerprint_changed(root, relative, expected) {
+                        changed_scopes.insert(scope);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ConfigSyncPlan {
+        preserved: recorded,
+        changed_scopes,
+    })
+}
+
+/// Inspects persisted external config dependencies against disk and atomically
+/// requeues resolved/failed references for every scope whose config changed,
+/// marking those scopes `Dirty` until a full sweep converges.
+fn sync_config_dependencies(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> crate::EngineResult<Option<ConfigSyncPlan>> {
+    let Some(root) = source_root else {
+        return Ok(None);
+    };
+    let mut plan = inspect_config_dependencies(store, root, signal)?;
+    if !plan.changed_scopes.is_empty() {
+        let mut languages = Vec::new();
+        for &scope in &plan.changed_scopes {
+            languages.extend_from_slice(scope.edge_languages());
+            plan.preserved.insert(scope, ScopeConfigState::Dirty);
+        }
+        let dirty_json = serde_json::to_string(&plan.preserved).ok();
+        store.requeue_languages_and_update_state(
+            &languages,
+            CONFIG_DEPENDENCIES_KEY,
+            dirty_json.as_deref(),
+        )?;
+    }
+    Ok(Some(plan))
+}
+
+fn active_config_scopes(snapshot: &ResolutionSnapshot) -> BTreeSet<ConfigScope> {
+    let mut active = BTreeSet::new();
+    for (file_id, _) in snapshot.indexed_paths() {
+        let Some(formats) = snapshot.file_formats(file_id) else {
+            continue;
+        };
+        for scope in ConfigScope::ALL {
+            if scope.matches_formats(formats) {
+                active.insert(scope);
+            }
+        }
+        if active.len() == ConfigScope::ALL.len() {
+            break;
+        }
+    }
+    active
+}
+
+/// Combines previously preserved config dependencies with entries observed in
+/// the current sweep.
+///
+/// Unchanged active scopes keep their prior entries and absorb newly consulted
+/// paths from incremental file edits; requeued scopes replace their prior
+/// entries with only the fresh paths observed during this sweep. Returns
+/// `(serialized_json, mid_sweep_drift)` where `mid_sweep_drift` signals that an
+/// un-requeued scope's previously recorded config file changed on disk mid-sweep.
+fn merge_config_dependencies(
+    plan: &ConfigSyncPlan,
+    observed: &ConfigDependencies,
+    snapshot: &ResolutionSnapshot,
+) -> (Option<String>, bool) {
+    let active_scopes = active_config_scopes(snapshot);
+    let mut merged = PersistedConfigDependencies::new();
+    for (&scope, state) in &plan.preserved {
+        if !active_scopes.contains(&scope) || plan.changed_scopes.contains(&scope) {
+            continue;
+        }
+        if let ScopeConfigState::Tracked(entries) = state
+            && !entries.is_empty()
+        {
+            merged.insert(scope, ScopeConfigState::Tracked(entries.clone()));
+        }
+    }
+    let mut mid_sweep_drift = false;
+    for (&scope, fresh_entries) in &observed.entries {
+        if fresh_entries.is_empty() {
+            continue;
+        }
+        match merged.entry(scope) {
+            std::collections::btree_map::Entry::Occupied(mut existing) => {
+                let drifted = match existing.get_mut() {
+                    ScopeConfigState::Tracked(entries) => {
+                        let mut changed = false;
+                        for (path, fingerprint) in fresh_entries {
+                            match entries.entry(path.clone()) {
+                                std::collections::btree_map::Entry::Vacant(slot) => {
+                                    slot.insert(fingerprint.clone());
+                                }
+                                std::collections::btree_map::Entry::Occupied(slot) => {
+                                    if slot.get() != fingerprint {
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        changed
+                    }
+                    ScopeConfigState::Dirty => false,
+                };
+                if drifted {
+                    mid_sweep_drift = true;
+                    existing.insert(ScopeConfigState::Dirty);
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(ScopeConfigState::Tracked(fresh_entries.clone()));
+            }
+        }
+    }
+    let json = (!merged.is_empty())
+        .then(|| serde_json::to_string(&merged).ok())
+        .flatten();
+    (json, mid_sweep_drift)
 }
 
 /// Returns whether an incremental pass with no file mutations or requeued
@@ -243,6 +457,10 @@ pub(crate) fn resolve_pending(
     // cancellation during either step ends here instead of growing an index the
     // pass will discard.
     throw_if_cancelled(signal)?;
+    // Requeue any language whose external config dependencies changed before
+    // projecting `ResolutionSnapshot` so `snapshot.imports` immediately reflects
+    // reset import edges without a redundant import refresh.
+    let config_plan = sync_config_dependencies(store, source_root, signal)?;
     let mut snapshot = store.resolution_snapshot(signal)?;
     let mut sweep = ResolutionSweep::default();
     let mut caches = RuleCaches {
@@ -268,11 +486,30 @@ pub(crate) fn resolve_pending(
         }
     }
     if converged && !caches.config_deps.had_io_error {
-        let config_json = caches.config_deps.to_json();
-        store.mark_sweep_complete_with_state(
-            Some((CONFIG_DEPENDENCIES_KEY, config_json.as_deref())),
-            signal,
-        )?;
+        match config_plan.as_ref() {
+            Some(plan) => {
+                let (config_json, mid_sweep_drift) =
+                    merge_config_dependencies(plan, &caches.config_deps, &snapshot);
+                if mid_sweep_drift {
+                    // A config file for an un-requeued scope changed on disk
+                    // mid-sweep: persist the dirty scope marker and leave
+                    // `sweep_complete` cleared so the next pass requeues it.
+                    store.requeue_languages_and_update_state(
+                        &[],
+                        CONFIG_DEPENDENCIES_KEY,
+                        config_json.as_deref(),
+                    )?;
+                } else {
+                    store.mark_sweep_complete_with_state(
+                        Some((CONFIG_DEPENDENCIES_KEY, config_json.as_deref())),
+                        signal,
+                    )?;
+                }
+            }
+            None => {
+                store.mark_sweep_complete_with_state(None, signal)?;
+            }
+        }
     }
     Ok(sweep)
 }

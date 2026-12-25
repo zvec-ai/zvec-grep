@@ -9,7 +9,9 @@ use tree_sitter::{Node, Parser};
 
 use crate::domain::EntityId;
 
-use super::{ConfigDependencies, IndexStore, ResolutionSnapshot, RuleCaches, is_type_scope};
+use super::{
+    ConfigDependencies, ConfigScope, IndexStore, ResolutionSnapshot, RuleCaches, is_type_scope,
+};
 
 #[derive(Default)]
 pub(super) struct TypeCache {
@@ -446,12 +448,12 @@ fn nearest_crate(
         let relative = slash_join(current, "Cargo.toml");
         match std::fs::metadata(root.join(&relative)) {
             Ok(metadata) if metadata.is_file() => {
-                config_deps.record_exists(&relative);
+                config_deps.record_exists(ConfigScope::Rust, &relative);
                 break Some(current.to_owned());
             }
-            Ok(_) => config_deps.record_missing(&relative),
+            Ok(_) => config_deps.record_missing(ConfigScope::Rust, &relative),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                config_deps.record_missing(&relative);
+                config_deps.record_missing(ConfigScope::Rust, &relative);
             }
             Err(_) => config_deps.record_io_error(),
         }

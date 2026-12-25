@@ -2265,3 +2265,91 @@ fn clear_stale_resolutions_handles_overflow_sized_rebuild_evidence() {
         "resolved edges stay resolved after clearing >4096 rebuild stale names"
     );
 }
+
+#[test]
+fn requeue_languages_and_update_state_targets_selected_languages_atomically() {
+    let mut db = SqliteGraphStorage::in_memory().expect("open");
+    for (file_id, lang, owner, target) in [
+        (1, "typescript", "ts_fn", "ts_target"),
+        (2, "javascript", "js_fn", "js_target"),
+        (3, "go", "go_fn", "go_target"),
+        (4, "python", "py_fn", "py_target"),
+    ] {
+        db.write_file_graph(
+            file_id,
+            Some(lang),
+            &graph(&[owner], vec![], vec![reference(owner, target)]),
+            &[],
+            false,
+        )
+        .expect("write");
+    }
+
+    let pending = db.list_pending_refs(100, 0).expect("list pending").refs;
+    assert_eq!(pending.len(), 4);
+    let ref_id = |lang: &str| pending.iter().find(|r| r.language == lang).expect(lang).id;
+    db.apply_resolutions(&[
+        Resolution {
+            ref_id: ref_id("typescript"),
+            target_id: "target_ts".into(),
+            provenance: EdgeProvenance::WorkspaceUnique,
+        },
+        Resolution {
+            ref_id: ref_id("go"),
+            target_id: "target_go".into(),
+            provenance: EdgeProvenance::WorkspaceUnique,
+        },
+        Resolution {
+            ref_id: ref_id("python"),
+            target_id: "target_py".into(),
+            provenance: EdgeProvenance::WorkspaceUnique,
+        },
+    ])
+    .expect("resolve ts/go/py");
+    db.apply_failures(&[ref_id("javascript")]).expect("fail js");
+    db.clear_stale_resolutions().expect("clear stale");
+    db.mark_sweep_complete().expect("mark complete");
+    assert!(db.has_completed_sweep().expect("marked complete"));
+
+    let requeued = db
+        .requeue_languages_and_update_state(
+            &["typescript", "javascript"],
+            "config_dependencies",
+            Some(r#"{"js_ts":"dirty"}"#),
+        )
+        .expect("requeue js_ts");
+    assert_eq!(requeued, 2, "must requeue both resolved TS and failed JS");
+    assert!(!db.has_completed_sweep().expect("cleared sweep_complete"));
+    assert_eq!(
+        db.resolver_state("config_dependencies")
+            .expect("read state")
+            .as_deref(),
+        Some(r#"{"js_ts":"dirty"}"#)
+    );
+    let remaining_pending: Vec<String> = db
+        .list_pending_refs(100, 0)
+        .expect("list pending")
+        .refs
+        .into_iter()
+        .map(|r| r.language)
+        .collect();
+    assert_eq!(
+        remaining_pending,
+        vec!["typescript".to_owned(), "javascript".to_owned()],
+        "unrelated go/python edges must stay resolved"
+    );
+
+    // Passing `None` deletes the state key atomically and clears `sweep_complete`.
+    db.mark_sweep_complete().expect("re-mark");
+    assert_eq!(
+        db.requeue_languages_and_update_state(&[], "config_dependencies", None)
+            .expect("delete state"),
+        0
+    );
+    assert!(!db.has_completed_sweep().expect("cleared again"));
+    assert_eq!(
+        db.resolver_state("config_dependencies")
+            .expect("deleted state"),
+        None
+    );
+}

@@ -320,6 +320,25 @@ impl IndexStore {
         })
     }
 
+    /// Atomically requeues resolved/failed references for `languages`,
+    /// invalidates `sweep_complete`, and updates or removes one resolver-state
+    /// entry.
+    pub(crate) fn requeue_languages_and_update_state(
+        &self,
+        languages: &[&str],
+        key: &str,
+        value: Option<&str>,
+    ) -> EngineResult<usize> {
+        self.write(|state| {
+            state
+                .graph
+                .as_mut()
+                .map_err(|_| graph_disabled())?
+                .requeue_languages_and_update_state(languages, key, value)
+                .map_err(graph_error)
+        })
+    }
+
     /// Deletes one resolver-owned state entry.
     pub(crate) fn delete_resolver_state(&self, key: &str) -> EngineResult<()> {
         self.write(|state| {
