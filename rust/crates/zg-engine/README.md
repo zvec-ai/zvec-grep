@@ -213,10 +213,13 @@ authentication, `--api-key` takes precedence over `apiKeyEnv` and follows
 the workspace's encrypted indexing and temporary query credential policy.
 The workspace saves the resolved descriptor and endpoint for indexing and
 search, so global edits cannot silently change the index's embedding space.
-Optional `headers` are sent with every request for that model. They are read
-from the global configuration on each run, are not saved with the index, and
-cannot replace headers zg sets itself, such as `Authorization` or
-`Content-Type`.
+Optional `headers` are sent only to the endpoint currently configured for that
+model, not to a different endpoint saved with an index or given with
+`--endpoint`. They are read from the global configuration on each run, are not
+saved with the index, and cannot replace headers zg sets itself, such as
+`Authorization` or `Content-Type`. `zg --config model set --endpoint` refuses to
+move a model that has headers to another endpoint; edit both in the
+configuration file.
 HTTP models follow the same transfer authorization, concurrency and
 cancellation rules as built-in remote models. See the
 [embedding model guide](https://zvec.org/en/docs/zvec-grep/embedding-models/).

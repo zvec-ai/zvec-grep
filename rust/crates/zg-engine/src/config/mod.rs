@@ -579,11 +579,15 @@ pub(crate) fn resolve_http_model<Key>(
             )));
         }
     }
-    selected.endpoint = Some(endpoint);
+    // Header values can be credentials, so they only go to the endpoint they are configured with.
+    let configured = crate::authorization::configured_endpoint(config, reference)?;
     selected.headers = match config["models"].get(reference).and_then(Value::as_object) {
-        Some(fields) => http_headers(fields, &format!("models.{reference}"))?,
-        None => HttpHeaders::default(),
+        Some(fields) if configured.as_ref() == Some(&endpoint) => {
+            http_headers(fields, &format!("models.{reference}"))?
+        }
+        _ => HttpHeaders::default(),
     };
+    selected.endpoint = Some(endpoint);
     Ok(Some(selected))
 }
 
@@ -698,10 +702,35 @@ fn update(changes: Value) -> Result<PathBuf, EngineError> {
 
 fn update_at(path: &Path, changes: Value) -> Result<(), EngineError> {
     update_config_file(path, || {
-        let mut value = read_at(path)?;
+        let current = read_at(path)?;
+        let mut value = current.clone();
         merge(&mut value, changes);
-        parse_global_config(&value)
+        let updated = parse_global_config(&value)?;
+        reject_headers_for_changed_endpoint(&current, &updated)?;
+        Ok(updated)
     })
+}
+
+/// Headers may hold credentials for the current endpoint, so an update must not pair them with
+/// another one.
+fn reject_headers_for_changed_endpoint(
+    current: &Value,
+    updated: &Value,
+) -> Result<(), EngineError> {
+    for (reference, model) in current["models"].as_object().into_iter().flatten() {
+        let has_headers = model["headers"]
+            .as_object()
+            .is_some_and(|headers| !headers.is_empty());
+        if has_headers
+            && crate::authorization::configured_endpoint(current, reference)?
+                != crate::authorization::configured_endpoint(updated, reference)?
+        {
+            return Err(EngineError::invalid_argument(format!(
+                "Cannot change the endpoint for {reference} while models.{reference}.headers is set for the current one. Edit the endpoint and headers together in the global configuration file."
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn update_config_file<T: serde::Serialize>(
@@ -888,6 +917,93 @@ mod tests {
                 format!("Invalid global config field: {field}")
             );
         }
+    }
+
+    #[test]
+    fn http_headers_apply_only_to_the_configured_endpoint() {
+        const A: &str = "http://127.0.0.1:8080/v1";
+        const B: &str = "http://127.0.0.1:9090/v1";
+        let config = |endpoint: &str, route: &str| {
+            json!({"version": 1, "models": {"http/private": {
+                "endpoint": endpoint,
+                "model": "private-embedding",
+                "dimension": 3,
+                "maxInputTokens": 512,
+                "auth": "none",
+                "headers": {"X-Route": route}
+            }}})
+        };
+        let saved = http_model(&config(A, "route-a"), "http/private")
+            .expect("HTTP model")
+            .expect("HTTP model options");
+        let route = |config: &Value, saved, endpoint, rebuild| {
+            resolve_http_model(config, "http/private", saved, endpoint, rebuild)
+                .expect("resolve")
+                .expect("HTTP definition")
+                .headers
+                .header_map()
+                .get("x-route")
+                .map(|value| value.to_str().expect("header value").to_owned())
+        };
+
+        // The index still points to A after the alias moved to B.
+        let moved = config(B, "route-b");
+        assert_eq!(route(&moved, Some(&saved), None, false), None);
+        assert_eq!(
+            route(&moved, Some(&saved), None, true).as_deref(),
+            Some("route-b")
+        );
+        // A one-off endpoint is not the configured one on a new build or a rebuild.
+        let current = config(A, "route-a");
+        assert_eq!(route(&current, None, Some(B), false), None);
+        assert_eq!(route(&current, Some(&saved), Some(B), true), None);
+        // Rotation on the same endpoint applies, whichever form the URL is written in.
+        let rotated = config(&format!("{A}/embeddings"), "route-a2");
+        assert_eq!(
+            route(&rotated, Some(&saved), None, false).as_deref(),
+            Some("route-a2")
+        );
+    }
+
+    #[test]
+    fn endpoint_updates_do_not_carry_headers_to_another_service() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let path = root.path().join("config.json");
+        let mut config = json!({"version": 1, "models": {"http/private": {
+            "endpoint": "http://127.0.0.1:8080/v1",
+            "model": "private-embedding",
+            "dimension": 3,
+            "maxInputTokens": 512,
+            "auth": "none",
+            "headers": {"X-API-Key": "header-secret"}
+        }}});
+        let write = |config: &Value| {
+            fs::write(&path, serde_json::to_vec(config).expect("json")).expect("write config");
+        };
+        let set_endpoint = |endpoint: &str| {
+            update_at(
+                &path,
+                json!({"models": {"http/private": {"endpoint": endpoint}}}),
+            )
+        };
+        write(&config);
+        let before = fs::read(&path).expect("config");
+        let error = set_endpoint("http://127.0.0.1:9090/v1").expect_err("different service");
+        assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+        assert!(error.message().contains("models.http/private.headers"));
+        assert!(!error.message().contains("header-secret"));
+        assert_eq!(fs::read(&path).expect("unchanged config"), before);
+
+        // Another spelling of the same endpoint keeps the headers.
+        set_endpoint("http://127.0.0.1:8080/v1/embeddings").expect("same service");
+        assert_eq!(
+            read_at(&path).expect("config")["models"]["http/private"]["headers"],
+            json!({"X-API-Key": "header-secret"})
+        );
+
+        config["models"]["http/private"]["headers"] = json!({});
+        write(&config);
+        set_endpoint("http://127.0.0.1:9090/v1").expect("no headers to carry over");
     }
 
     #[test]

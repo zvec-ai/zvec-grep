@@ -198,7 +198,35 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
         "--refresh",
         "off",
     ])?);
-    assert_eq!(embedding.last_route().as_deref(), Some("route-a"));
+    // The index still points to this server, but the headers belong to the new endpoint.
+    assert_eq!(embedding.last_route(), None);
+    // Rotating a header on the same endpoint applies without a rebuild.
+    let mut rotated = config.clone();
+    rotated["models"]["http/fixture"]["headers"]["X-Fixture-Route"] = "route-b".into();
+    std::fs::write(&config_path, serde_json::to_vec(&rotated)?)?;
+    assert_command_success(&run(&[
+        "--mode",
+        "direct",
+        "--vector",
+        "authentication",
+        "--refresh",
+        "off",
+    ])?);
+    assert_eq!(embedding.last_route().as_deref(), Some("route-b"));
+    // The CLI cannot move the endpoint while keeping the old endpoint's headers.
+    let moved = run(&[
+        "--config",
+        "model",
+        "set",
+        "http/fixture",
+        "--endpoint",
+        "http://127.0.0.1:1/v1",
+    ])?;
+    assert!(!moved.status.success());
+    let error = String::from_utf8_lossy(&moved.stderr);
+    assert!(error.contains("models.http/fixture.headers"), "{error}");
+    assert!(!error.contains("route-b"), "{error}");
+    assert_eq!(std::fs::read(&config_path)?, serde_json::to_vec(&rotated)?);
     std::fs::remove_file(&config_path)?;
     assert_command_success(&run(&["--index", "--mode", "direct"])?);
     assert_command_success(&run(&["--auth", "revoke"])?);
@@ -343,6 +371,21 @@ fn configured_http_models_survive_config_removal_and_daemon_restart() -> Result<
             .expect("rebuild request")["model"],
         "replacement-model"
     );
+    assert_eq!(embedding.last_route().as_deref(), Some("route-a"));
+    // A one-off endpoint does not receive the configured endpoint's headers.
+    let other = HttpModelServer::start(false)?;
+    let other_endpoint = format!("http://{}/v1", other.server.address);
+    assert_command_success(&run(&[
+        "--index",
+        "--rebuild",
+        "--mode",
+        "direct",
+        "--endpoint",
+        &other_endpoint,
+        "--allow-remote",
+    ])?);
+    assert!(other.request_count() > 0);
+    assert_eq!(other.last_route(), None);
     Ok(())
 }
 
