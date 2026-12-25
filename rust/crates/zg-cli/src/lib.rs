@@ -557,6 +557,9 @@ pub struct QueryArgs {
     pub color: Option<ColorMode>,
     #[arg(long, value_parser = parse_positive_usize)]
     pub limit: Option<usize>,
+    /// Rank individual PDF pages for a single hybrid text query.
+    #[arg(long)]
+    pub pdf_pages: bool,
     /// Use a PNG, JPEG or static WebP file as the vector query.
     #[arg(long, value_name = "PATH")]
     pub input: Option<PathBuf>,
@@ -1391,6 +1394,7 @@ fn query_option_without_value(value: &str) -> bool {
             | "--debug"
             | "--trace"
             | "--fuse"
+            | "--pdf-pages"
             | "--check-workspace"
             | "--prefer-symbol"
             | "--allow-remote"
@@ -1614,6 +1618,7 @@ fn query_plan(args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError
         queries,
         routes,
         fuse: args.fuse,
+        pdf_pages: args.pdf_pages,
         limit: args.limit,
         refresh: Some(context_refresh_policy(mode, args.refresh)),
         auto_update: !matches!(args.refresh, Some(RefreshMode::Off))
@@ -1643,6 +1648,7 @@ fn query_plan(args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError
     }
     request.root = Some(current_dir);
     args.files.apply_context(&mut request)?;
+    request.validate_pdf_pages()?;
     Ok(CliPlan::Query {
         mode,
         home,
@@ -1658,6 +1664,7 @@ fn uses_path_lookup(args: &QueryArgs) -> bool {
         && args.fts.is_empty()
         && args.vector.is_empty()
         && !args.fuse
+        && !args.pdf_pages
         && !args.prefer_symbol
         && !args.trace
         && args.refresh.is_none()
@@ -3769,6 +3776,47 @@ mod tests {
     }
 
     #[test]
+    fn pdf_pages_uses_hybrid_search_even_for_path_shaped_text() {
+        let CliPlan::Query {
+            request,
+            path_lookup,
+            ..
+        } = plan(&["zg", "guide.pdf", "--pdf-pages"])
+        else {
+            panic!("PDF query");
+        };
+        assert!(!path_lookup);
+        assert!(request.pdf_pages);
+        assert_eq!(request.queries, ["guide.pdf"]);
+        assert_eq!(request.limit, None);
+
+        let args = ["zg", "--pdf-pages", "--hybrid", "leave", "--limit=20"];
+        let CliPlan::Query { request, .. } = plan(&args) else {
+            panic!("explicit PDF query");
+        };
+        assert!(request.pdf_pages);
+        assert_eq!(request.limit, Some(20));
+    }
+
+    #[test]
+    fn pdf_pages_rejects_incompatible_queries_before_search() {
+        for args in [
+            vec!["zg", "--pdf-pages", "--input", "sample.png"],
+            vec!["zg", "--pdf-pages", "--fts", "words"],
+            vec!["zg", "--pdf-pages", "--vector", "words"],
+            vec!["zg", "--pdf-pages", "first", "--hybrid", "second"],
+            vec!["zg", "--pdf-pages", "words", "--fuse"],
+            vec!["zg", "--pdf-pages", "words", "--prefer-symbol"],
+            vec!["zg", "--pdf-pages", "words", "--trace"],
+            vec!["zg", "--pdf-pages", "words", "--kind", "image"],
+            vec!["zg", "--pdf-pages", "words", "--limit", "21"],
+        ] {
+            let cli = Cli::try_parse_from(&args).expect("valid flags");
+            assert!(cli.into_plan(std::env::temp_dir()).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn image_input_rejects_text_routes_and_text_only_modes() {
         for args in [
             vec!["--input", "sample.png", "words"],
@@ -3813,6 +3861,7 @@ mod tests {
             panic!("query")
         };
         assert_eq!(request.queries, ["query text", "zero"]);
+        assert!(!request.pdf_pages);
         assert_eq!(request.routes.len(), 2);
         assert_eq!(request.limit, Some(7));
         assert_eq!(output.preview, super::PreviewMode::Short);

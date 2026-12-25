@@ -188,6 +188,7 @@ fn write_detail_item(
         None => match item.kind {
             ContextItemKind::LexicalMatch => "lexical_match".to_owned(),
             ContextItemKind::IndexedEntity => "indexed_entity".to_owned(),
+            ContextItemKind::PdfPage => "pdf_page".to_owned(),
         },
     };
     writeln!(writer)?;

@@ -60,6 +60,7 @@ const MAIN_HELP_BODY: &str = r#"Usage:
 Search:
   <query>        Search indexed context (no command prefix)
   --input        Search with an image file
+  --pdf-pages    Rank individual PDF pages for one hybrid text query
   --rg           Run embedded ripgrep on working files or a Git revision
 
 Relationships:
@@ -189,6 +190,11 @@ is required. Use -g 'auth.ts' to select files by name.
 
 Result options:
   --limit <n>                       Maximum results per group (default: 7)
+  --pdf-pages                       Return only PDF pages for one hybrid text query
+                                    Rerank up to 20 pages from 40 hits with BM25 and rank fusion.
+                                    Even full previews show only the first hit's text on that page.
+                                    --limit counts pages (1-20, default: 10).
+                                    Omit --fuse, --trace and symbol options.
   --preview <none|short|full|detail> Indexed output detail (default: short)
   --color <auto|always|never>       Color output (default: auto)
   --debug                           Print diagnostics to stderr

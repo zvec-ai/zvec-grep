@@ -1,3 +1,5 @@
+mod pdf_pages;
+
 use super::storage::SearchStorage;
 use crate::pipelines::freshness::file_freshness_status;
 
@@ -7,7 +9,7 @@ use crate::{
     EngineError,
     api::context::{
         ContextOptions, ContextResult,
-        options::{ContextRoute, ContextRouteMode, QueryImage},
+        options::{ContextRoute, ContextRouteMode, PDF_PAGE_POOL, QueryImage},
         result::{
             ContentRange, ContextContentRole, ContextCoverage, ContextDiagnostics,
             ContextGroupResult, ContextItem, ContextItemKind, ContextQueryGroupMatch,
@@ -255,6 +257,12 @@ pub(crate) async fn context_from_index(
     request: &NormalizedContextRequest,
 ) -> Result<ContextResult, EngineError> {
     let limit = context_group_limit(options.limit, request.groups.len());
+    let entity_limit = if options.pdf_pages {
+        // Allow for overlapping entities without tying recall to the requested page count.
+        2 * PDF_PAGE_POOL
+    } else {
+        limit
+    };
     let mut bundles = Vec::new();
     for pool in ranking_groups(targets) {
         let kinds: Vec<_> = pool
@@ -289,11 +297,11 @@ pub(crate) async fn context_from_index(
                         query_image: request.image.as_ref(),
                         routes,
                         fts: workspace.index().descriptor().map(IndexDescriptor::fts),
-                        limit: Some(limit),
+                        limit: Some(entity_limit),
                         trace: options.trace,
                         prefer_symbol: text && options.prefer_symbol,
                         retain_covered_hits: request.groups.len() > 1,
-                        filter: options.filter.clone(),
+                        filter: options.indexed_filter().into_owned(),
                     },
                     storage,
                     model,
@@ -303,7 +311,14 @@ pub(crate) async fn context_from_index(
         }
         bundles.push((pool, searches));
     }
-    build_context_result(workspace.source_root(), workspace, request, bundles, limit)
+    build_context_result(
+        workspace.source_root(),
+        workspace,
+        request,
+        bundles,
+        limit,
+        options.pdf_pages,
+    )
 }
 
 /// The index descriptor guarantees a single embedding space per model reference.
@@ -346,11 +361,15 @@ fn search_group_items(
     searches: &[SearchPlanResult],
     groups: &[NormalizedContextGroup],
     root: &Path,
+    page_limit: Option<usize>,
 ) -> Result<Vec<Vec<ContextItem>>, EngineError> {
     searches
         .iter()
         .zip(groups)
         .map(|(search, group)| {
+            if let Some(limit) = page_limit {
+                return pdf_pages::items(&search.hits, root, group, limit);
+            }
             search
                 .hits
                 .iter()
@@ -366,6 +385,7 @@ fn build_context_result(
     request: &NormalizedContextRequest,
     bundles: Vec<(IndexResultGroup, Vec<SearchPlanResult>)>,
     group_limit: usize,
+    pdf_pages: bool,
 ) -> Result<ContextResult, EngineError> {
     let groups = &request.groups;
     let mut group_results = context_group_results(groups);
@@ -374,15 +394,11 @@ fn build_context_result(
     let mut routes = Vec::new();
     let mut stage_traces = Vec::new();
     let mut result_groups = Vec::with_capacity(bundles.len());
+    let source_root = workspace.source_root();
+    let page_limit = pdf_pages.then_some(group_limit);
     for (mut pool, searches) in bundles {
-        let group_items = search_group_items(&searches, groups, workspace.source_root())?;
-        let merged = merge_group_items(
-            &group_items,
-            &searches,
-            groups,
-            workspace.source_root(),
-            group_limit,
-        )?;
+        let group_items = search_group_items(&searches, groups, source_root, page_limit)?;
+        let merged = merge_group_items(&group_items, &searches, groups, source_root, group_limit)?;
         pool.item_start = items.len();
         pool.item_count = merged.len();
         items.extend(merged);
@@ -434,7 +450,7 @@ fn build_context_result(
         source: ContextSource::Index,
         coverage: ContextCoverage::RankedSample,
         workspace_index: Some(ContextWorkspaceIndex {
-            root: workspace.source_root().to_path_buf(),
+            root: source_root.to_path_buf(),
             path: workspace.layout().storage_dir().to_path_buf(),
             scan: Some(workspace.shared_scan()),
             images_enabled: workspace.index().descriptor().is_some_and(|descriptor| {
@@ -842,8 +858,7 @@ mod tests {
 
     use super::{ContentKind, normalize_context_request, select_and_rank_context_items};
 
-    #[test]
-    fn pdf_context_returns_full_entity_and_maps_fragment_to_its_physical_page() {
+    fn pdf_hit(file: u32) -> super::SearchHit {
         use crate::{
             domain::{
                 ByteRange, Content, Entity, EntityFragment, EntityId, FileId, FileIndexStatus,
@@ -862,7 +877,12 @@ mod tests {
                 id,
                 page_width: 612.0,
                 page_height: 792.0,
-                bbox: None,
+                bbox: Some(crate::domain::PdfRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 40.0,
+                    height: 15.0,
+                }),
             },
         };
         let map = PdfSourceMap {
@@ -871,7 +891,7 @@ mod tests {
             parts: vec![part(0..split, 2, 1), part(split..text.len(), 4, 2)],
         };
         let source_range = Range::Pdf(map.locate(0..map.text_len).expect("location").into());
-        let file_id = FileId::new(1);
+        let file_id = FileId::new(file);
         let id = EntityId::new(file_id, &content, &source_range).expect("ID");
         let fragment = EntityFragment {
             id: FragmentId::new(&id, 0),
@@ -883,7 +903,7 @@ mod tests {
                 .expect("range"),
             ),
         };
-        let hit = SearchHit {
+        SearchHit {
             entity: Entity::new(
                 id,
                 file_id,
@@ -898,7 +918,7 @@ mod tests {
             .search_projection(),
             file: FileRecord::new(
                 file_id,
-                SourcePath::new("manual.pdf").expect("path"),
+                SourcePath::new(format!("manual-{file}.pdf")).expect("path"),
                 FileSnapshot {
                     size_bytes: 42,
                     modified_epoch_ms: None,
@@ -914,9 +934,18 @@ mod tests {
             score: 1.0,
             matched_by: MatchedBy::Fts,
             trace: None,
+        }
+    }
+
+    #[test]
+    fn pdf_context_returns_full_entity_and_maps_fragment_to_its_physical_page() {
+        let hit = pdf_hit(1);
+        let super::Content::Text(text) = hit.entity.content() else {
+            panic!("PDF text");
         };
+        let split = text.find("continuation").expect("split");
         let target = super::context_item_target(&hit).expect("context");
-        assert_eq!(target.content, text);
+        assert_eq!(&target.content, text);
         assert_eq!(
             target.content_range,
             ContentRange::Pdf {
@@ -934,6 +963,73 @@ mod tests {
             })
         );
         assert_eq!(target.content_range.start_line(), None);
+    }
+
+    #[test]
+    fn pdf_page_results_respect_matched_pages_and_clip_source_and_boxes() {
+        let request = normalize_context_request(&ContextOptions {
+            query: Some("continuation".into()),
+            pdf_pages: true,
+            ..ContextOptions::default()
+        })
+        .expect("page query");
+        let root = std::path::Path::new(".");
+        let search = |hits: &[super::SearchHit], limit| {
+            super::pdf_pages::items(hits, root, &request.groups[0], limit).expect("pages")
+        };
+        let mut hit = pdf_hit(1);
+        let matched = search(std::slice::from_ref(&hit), 10);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].excerpt_range.as_ref(), Some(&matched[0].range));
+        assert_eq!(matched[0].content, "continuation on the next physical page");
+        assert_eq!(matched[0].pdf_boxes.len(), 1);
+        assert_eq!(matched[0].pdf_boxes[0].page, 4);
+
+        // With no narrower evidence, rank both sparse pages independently.
+        hit.evidence.clear();
+        let hits = [hit.clone(), hit];
+        let items = search(&hits, 10);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].range, matched[0].range);
+        assert_eq!(items[1].pdf_boxes[0].page, 2);
+        assert_eq!(items[1].content, "# Recovery\n\n等待 starts here\n");
+        assert_eq!(search(&hits, 1), items[..1]);
+        for (index, item) in items.iter().enumerate() {
+            assert_eq!(item.kind, ContextItemKind::PdfPage);
+            assert_eq!(item.rank, index + 1);
+            assert_eq!(item.query_groups[0].rank, item.rank);
+            assert_eq!(item.content_range, item.range);
+            assert!(item.excerpt_range.is_none());
+            assert!(item.entity_id.is_none());
+        }
+    }
+
+    #[test]
+    fn pdf_pool_stops_at_twenty_distinct_pages_even_mid_entity() {
+        let request = normalize_context_request(&ContextOptions {
+            query: Some("continuation".into()),
+            pdf_pages: true,
+            ..ContextOptions::default()
+        })
+        .expect("page query");
+        // One matched page, then ten two-page hits. The 21st page would
+        // receive a lexical boost if the last entity were expanded in full.
+        let mut hits: Vec<_> = (1..=11).map(pdf_hit).collect();
+        for (index, hit) in hits.iter_mut().enumerate().skip(1) {
+            hit.rank = index + 1;
+            hit.evidence.clear();
+        }
+        let items =
+            super::pdf_pages::items(&hits, std::path::Path::new("."), &request.groups[0], 20)
+                .expect("pages");
+        assert_eq!(items.len(), 20);
+        let last = items.last().expect("last page");
+        assert_eq!(last.relative_path, PathBuf::from("manual-11.pdf"));
+        assert_eq!(last.pdf_boxes[0].page, 2);
+        assert_eq!(
+            items.iter().filter(|i| i.pdf_boxes[0].page == 4).count(),
+            10
+        );
     }
 
     #[test]
@@ -1256,6 +1352,7 @@ mod tests {
                     vec![search.clone()],
                 )],
                 10,
+                false,
             )
             .expect("context result");
             assert_eq!(result.root, requested_root);

@@ -52,9 +52,15 @@ Image results report the path, format and byte count.
 
 Preview changes presentation, not retrieval or ranking. Use the engine's
 `content_range` and match coordinates for source numbering and highlighting;
-do not infer source ranges from rendered text. Indexed full text previews contain
-the complete stored entity, not the whole file. Freshness and diagnostics are
-part of the MCP text response, whereas CLI diagnostics use stderr.
+do not infer source ranges from rendered text. Indexed full previews show the
+complete stored entity by default. Freshness and diagnostics are part of the MCP
+text response, whereas CLI diagnostics use stderr.
+
+For one hybrid text query, set `pdfPages` to `true` to return individual PDF
+pages. Search reranks up to 20 distinct pages from the first 40 PDF hits using
+BM25 over the retrieved page text and reciprocal rank fusion. The limit counts
+pages (default 10, maximum 20). Full previews show the first supporting hit's
+text on that page, which can be shorter than the page.
 
 Managed lexical commands are parsed as arguments and never executed by a shell.
 Schema, presentation and accepted legacy differences are covered by
