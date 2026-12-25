@@ -1299,9 +1299,11 @@ fn commit_file(
         && let Some(storage_dir) = storage.storage_dir()
     {
         let blob_store = crate::storage::blobs::BlobStore::new(storage_dir);
-        for blob in &file.media_blobs {
-            blob_store.write_blob(&blob.sha256, &blob.bytes)?;
-        }
+        blob_store.write_blobs(
+            file.media_blobs
+                .iter()
+                .map(|blob| (blob.sha256.as_str(), blob.bytes.as_slice())),
+        )?;
     }
     if (!file.media_blobs.is_empty() || !file.file.media_occurrences().is_empty())
         && let Some(layout) = workspace_layout

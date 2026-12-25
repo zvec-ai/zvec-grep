@@ -95,7 +95,7 @@ struct AssembledWordDoc {
     notes: Vec<AssembledWordNote>,
     /// Media occurrences positioned at their anchor byte offset inside `text` (when anchored in text).
     occurrences: Vec<PositionedOccurrence>,
-    /// Deduplicated binary blobs to write to `.zvec-grep/index/blobs/<ab>/<sha256>`.
+    /// Deduplicated binary blobs to write to the index's `media.sqlite`.
     blobs: Vec<ExtractedBlob>,
 }
 

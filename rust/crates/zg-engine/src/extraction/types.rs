@@ -69,7 +69,7 @@ pub(crate) struct ExtractedEntity {
     pub fragments: Vec<ExtractedFragment>,
 }
 
-/// Persisted external blob produced during extraction (written to `.zvec-grep/index/blobs` before publish).
+/// Persisted external blob produced during extraction (written to `media.sqlite` before publish).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExtractedBlob {
     pub sha256: String,

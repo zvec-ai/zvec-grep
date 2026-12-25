@@ -46,7 +46,7 @@ pub enum MediaRendition {
     /// Budget-controlled readable preview (default; rescales when blob exceeds budget).
     #[default]
     Preview,
-    /// Original persisted normalized blob as stored in `.zvec-grep/index/blobs/`.
+    /// Original persisted normalized blob as stored in `.zvec-grep/index/media.sqlite`.
     Persisted,
 }
 
@@ -285,7 +285,7 @@ fn read_media_from_storage(
     let blob_store = BlobStore::new(workspace.layout().index_dir());
     // S04: Pin the target blob SHA-256 BEFORE opening the read snapshot and keep the pin alive
     // through `blob_store.read_blob` so concurrent deferred GC can NEVER sweep it out from under us!
-    let blob_pin = pin_blob(blob_store.blobs_dir(), &payload.blob_sha256);
+    let blob_pin = pin_blob(blob_store.db_path(), &payload.blob_sha256);
 
     let file_id = FileId::new(payload.file_id);
     let snapshot_data = storage.read_snapshot(|view| {
@@ -340,7 +340,7 @@ fn read_media_from_storage(
     };
 
     #[cfg(test)]
-    tests::fire_post_pin_barrier(blob_store.blobs_dir());
+    tests::fire_post_pin_barrier(blob_store.db_path());
 
     let persisted_bytes = match blob_store.read_blob(&payload.blob_sha256) {
         Ok(bytes) => bytes,
@@ -1321,7 +1321,7 @@ mod tests {
     }
 
     struct PostPinGateGuard {
-        blobs_dir: PathBuf,
+        db_path: PathBuf,
         gate: std::sync::Arc<PostPinGate>,
     }
 
@@ -1332,7 +1332,7 @@ mod tests {
                 let mut map = map_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.remove(&self.blobs_dir);
+                map.remove(&self.db_path);
             }
         }
     }
@@ -1342,13 +1342,13 @@ mod tests {
     static POST_PIN_BARRIERS: std::sync::OnceLock<std::sync::Mutex<PostPinBarrierMap>> =
         std::sync::OnceLock::new();
 
-    pub(super) fn fire_post_pin_barrier(blobs_dir: &std::path::Path) {
+    pub(super) fn fire_post_pin_barrier(db_path: &std::path::Path) {
         let gate = {
             let map = POST_PIN_BARRIERS
                 .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.get(blobs_dir).cloned()
+            map.get(db_path).cloned()
         };
         if let Some(gate) = gate {
             gate.reader_enter_and_wait(std::time::Duration::from_secs(10));
@@ -1491,14 +1491,14 @@ mod tests {
         // after acquiring `pin_blob()` + validating snapshot revision, BEFORE `blob_store.read_blob()`.
         // Drop guard guarantees release & cleanup even if any assertion panics mid-test (S04 P2).
         let gate = Arc::new(PostPinGate::new());
-        let blobs_dir = blob_store.blobs_dir().to_path_buf();
+        let db_path = blob_store.db_path().to_path_buf();
         POST_PIN_BARRIERS
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(blobs_dir.clone(), Arc::clone(&gate));
+            .insert(db_path.clone(), Arc::clone(&gate));
         let gate_guard = PostPinGateGuard {
-            blobs_dir: blobs_dir.clone(),
+            db_path,
             gate: Arc::clone(&gate),
         };
 
@@ -1591,8 +1591,9 @@ mod tests {
             gc_during_read.removed, 0,
             "S04: production GC MUST NOT sweep blob pinned by active read_media_async()"
         );
-        assert!(
-            blob_store.blob_path(&sha_old).expect("path").exists(),
+        assert_eq!(
+            blob_store.read_blob(&sha_old).expect("pinned blob"),
+            png_old,
             "S04: pinned old blob must survive on disk during active read_media_async()"
         );
 
@@ -1612,8 +1613,8 @@ mod tests {
             gc_after_read.removed, 1,
             "S04: once read_media_async() completes and drops pin, production GC MUST sweep orphan blob"
         );
-        assert!(!blob_store.blob_path(&sha_old).expect("path").exists());
-        assert!(blob_store.blob_path(&sha_new).expect("path").exists());
+        assert_eq!(blob_store.read_blob(&sha_old), Err(BlobReadError::Missing));
+        assert_eq!(blob_store.read_blob(&sha_new).expect("new blob"), png_new);
 
         // Fresh read with old handle MUST now fail with `[media:expired]`!
         let expired = read_media_async(opts_old, None, Some(&writers))
