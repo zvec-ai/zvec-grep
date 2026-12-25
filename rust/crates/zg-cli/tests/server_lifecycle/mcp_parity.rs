@@ -190,7 +190,7 @@ fn modern_http_discovery_tools_errors_and_remote_continuation() -> Result<(), Bo
                         .as_array()
                         .expect("valid test fixture")
                         .len(),
-                    if toolset == "agent" { 4 } else { 9 }
+                    if toolset == "agent" { 5 } else { 10 }
                 );
                 let search = result["result"]["tools"]
                     .as_array()

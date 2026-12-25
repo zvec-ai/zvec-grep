@@ -283,8 +283,11 @@ fn interactive_search_shows_analysis_and_builds_with_the_recommended_model() {
             fixture.start_server();
         }
         weighted_workspace(&fixture);
+        // Search an empty selection so the hybrid query also needs no model download.
         let output = success(terminal::run(
-            fixture.command(&["--mode", mode, "--hybrid", "needle", "--color", "never"]),
+            fixture.command(&[
+                "--mode", mode, "--hybrid", "needle", "--iglob", "*.txt", "--color", "never",
+            ]),
             &[("Enter Build", b"\r")],
         ));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -298,6 +301,7 @@ fn interactive_search_shows_analysis_and_builds_with_the_recommended_model() {
         );
         assert!(stderr.contains(&format!("Recommended: {TEXT}")), "{stderr}");
         assert!(stderr.contains("Recommended · Download"), "{stderr}");
+        assert_eq!(output.stdout, b"No matches.\n");
         fixture.assert_model(mode, TEXT);
         assert_no_download(&fixture);
     }

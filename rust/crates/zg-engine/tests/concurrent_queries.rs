@@ -146,6 +146,17 @@ impl Fixture {
         opts
     }
 
+    fn vector_query(&self, policy: RefreshPolicy) -> ContextOptions {
+        ContextOptions {
+            query: None,
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Vector,
+                query: "orchard".into(),
+            }],
+            ..self.query(policy)
+        }
+    }
+
     async fn wait_for_query(&self, reading: &mut JoinHandle<Result<ContextResult, EngineError>>) {
         tokio::select! {
             () = self.query_gate.wait() => {},
@@ -313,8 +324,7 @@ async fn mismatched_models_and_rebuilds_wait_instead_of_borrowing() -> TestResul
         (Some("different-key".into()), None),
         (None, Some("http://127.0.0.1:9/embeddings".into())),
     ] {
-        let mut query = fixture.query(RefreshPolicy::Off);
-        query.routes[0].mode = ContextRouteMode::Vector;
+        let mut query = fixture.vector_query(RefreshPolicy::Off);
         if api_key.is_some() {
             query.api_key = api_key;
         }
@@ -329,8 +339,7 @@ async fn mismatched_models_and_rebuilds_wait_instead_of_borrowing() -> TestResul
         assert!(error.to_string().contains("timed out"));
     }
     // Changing a local artifact directory does not change a remote client.
-    let mut query = fixture.query(RefreshPolicy::Off);
-    query.routes[0].mode = ContextRouteMode::Vector;
+    let mut query = fixture.vector_query(RefreshPolicy::Off);
     query.model_cache = Some(fixture.root.path().join("different-cache"));
     query.lock_timeout_ms = Some(100);
     assert!(!fixture.engine.context(query).await?.items.is_empty());
@@ -360,8 +369,7 @@ async fn waiting_image_search_checks_the_published_index_after_writer_admission(
 
     let fixture = Fixture::new().await;
     let update = fixture.start_update(true).await;
-    let mut query = fixture.query(RefreshPolicy::Wait);
-    query.routes[0].mode = ContextRouteMode::Vector;
+    let mut query = fixture.vector_query(RefreshPolicy::Wait);
     query.target_kinds = vec![CollectionKind::Image];
     query.allow_remote = false;
     query.lock_timeout_ms = Some(0);

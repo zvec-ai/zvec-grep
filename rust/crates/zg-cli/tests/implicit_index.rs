@@ -2246,9 +2246,10 @@ async fn matching_workspace_consent_skips_the_remote_authorization_screen() {
         &[("Enter Continue", b"\r")],
     ));
     fixture.assert_model("direct", "qwen/text-embedding-v4");
-    assert_eq!(embedding.authorized_requests.load(Ordering::SeqCst), 1);
+    // The grant covers both the document and the hybrid query embedding.
+    assert_eq!(embedding.authorized_requests.load(Ordering::SeqCst), 2);
     assert!(!String::from_utf8_lossy(&output.stderr).contains("Remote embedding authorization"));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "No matches.\n");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("guide.txt"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

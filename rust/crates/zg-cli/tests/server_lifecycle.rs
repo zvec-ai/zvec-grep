@@ -1113,7 +1113,7 @@ fn default_connections_reuse_either_toolset_and_explicit_conflicts_fail()
                 .as_array()
                 .ok_or("tool list")?
                 .len(),
-            if profile == "agent" { 4 } else { 9 }
+            if profile == "agent" { 5 } else { 10 }
         );
         bridge.close()?;
         let current: serde_json::Value =
@@ -1460,7 +1460,7 @@ fn concurrent_stdio_bootstraps_share_one_resident_daemon() -> Result<(), Box<dyn
     let tools = list["result"]["tools"]
         .as_array()
         .ok_or("tools/list did not return an array")?;
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
 
     for bridge in bridges {
         bridge.close()?;

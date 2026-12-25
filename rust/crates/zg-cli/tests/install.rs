@@ -1018,7 +1018,7 @@ fn s09_qoder_upgrade_from_v3_adds_read_media_permission_and_uninstall_preserves_
         serde_json::to_string_pretty(&serde_json::json!({
             "mcpServers": {
                 "zvec_grep": {
-                    "command": "/old/zg",
+                    "command": temporary.path().join("old").join(format!("zg{}", std::env::consts::EXE_SUFFIX)),
                     "args": ["--server", "--stdio"],
                     "timeout": 120_000,
                     "trust": true,
