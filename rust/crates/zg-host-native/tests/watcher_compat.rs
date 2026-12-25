@@ -731,3 +731,62 @@ async fn watcher_observes_markers_in_rejected_subtrees_and_updates_the_watch_sco
     session.close().await?;
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macos_native_recursive_watcher_tracks_subdirs_and_ignores_excluded_noise() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path().canonicalize()?.join("workspace");
+    fs::create_dir_all(root.join("blocked/deep"))?;
+    for index in 0..64 {
+        fs::create_dir(root.join(format!("dir-{index:02}")))?;
+    }
+    let noise = root.join("blocked/deep/temp.lock");
+    fs::write(&noise, "initial")?;
+
+    let factory = NativeWatcherFactory::default().with_config(NativeWatcherConfig {
+        debounce: Duration::from_millis(20),
+        max_wait: Duration::from_millis(80),
+        raw_event_capacity: 16,
+        reconcile_interval: None,
+        resume_check_interval: None,
+        ..NativeWatcherConfig::default()
+    });
+    let control = TaskControl::default();
+    let root_spec = RootSpec::new(root.clone(), Arc::new(BlockSubtree(root.join("blocked"))));
+    let session = factory
+        .watch(&WatchRequest { root: root_spec }, &control)
+        .await?;
+    assert!(session.registration_intact());
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fs::remove_file(&noise)?;
+    for index in 0..40 {
+        let ignored = root.join(format!("blocked/deep/noise-{index}.tmp"));
+        fs::write(&ignored, "noise")?;
+        fs::remove_file(&ignored)?;
+    }
+    fs::write(root.join("dir-63/live.rs"), "fn live() {}\n")?;
+
+    let expected = WorkspaceChange::Upsert(PathBuf::from("dir-63/live.rs"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = session.next_changes(&control).await?;
+            assert!(!batch.changes.contains(&WorkspaceChange::Rescan));
+            assert!(!batch.changes.iter().any(|change| matches!(
+                change,
+                WorkspaceChange::Upsert(p)
+                    | WorkspaceChange::Delete(p)
+                    | WorkspaceChange::RescanDirectory(p)
+                    | WorkspaceChange::DeletePrefix(p) if p.starts_with("blocked")
+            )));
+            if batch.changes.contains(&expected) {
+                return Ok::<_, HostError>(());
+            }
+        }
+    })
+    .await??;
+    assert!(session.registration_intact());
+    session.close().await?;
+    Ok(())
+}
