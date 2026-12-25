@@ -24,17 +24,16 @@ pub(crate) fn code_outline<I>(
     let Some(EntityMetadata::Code(metadata)) = metadata else {
         return None;
     };
-    let structural = matches!(
-        metadata.symbol_type,
-        Some(SymbolType::Class | SymbolType::Interface | SymbolType::Module)
-    );
-    if !structural && metadata.symbol_type != Some(SymbolType::Function) {
-        return None;
-    }
     let (Content::Code(source) | Content::Text(source)) = content else {
         return None;
     };
     let format = outline_format(path, metadata.language)?;
+    let structural = match metadata.symbol_type? {
+        SymbolType::Class | SymbolType::Interface | SymbolType::Module => true,
+        // Ruby receivers would be mistaken for call targets by the generic fallback.
+        SymbolType::Function if format != FileFormat::Ruby => false,
+        _ => return None,
+    };
     let adapter = resolve_adapter(format)?;
     let jsx = path
         .extension()
@@ -190,6 +189,7 @@ fn outline_format(path: &Path, language: Option<Language>) -> Option<FileFormat>
             Language::Kotlin => FileFormat::Kotlin,
             Language::Php => FileFormat::Php,
             Language::Python => FileFormat::Python,
+            Language::Ruby => FileFormat::Ruby,
             Language::Rust => FileFormat::Rust,
             Language::TypeScript => FileFormat::TypeScript,
         });
@@ -248,7 +248,10 @@ fn collect_members(
                 .extract_signature(entity, source)
                 .map(|value| clip(&one_line(&value), MAX_LINE_CHARS))
                 .unwrap_or_default();
-            let member = if signature.is_empty() {
+            let member = if adapter.language() == Language::Ruby && !signature.is_empty() {
+                // Ruby signatures already include class, module or def.
+                signature
+            } else if signature.is_empty() {
                 format!("{kind} {name}").trim().to_owned()
             } else if !name.is_empty() && !signature.contains(&name) {
                 format!("{kind} {name}: {signature}")
@@ -561,6 +564,27 @@ mod tests {
                 if code.symbol_type == Some(kind) && code.symbol_name.as_deref() == Some(name))
         })
         .expect("indexed entity")
+    }
+
+    #[test]
+    fn ruby_outlines_keep_declarations_without_guessing_calls() {
+        let path = "jobs.rb";
+        let source = "module Jobs\n  class Worker\n    def run = queue.push(job)\n  end\nend";
+        let outline = |kind, name| {
+            let entity = indexed_entity(path, source, kind, name);
+            code_outline(Path::new(path), &entity.content, entity.metadata.as_ref())
+        };
+        assert!(
+            outline(SymbolType::Module, "Jobs")
+                .expect("module")
+                .ends_with("- class Worker")
+        );
+        assert!(
+            outline(SymbolType::Class, "Worker")
+                .expect("class")
+                .ends_with("- def run")
+        );
+        assert_eq!(outline(SymbolType::Function, "run"), None);
     }
 
     #[test]

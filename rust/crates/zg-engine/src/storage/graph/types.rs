@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::domain::{EdgeProvenance, MemberAlias, PendingRef, SymbolType};
+use crate::domain::{EdgeProvenance, PendingRef};
 
 /// Extensible evidence attached to edges and unresolved references.
 pub(crate) type Metadata = BTreeMap<String, Value>;
@@ -23,82 +23,6 @@ pub(crate) struct StoredPendingRef {
     pub language: String,
     /// Last component of the referenced name, the name-index key.
     pub name_tail: String,
-}
-
-/// One workspace name-index hit for a symbol name.
-// Each flag is one extracted fact a resolver rule reads on its own.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is a separate extracted fact read by a different rule"
-)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct NameIndexEntry {
-    pub entity_id: String,
-    pub file_id: u32,
-    pub qualified_name: String,
-    /// What the entity declares. Read through a qualified name's owner: a
-    /// class scope holds members, while any other scope holds lexical
-    /// bindings that shadow an import of the same name.
-    pub symbol_type: Option<SymbolType>,
-    pub is_exported: bool,
-    pub arity: Option<u32>,
-    /// Pure declaration without a body (C/C++ prototypes).
-    pub is_declaration: bool,
-    /// Java constructor signature, distinct from a method named after its class.
-    /// Derived for the in-memory snapshot; no extra persisted field.
-    pub is_constructor: bool,
-    /// C# `partial` type declaration, distinct from unrelated same-named types
-    /// in other files. Derived for the in-memory snapshot; no extra persisted
-    /// field.
-    pub is_partial: bool,
-    pub is_csharp_struct: bool,
-    /// C# generic type-parameter count (`class C` → `Some(0)`, `class C<T>` →
-    /// `Some(1)`, `void Parse<T>()` → `Some(1)`). Derived for the in-memory
-    /// snapshot; `None` for other languages.
-    pub csharp_generic_arity: Option<u32>,
-    /// Required parameter count and whether a trailing C# `params` accepts
-    /// additional arguments. Absent for fixed-arity declarations.
-    pub csharp_variable_arity: Option<(u32, bool)>,
-    /// The parameter list the declared signature states, whitespace and
-    /// pointer/reference spacing normalized; `None` when the signature carries
-    /// no parameter list. An equal count can describe a different C++ overload,
-    /// so this is the evidence that pairs a declaration with its definition.
-    pub parameters: Option<String>,
-    /// The Java `package` the declaring file states, empty for the default
-    /// package; `None` for other languages and for indexes written before the
-    /// field existed. A Java name carries no package, so import binding reads
-    /// the package from here rather than from the name.
-    pub package: Option<String>,
-    /// Whether the declaring C/C++ entity has internal linkage (unnamed
-    /// namespace or file-scope `static`), so only its own translation unit can
-    /// address it by name.
-    pub has_internal_linkage: bool,
-    /// Whether this entity introduces a type's name rather than carrying it
-    /// over from the type it belongs to (`impl Target`, a Rust `impl` block).
-    pub declares_type: bool,
-    /// Name this entity is another spelling of, when its initializer is a bare
-    /// name (`export const dispatch = send`). A call bound to this entity
-    /// reaches the aliased one, so import binding follows the link instead of
-    /// settling on the alias.
-    pub alias_of: Option<String>,
-    /// Properties this entity's object literal initializer binds
-    /// (`{ run: right }`), a later property replacing an earlier one of its
-    /// key. A member call on the entity reaches the value its key last named.
-    pub object_members: Vec<MemberAlias>,
-    /// Value a later property of the same key replaces this declaration with.
-    pub overwritten_by: Option<String>,
-}
-
-/// Name-index record for one entity. Entities without a symbol name are
-/// omitted; `name` shares the namespace with the pending-ref `name_tail`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct EntityRecord {
-    pub entity_id: String,
-    pub name: String,
-    pub qualified_name: String,
-    pub is_exported: bool,
-    pub arity: Option<u32>,
-    pub is_declaration: bool,
 }
 
 /// One import statement of a file as the resolver sees it: the extracted
