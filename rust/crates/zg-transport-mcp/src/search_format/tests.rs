@@ -568,6 +568,7 @@ fn t30_freshness_stays_fresh_when_word_extraction_warnings_exist() {
     item.content_range = item.range.clone();
     item.excerpt_range = None;
     item.media.push(ContextMediaItem {
+        anchor_byte_offset: None,
         occurrence_id: "occ-broken-eq".into(),
         kind: MediaKind::Formula,
         blob_sha256: None,

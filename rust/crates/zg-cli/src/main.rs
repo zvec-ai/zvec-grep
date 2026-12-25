@@ -707,6 +707,18 @@ async fn execute_relationships(
     Ok(())
 }
 
+/// Publish a complete image without overwriting an existing file or following a destination symlink.
+fn save_media(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.persist_noclobber(dest).map_err(|err| err.error)?;
+    Ok(())
+}
+
 async fn execute_read_media(
     mode: ClientMode,
     home: Option<&Path>,
@@ -721,7 +733,7 @@ async fn execute_read_media(
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(dest, &media.bytes)?;
+        save_media(dest, &media.bytes)?;
         writeln!(
             stdout,
             "Saved {} ({}, {}x{}, {} bytes, resized={}) -> {}",
@@ -790,7 +802,7 @@ async fn export_result_media(
 }
 
 /// Export all unique readable media referenced by `result` into `export_dir` using the unified
-/// response-level [`zg_app::MediaDeliveryPlan`] ordering and `#N` indices (S08 / T17).
+/// response-level [`zg_app::MediaDeliveryPlan`] ordering and `M1..MN` references (S08 / T17).
 ///
 /// Single-blob fetch or write failures are reported locally to `stderr` without aborting export
 /// of remaining healthy media.
@@ -806,7 +818,6 @@ where
 {
     std::fs::create_dir_all(export_dir)?;
     let plan = zg_app::MediaDeliveryPlan::for_text_output(result);
-    let mut seen_shas = std::collections::HashSet::new();
     for (group_idx, item_idx, media_idx, item, media) in
         zg_app::MediaDeliveryPlan::iter_result_media(result)
     {
@@ -819,11 +830,6 @@ where
         let Some(handle) = media.handle.as_deref() else {
             continue;
         };
-        if let Some(sha) = media.blob_sha256.as_deref()
-            && !seen_shas.insert(sha.to_owned())
-        {
-            continue;
-        }
         let owner_root = media
             .workspace_root
             .clone()
@@ -841,7 +847,7 @@ where
             Err(error) => {
                 writeln!(
                     stderr,
-                    "warning: failed to export media #{index} ({} in {}): {error}",
+                    "warning: failed to export media M{index} ({} in {}): {error}",
                     media.occurrence_id,
                     item.relative_path.display(),
                 )?;
@@ -853,12 +859,26 @@ where
             "image/webp" => "webp",
             _ => "png",
         };
-        let safe_occ = payload.occurrence_id.replace(':', "_");
-        let dest = export_dir.join(format!("{index:02}_{safe_occ}.{ext}"));
-        if let Err(error) = std::fs::write(&dest, &payload.bytes) {
+        let safe_occ = payload.occurrence_id.replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+            "_",
+        );
+        let base = format!("{index:02}_{safe_occ}");
+        let mut dest = export_dir.join(format!("{base}.{ext}"));
+        let mut suffix = 1;
+        let saved = loop {
+            match save_media(&dest, &payload.bytes) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    dest = export_dir.join(format!("{base}-{suffix}.{ext}"));
+                }
+                result => break result,
+            }
+        };
+        if let Err(error) = saved {
             writeln!(
                 stderr,
-                "warning: failed to write exported media #{index} ({}) to {}: {error}",
+                "warning: failed to write exported media M{index} ({}) to {}: {error}",
                 payload.occurrence_id,
                 dest.display(),
             )?;
@@ -866,7 +886,7 @@ where
         }
         writeln!(
             stderr,
-            "exported media #{index}: {} ({}) -> {}",
+            "exported media M{index}: {} ({}) -> {}",
             payload.occurrence_id,
             payload.relative_path.display(),
             dest.display()
@@ -2202,6 +2222,7 @@ mod query_authorization_tests {
         let dir = tempfile::tempdir().expect("export tempdir");
         let make_media =
             |occ: &str, sha: &str, handle: &str, ws_root: Option<&str>| ContextMediaItem {
+                anchor_byte_offset: None,
                 occurrence_id: occ.to_owned(),
                 kind: MediaKind::Image,
                 handle: Some(handle.to_owned()),
@@ -2272,7 +2293,10 @@ mod query_authorization_tests {
                 make_item(
                     2,
                     "b.docx",
-                    vec![make_media("occ-good", "sha-2", "h-good", Some("/ws/sub_b"))],
+                    vec![
+                        make_media("occ-good", "sha-2", "h-good", Some("/ws/sub_b")),
+                        make_media("occ-copy", "sha-2", "h-copy", Some("/ws/sub_b")),
+                    ],
                 ),
             ],
             group_results: Vec::new(),
@@ -2281,6 +2305,14 @@ mod query_authorization_tests {
         };
 
         let mut stderr_buf = Vec::new();
+        let existing = dir.path().join("02_occ-good.png");
+        std::fs::write(&existing, b"keep").expect("existing file");
+        assert_eq!(
+            save_media(&existing, b"new")
+                .expect_err("must preserve existing file")
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
         let mut seen_roots = Vec::new();
         export_result_media_with_fetcher(&result, dir.path(), &mut stderr_buf, |opts| {
             seen_roots.push((opts.handle.clone(), opts.root.clone()));
@@ -2331,14 +2363,16 @@ mod query_authorization_tests {
 
         let log = String::from_utf8(stderr_buf).expect("utf8");
         assert!(
-            log.contains("warning: failed to export media #1 (occ-bad in a.docx)"),
-            "bad blob must report local warning with global #1: {log}"
+            log.contains("warning: failed to export media M1 (occ-bad in a.docx)"),
+            "bad blob must report local warning with global M1: {log}"
         );
         assert!(
-            log.contains("exported media #2: occ-good"),
-            "subsequent healthy blob must still export with global #2: {log}"
+            log.contains("exported media M2: occ-good"),
+            "subsequent healthy blob must still export with global M2: {log}"
         );
-        let exported_file = dir.path().join("02_occ-good.png");
+        assert_eq!(std::fs::read(existing).expect("existing png"), b"keep");
+        assert!(log.contains("02_occ-good-2.png"), "{log}");
+        let exported_file = dir.path().join("02_occ-good-2.png");
         assert_eq!(
             std::fs::read(&exported_file).expect("exported png"),
             vec![0x89, b'P', b'N', b'G']

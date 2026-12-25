@@ -1285,6 +1285,7 @@ mod output_tests {
         item.content = content;
         item.embedding_truncated = true;
         item.media = vec![ContextMediaItem {
+            anchor_byte_offset: None,
             occurrence_id: "occ-formula-1".into(),
             kind: MediaKind::Formula,
             blob_sha256: Some("b".repeat(64)),
@@ -1639,6 +1640,7 @@ mod output_tests {
         let match_end = match_start + "rollback_anchor".len();
 
         let make_media = |occ: &str, sha: &str, handle: &str| ContextMediaItem {
+            anchor_byte_offset: Some(match_start),
             occurrence_id: occ.to_owned(),
             kind: MediaKind::Image,
             handle: Some(handle.to_owned()),
@@ -1725,7 +1727,7 @@ mod output_tests {
     }
 
     #[test]
-    fn all_cli_previews_hide_embedded_media_on_terminals_and_pipes() {
+    fn cli_previews_show_only_short_media_references_on_terminals_and_pipes() {
         let res = indexed_word_result_with_media();
         let mut text_only = res.clone();
         for item in &mut text_only.items {
@@ -1748,12 +1750,60 @@ mod output_tests {
                         .expect("render");
                     String::from_utf8(out).expect("utf8")
                 };
+                let rendered = render(&res);
+                assert!(rendered.contains("page nine [image:M1]"), "{rendered}");
+                assert!(
+                    rendered.contains("page nine [image:M2] [image:M1]"),
+                    "{rendered}"
+                );
                 assert_eq!(
-                    render(&res),
+                    rendered
+                        .replace("[image:M2] [image:M1]", "")
+                        .replace("[image:M1]", ""),
                     render(&text_only),
                     "{preview:?}, terminal={terminal}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn word_markers_respect_utf8_crlf_truncation_and_unanchored_media() {
+        use zg_engine::api::context::result::MediaKind;
+
+        let mut result = indexed_word_result_with_media();
+        result.items.remove(0);
+        let item = &mut result.items[0];
+        item.content = format!("标题\r\n流程图说明{}\r\n", "数据".repeat(150));
+        item.excerpt_range = None;
+        item.source_page_spans.clear();
+        item.media[0].anchor_byte_offset = Some("标题\r\n流程".len());
+        item.media[1].kind = MediaKind::Formula;
+        item.media[1].anchor_byte_offset = Some(item.content.len() - 2);
+        let mut sibling = item.media[0].clone();
+        sibling.anchor_byte_offset = None;
+        item.media.push(sibling);
+        for preview in [PreviewMode::Short, PreviewMode::Full, PreviewMode::Detail] {
+            let mut out = Vec::new();
+            write_context_with_options(
+                &mut out,
+                &result,
+                OutputOptions {
+                    preview,
+                    color: crate::ColorMode::Never,
+                    ..OutputOptions::default()
+                },
+                false,
+            )
+            .expect("render");
+            let rendered = String::from_utf8(out).expect("utf8");
+            assert!(rendered.contains("流程[image:M1]图说明"), "{rendered}");
+            assert_eq!(rendered.matches("[image:M1]").count(), 2, "{rendered}");
+            assert_eq!(
+                rendered.contains("数据[formula:M2]"),
+                preview != PreviewMode::Short,
+                "{rendered}"
+            );
         }
     }
 
@@ -1789,17 +1839,17 @@ mod output_tests {
         let mut out = Vec::new();
         write_mcp_context(&mut out, &res, PreviewMode::Short).expect("render MCP");
         let rendered = String::from_utf8(out).expect("utf8");
-        assert!(rendered.contains("media: #1 [image] occ-a"), "{rendered}");
-        assert!(rendered.contains("media: #2 [image] occ-b"), "{rendered}");
+        assert!(rendered.contains("media: M1 [image] occ-a"), "{rendered}");
+        assert!(rendered.contains("media: M2 [image] occ-b"), "{rendered}");
         assert!(
-            rendered.contains("media: #1 [image] occ-a-dup")
-                && rendered.contains("(deduplicated -> #1)"),
+            rendered.contains("media: M1 [image] occ-a-dup")
+                && rendered.contains("(deduplicated -> M1)"),
             "{rendered}"
         );
-        // Must NOT reset numbering to #1 on hit 2's distinct image B!
+        // Must NOT reset numbering to M1 on hit 2's distinct image B!
         assert!(
-            !rendered.contains("media: #1 [image] occ-b"),
-            "distinct media on hit 2 must be #2, not #1: {rendered}"
+            !rendered.contains("media: M1 [image] occ-b"),
+            "distinct media on hit 2 must be M2, not M1: {rendered}"
         );
 
         // 2. Full preview (untruncated) does NOT emit redundant `preview_pages:`!
@@ -1877,10 +1927,12 @@ mod output_tests {
         .expect("render with plan");
         let mcp_rendered = String::from_utf8(mcp_out).expect("utf8");
         assert!(
-            mcp_rendered.contains("media: #1 [image] occ-a") && mcp_rendered.contains("(attached)")
+            mcp_rendered.contains("media: M1 [image] occ-a")
+                && mcp_rendered.contains("(attached #1,")
         );
         assert!(
-            mcp_rendered.contains("media: #2 [image] occ-b") && mcp_rendered.contains("(attached)")
+            mcp_rendered.contains("media: M2 [image] occ-b")
+                && mcp_rendered.contains("(attached #2,")
         );
         assert!(
             !mcp_rendered.contains("omitted"),

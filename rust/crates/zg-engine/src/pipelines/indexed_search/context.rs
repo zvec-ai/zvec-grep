@@ -610,7 +610,9 @@ fn context_item_from_hit(
                 &covered.entity,
                 &[],
             );
-            for item in covered_media {
+            for mut item in covered_media {
+                // A sibling's byte offset belongs to its own text, never the displayed entity.
+                item.anchor_byte_offset = None;
                 if !media
                     .iter()
                     .any(|existing| existing.occurrence_id == item.occurrence_id)

@@ -885,6 +885,17 @@ impl ParagraphEmitInfo {
     }
 }
 
+// A floating drawing belongs to its anchor paragraph. Only inline drawings have
+// a reliable insertion point within the text of the run.
+fn image_offset(anchor: &WordMediaAnchor, paragraph: &WordParagraph) -> usize {
+    match anchor.placement {
+        zg_ooxml::MediaPlacement::Inline => anchor.para_byte_offset,
+        zg_ooxml::MediaPlacement::FloatingAnchor | zg_ooxml::MediaPlacement::Vml => {
+            paragraph.text.len()
+        }
+    }
+}
+
 fn visit_top_blocks(
     blocks: &[WordBlock],
     in_subcontainer: bool,
@@ -900,13 +911,12 @@ fn visit_top_blocks(
                 let nearby_caption = detect_adjacent_caption(blocks, idx);
                 let emit_info = emit_paragraph(p, bid, &loc, in_subcontainer, default_origin, ctx);
 
-                // Register visible non-hidden embedded image occurrences at their EXACT
-                // adjusted paragraph byte offset (D16).
+                // Register visible images after adjusting for paragraph trimming and list prefixes (D16).
                 for anchor in &p.media {
                     if anchor.hidden {
                         continue;
                     }
-                    let anchor_offset = emit_info.anchor_offset(anchor.para_byte_offset);
+                    let anchor_offset = emit_info.anchor_offset(image_offset(anchor, p));
                     register_image_anchor(anchor, anchor_offset, nearby_caption.as_deref(), ctx);
                 }
             }
@@ -1606,8 +1616,7 @@ fn collect_cell_segments(
                 }
                 for anchor in &p.media {
                     let rel = para_rel_start
-                        + anchor
-                            .para_byte_offset
+                        + image_offset(anchor, p)
                             .saturating_sub(leading_trim)
                             .min(trimmed.len());
                     out.media

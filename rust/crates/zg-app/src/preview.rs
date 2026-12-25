@@ -518,10 +518,6 @@ pub(crate) fn short_source_line_with_span(
 
 /// The single-line summary keeps its existing UTF-16 budget while using the
 /// same evidence window as the compact preview.
-pub(crate) fn minimal_source_line(item: &ContextItem, offset: usize, line: &str) -> String {
-    minimal_source_line_with_span(item, offset, line).text
-}
-
 pub(crate) fn minimal_source_line_with_span(
     item: &ContextItem,
     offset: usize,

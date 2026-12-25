@@ -1111,6 +1111,9 @@ pub mod result {
     /// Media item attached to a [`ContextItem`] (decoupled from blob bytes; carries handle for on-demand reads).
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct ContextMediaItem {
+        /// UTF-8 insertion point in this result's content, absent for related media from other entities.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub anchor_byte_offset: Option<usize>,
         pub occurrence_id: String,
         pub kind: MediaKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]

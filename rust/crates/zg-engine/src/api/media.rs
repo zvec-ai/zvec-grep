@@ -608,6 +608,7 @@ pub(crate) fn context_media_for_entity<I>(
                 .as_ref()
                 .and_then(|_| signer.map(|s| s.workspace_root().to_path_buf()));
             items.push(ContextMediaItem {
+                anchor_byte_offset: m.anchor_byte_offset,
                 occurrence_id: m.occurrence_id.clone(),
                 kind: m.kind,
                 handle,
@@ -662,6 +663,7 @@ pub(crate) fn context_media_for_entity<I>(
             .as_ref()
             .and_then(|_| signer.map(|s| s.workspace_root().to_path_buf()));
         items.push(ContextMediaItem {
+            anchor_byte_offset: None,
             occurrence_id: media_ref.occurrence_id.clone(),
             kind: media_ref.kind,
             handle,
@@ -1155,6 +1157,7 @@ mod tests {
             std::slice::from_ref(&(target_off..section_text.len())),
         );
         assert_eq!(ordered[0].occurrence_id, "target_formula");
+        assert_eq!(ordered[0].anchor_byte_offset, Some(target_off + 20));
 
         // 2. D16 reverse hydration: reading `target_formula` hydrates `section_path` AND `nearby_context`
         //    from the same read snapshot!

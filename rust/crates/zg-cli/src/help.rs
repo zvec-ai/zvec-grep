@@ -205,8 +205,12 @@ Result options:
 Preview modes: none keeps one source line; short uses compact bounded source;
 full shows each complete indexed entity; detail adds metadata, outlines, and file grouping.
 Full previews do not expand beyond the matched entity.
-Word previews omit media details and handles. The section field shows the heading
-path when available. The location field identifies the document part and range.
+Word previews show [image:M1] and [formula:M2] at visible anchors. Numbers are
+local to the search. --export-media writes each distinct image once and reports
+its number and path on stderr. Use zg --media <handle> -o <path> with a signed
+MCP handle and --rendition preview (default) or persisted. Existing files are
+never overwritten. The section field shows the heading path when available.
+The location field identifies the document part and range.
 For example, "location: body paragraphs=68-72 page_approx=4" refers to paragraphs
 68 through 72 near page 4. Verified pages use page=4.
 Image hits show one ranked path per line by default. Supported terminals make

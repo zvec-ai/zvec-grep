@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     ContextTarget,
-    media_plan::MediaDeliveryPlan,
+    media_plan::{MediaDeliveryPlan, MediaMarkers},
     word::{PageLabel, page_label},
 };
 
@@ -262,15 +262,26 @@ fn write_item_preview_with_plan(
     if short && preview.from > prefix_lines && first.is_none() {
         writeln!(writer, "  …")?;
     }
+    let media_limit = overrides
+        .and_then(|o| o.item_max_media.get(&(group_idx, item_idx)))
+        .copied()
+        .unwrap_or(item.media.len())
+        .min(item.media.len());
+    let markers = MediaMarkers::new(
+        &item.media[..media_limit],
+        media_plan,
+        (group_idx, item_idx),
+    );
     let mut prev_window: Option<usize> = None;
-    for ((offset, bounded), meta) in preview.lines.iter().zip(preview.line_meta.iter()) {
+    for ((offset, bounded), meta) in preview.lines.iter_mut().zip(preview.line_meta.iter()) {
         if prev_window.is_some_and(|w| w != meta.window_index) {
             writeln!(writer, "  …")?;
         }
         prev_window = Some(meta.window_index);
+        markers.decorate(bounded, meta.line_start_in_content);
         let line = highlighter.highlight(&bounded.text);
         if let Some(first) = first {
-            writeln!(writer, "  {}: {line}", first + offset)?;
+            writeln!(writer, "  {}: {line}", first + *offset)?;
         } else {
             writeln!(writer, "  {line}")?;
         }
@@ -281,18 +292,18 @@ fn write_item_preview_with_plan(
     let Some(plan) = media_plan else {
         return Ok(());
     };
-    let media_limit = overrides
-        .and_then(|o| o.item_max_media.get(&(group_idx, item_idx)))
-        .copied()
-        .unwrap_or(item.media.len())
-        .min(item.media.len());
-    plan.write_lines(
-        writer,
-        &item.media[..media_limit],
-        (group_idx, item_idx),
-        "",
-        theme,
-    )?;
+    if !markers.related.is_empty() {
+        writeln!(writer, "  {}", markers.related)?;
+    }
+    if matches!(target, ContextTarget::Mcp) {
+        plan.write_lines(
+            writer,
+            &item.media[..media_limit],
+            (group_idx, item_idx),
+            "",
+            theme,
+        )?;
+    }
     if item.media.len() > media_limit {
         let omitted = item.media.len() - media_limit;
         let noun = if omitted == 1 { "entry" } else { "entries" };

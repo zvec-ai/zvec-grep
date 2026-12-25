@@ -1,7 +1,8 @@
 //! Unified response-level media attachment planner shared by CLI and MCP presentation (S08 / T16 / T17 / T26).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt::Write as _,
     io::{self, Write},
 };
 
@@ -10,7 +11,10 @@ use zg_engine::api::context::{
     result::{ContextItem, ContextMediaItem, MediaKind, MediaRenderStatus},
 };
 
-use crate::theme::StatusTheme;
+use crate::{
+    preview::BoundedLine,
+    theme::{StatusTheme, clean},
+};
 
 use super::compact::{format_word_pages, has_actionable_page_unavailable_reasons};
 
@@ -25,7 +29,7 @@ pub enum MediaDeliveryStatus {
         byte_size: u64,
         resized: bool,
     },
-    /// Deduplicated against an earlier image `#target_index` (same `blob_sha256`) in this response.
+    /// Deduplicated against an earlier media reference `M{target_index}` (same `blob_sha256`) in this response.
     Deduplicated { target_index: usize },
     /// Available on demand via signed `handle` when inline image blocks are not rendered.
     AvailableByHandle { index: usize },
@@ -36,16 +40,18 @@ pub enum MediaDeliveryStatus {
 /// One planned media occurrence entry in a response-level [`MediaDeliveryPlan`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannedMediaEntry {
-    /// Global 1-based `#N` identifier across the full response when assigned.
+    /// Response-wide media reference M1..MN, independent of inline attachment order.
     pub index: Option<usize>,
     pub status: MediaDeliveryStatus,
 }
 
-/// Response-level media delivery plan ensuring unified `#1..#N` numbering, cross-hit blob
+/// Response-level media delivery plan ensuring unified M1..MN numbering, cross-hit blob
 /// deduplication, and consistent inline/omitted wording across CLI and MCP (S08).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MediaDeliveryPlan {
     entries: BTreeMap<(usize, usize, usize), PlannedMediaEntry>,
+    repeated_handles: BTreeSet<(usize, usize, usize)>,
+    root: std::path::PathBuf,
 }
 
 impl MediaDeliveryPlan {
@@ -104,12 +110,16 @@ impl MediaDeliveryPlan {
         out
     }
 
-    /// Build a text-mode plan for MCP handles or explicit CLI media export:
-    /// assigns unified global `#1..#N` across all hits/groups and deduplicates by `blob_sha256`.
+    /// Build the shared plan for CLI references, exports and MCP responses:
+    /// assigns unified global M1..MN across all hits/groups and deduplicates by `blob_sha256`.
     #[must_use]
     pub fn for_text_output(result: &ContextResult) -> Self {
-        let mut plan = Self::new();
-        let mut seen_blobs: HashMap<String, usize> = HashMap::new();
+        let mut plan = Self {
+            root: result.root.clone(),
+            ..Self::default()
+        };
+        let mut seen_handles = HashSet::new();
+        let mut seen_blobs: HashMap<&str, usize> = HashMap::new();
         let mut next_index = 1usize;
 
         for (group_idx, item_idx, media_idx, _, media) in Self::iter_result_media(result) {
@@ -118,6 +128,13 @@ impl MediaDeliveryPlan {
                     index: None,
                     status: MediaDeliveryStatus::Omitted {
                         reason: format!("render failed: {reason}"),
+                    },
+                }
+            } else if let MediaRenderStatus::Skipped { reason } = &media.render_status {
+                PlannedMediaEntry {
+                    index: None,
+                    status: MediaDeliveryStatus::Omitted {
+                        reason: format!("render skipped: {reason}"),
                     },
                 }
             } else if media.handle.is_none() {
@@ -136,7 +153,7 @@ impl MediaDeliveryPlan {
                 } else {
                     let index = next_index;
                     next_index += 1;
-                    seen_blobs.insert(sha.to_owned(), index);
+                    seen_blobs.insert(sha, index);
                     PlannedMediaEntry {
                         index: Some(index),
                         status: MediaDeliveryStatus::AvailableByHandle { index },
@@ -150,10 +167,24 @@ impl MediaDeliveryPlan {
                     status: MediaDeliveryStatus::AvailableByHandle { index },
                 }
             };
+            if entry.index.is_some()
+                && let Some(handle) = media.handle.as_deref()
+                && !seen_handles.insert(handle)
+            {
+                plan.repeated_handles
+                    .insert((group_idx, item_idx, media_idx));
+            }
             plan.insert(group_idx, item_idx, media_idx, entry);
         }
 
         plan
+    }
+
+    /// Update the delivery state without changing the reference printed at the source anchor.
+    pub fn set_status(&mut self, key: (usize, usize, usize), status: MediaDeliveryStatus) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.status = status;
+        }
     }
 
     pub(super) fn write_lines(
@@ -165,17 +196,95 @@ impl MediaDeliveryPlan {
         theme: StatusTheme,
     ) -> io::Result<()> {
         for (media_idx, entry) in media.iter().enumerate() {
-            let index = media_idx + 1;
-            let fallback = PlannedMediaEntry {
-                index: Some(index),
-                status: MediaDeliveryStatus::AvailableByHandle { index },
-            };
-            let delivery = self
-                .get(group_idx, item_idx, media_idx)
-                .unwrap_or(&fallback);
-            write_media_line(writer, entry, delivery, indent, theme)?;
+            let key = (group_idx, item_idx, media_idx);
+            if let Some(delivery) = self.entries.get(&key) {
+                let with_handle = !self.repeated_handles.contains(&key);
+                write_media_line(
+                    writer,
+                    entry,
+                    delivery,
+                    indent,
+                    theme,
+                    with_handle,
+                    &self.root,
+                )?;
+            }
         }
         Ok(())
+    }
+}
+
+/// Only decorate the final visible text. Source offsets, highlights and page
+/// evidence are all computed against the original entity.
+#[derive(Default)]
+pub(super) struct MediaMarkers {
+    anchored: BTreeMap<usize, String>,
+    pub related: String,
+}
+
+impl MediaMarkers {
+    pub fn new(
+        media: &[ContextMediaItem],
+        plan: Option<&MediaDeliveryPlan>,
+        (group, item): (usize, usize),
+    ) -> Self {
+        let mut markers = Self::default();
+        let Some(plan) = plan else { return markers };
+        for (i, occurrence) in media.iter().enumerate() {
+            let Some(index) = plan.get(group, item, i).and_then(|entry| entry.index) else {
+                continue;
+            };
+            let kind = media_kind(occurrence.kind);
+            let target = match occurrence.anchor_byte_offset {
+                Some(offset) => markers.anchored.entry(offset).or_default(),
+                None => &mut markers.related,
+            };
+            if !target.is_empty() {
+                target.push(' ');
+            }
+            let _ = write!(target, "[{kind}:M{index}]");
+        }
+        markers
+    }
+
+    pub fn decorate(&self, line: &mut BoundedLine, start: usize) {
+        if self.anchored.is_empty() {
+            return;
+        }
+        let first = start + line.visible_in_line.start;
+        let last = start + line.visible_in_line.end;
+        let prefix = if line.truncated_before {
+            "...".len()
+        } else {
+            0
+        };
+        let mut out = String::new();
+        let mut cursor = 0;
+        for (&offset, marker) in self.anchored.range(first..=last) {
+            if (offset == last && line.truncated_after)
+                || (offset == first && line.truncated_before)
+            {
+                continue;
+            }
+            let at = prefix + (offset - first);
+            if !line.text.is_char_boundary(at) {
+                continue;
+            }
+            out.push_str(&line.text[cursor..at]);
+            out.push_str(marker);
+            cursor = at;
+        }
+        if !out.is_empty() {
+            out.push_str(&line.text[cursor..]);
+            line.text = out;
+        }
+    }
+}
+
+fn media_kind(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "image",
+        MediaKind::Formula => "formula",
     }
 }
 
@@ -185,22 +294,25 @@ fn write_media_line(
     entry: &PlannedMediaEntry,
     indent: &str,
     theme: StatusTheme,
+    with_handle: bool,
+    root: &std::path::Path,
 ) -> io::Result<()> {
-    let kind = match media.kind {
-        MediaKind::Image => "image",
-        MediaKind::Formula => "formula",
-    };
+    let kind = media_kind(media.kind);
     let desc = media
         .caption
         .as_deref()
         .or(media.formula_label.as_deref())
         .or(media.alt_text.as_deref())
+        .or(media.title.as_deref())
         .or(media.formula_linear.as_deref())
         .unwrap_or("");
     let desc_part = if desc.is_empty() {
         String::new()
     } else {
-        format!(" {desc}")
+        format!(
+            " {}",
+            clean(desc).split_whitespace().collect::<Vec<_>>().join(" ")
+        )
     };
     let pages: Option<String> = match &media.location {
         zg_engine::api::context::result::MediaLocation::Word(loc) => {
@@ -223,17 +335,27 @@ fn write_media_line(
             Some(format!("unavailable ({reason})"))
         }
     };
-    let pages_inline = pages
-        .as_deref()
-        .map_or_else(String::new, |p| format!(", pages: {p}"));
-    let pages_paren = pages
-        .as_deref()
-        .map_or_else(String::new, |p| format!(" (pages: {p})"));
-    let handle_tail = media
-        .handle
-        .as_deref()
-        .map_or_else(String::new, |h| format!(" handle={h}"));
-
+    let label = entry
+        .index
+        .map_or_else(|| "unavailable".into(), |i| format!("M{i}"));
+    write!(
+        writer,
+        "{indent}{} {label} [{kind}] {}{desc_part}",
+        theme.metadata_label("media:"),
+        media.occurrence_id
+    )?;
+    if let Some(mime) = &media.mime {
+        write!(writer, " {mime}")?;
+    }
+    if let (Some(w), Some(h)) = (media.width, media.height) {
+        write!(writer, " {w}x{h}")?;
+    }
+    if let Some(size) = media.byte_size {
+        write!(writer, " {size} bytes")?;
+    }
+    if let Some(pages) = pages {
+        write!(writer, " (pages: {pages})")?;
+    }
     match &entry.status {
         MediaDeliveryStatus::Attached {
             index,
@@ -241,29 +363,30 @@ fn write_media_line(
             height,
             byte_size,
             resized,
-        } => writeln!(
-            writer,
-            "{indent}{} #{index} [{kind}] {}{desc_part} ({width}x{height}, {byte_size} bytes, resized: {resized}{pages_inline}) (attached){handle_tail}",
-            theme.metadata_label("media:"),
-            media.occurrence_id,
-        ),
-        MediaDeliveryStatus::Deduplicated { target_index } => writeln!(
-            writer,
-            "{indent}{} #{target_index} [{kind}] {}{desc_part}{pages_paren} (deduplicated -> #{target_index}){handle_tail}",
-            theme.metadata_label("media:"),
-            media.occurrence_id,
-        ),
-        MediaDeliveryStatus::AvailableByHandle { index } => writeln!(
-            writer,
-            "{indent}{} #{index} [{kind}] {}{desc_part}{pages_paren} (use --export-media, --media, or zvec_grep_read_media){handle_tail}",
-            theme.metadata_label("media:"),
-            media.occurrence_id,
-        ),
-        MediaDeliveryStatus::Omitted { reason } => writeln!(
-            writer,
-            "{indent}{} [{kind}] {}{desc_part}{pages_paren} (omitted: {reason}){handle_tail}",
-            theme.metadata_label("media:"),
-            media.occurrence_id,
-        ),
+        } => {
+            write!(
+                writer,
+                " (attached #{index}, {width}x{height}, {byte_size} bytes, resized={resized})"
+            )?;
+        }
+        MediaDeliveryStatus::Deduplicated { target_index } => {
+            write!(writer, " (deduplicated -> M{target_index})")?;
+        }
+        MediaDeliveryStatus::AvailableByHandle { .. } => {}
+        MediaDeliveryStatus::Omitted { reason } => write!(writer, " (omitted: {})", clean(reason))?,
     }
+    if with_handle
+        && entry.index.is_some()
+        && let Some(handle) = &media.handle
+    {
+        if let Some(owner) = media
+            .workspace_root
+            .as_deref()
+            .filter(|owner| *owner != root)
+        {
+            write!(writer, " root={}", clean(&owner.display().to_string()))?;
+        }
+        write!(writer, " handle={handle}")?;
+    }
+    writeln!(writer)
 }

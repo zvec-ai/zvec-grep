@@ -122,7 +122,7 @@ pub const AGENT_INSTRUCTIONS: &str = concat!(
     workspace_evidence_rules!(),
     search_routing_rules!("native Grep or rg", "Read, Grep, or rg"),
     "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for resolved calls to or from a known symbol. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
-    "- Use zvec_grep_read_media with a signed handle returned by zvec_grep_search to inspect omitted or full document images and rendered formulas on demand.\n",
+    "- Word search returns response-local references such as [image:M1] and [formula:M2]. Pass the signed handle (not M1) and owning root to zvec_grep_read_media for a preview or persisted image. Set search media to inline for bounded previews or none for text only.\n",
     "- Every workspace operation requires an absolute root path visible to the daemon.\n",
     "- Respect declined or cancelled index setup; do not repeat it without a renewed user request.\n",
     "- Use returned search evidence without a status preflight.\n",
@@ -135,7 +135,7 @@ pub const FULL_INSTRUCTIONS: &str = concat!(
     workspace_evidence_rules!(),
     search_routing_rules!("zvec_grep_rg", "Read or zvec_grep_rg"),
     "- For workspaces indexed with graph support, use zvec_grep_callers or zvec_grep_callees for resolved calls to or from a known symbol. Empty results do not prove absence. Enable graph indexing only with user authorization: zg --index --graph (add --rebuild for an existing index).\n",
-    "- Use zvec_grep_read_media with a signed handle returned by zvec_grep_search to inspect omitted or full document images and rendered formulas on demand.\n",
+    "- Word search returns response-local references such as [image:M1] and [formula:M2]. Pass the signed handle (not M1) and owning root to zvec_grep_read_media for a preview or persisted image. Set search media to inline for bounded previews or none for text only.\n",
     "- Every workspace operation requires an absolute root path visible to the daemon.\n",
     "- Respect declined or cancelled index setup; do not repeat it without a renewed user request.\n",
     "- Use the zvec_grep_* tools directly for workspace search, status, indexing, deletion, and exhaustive lexical search.\n",
@@ -564,7 +564,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. For embedded Word media, reference (default) returns markers and signed handles for zvec_grep_read_media, inline adds up to three previews, and none returns text only. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -579,6 +579,7 @@ impl ZvecGrepMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let preview = input.preview;
+        let media = input.media;
         let image_path = input.relative_query_image_path();
         let mut context = context;
         let mut request = match context.extensions.remove::<ImageSearch>() {
@@ -632,9 +633,24 @@ impl ZvecGrepMcpServer {
         .await;
 
         Ok(match result {
-            Ok(reply) => search_result_with_media_to_tool_result(&self.engine, &reply, preview)
-                .await
-                .into(),
+            Ok(mut reply) => {
+                if media == SearchMedia::None {
+                    for item in reply.items.iter_mut().chain(
+                        reply
+                            .group_results
+                            .iter_mut()
+                            .flat_map(|group| &mut group.items),
+                    ) {
+                        item.media.clear();
+                    }
+                }
+                if media == SearchMedia::Inline {
+                    search_result_with_media_to_tool_result(&self.engine, &reply, preview).await
+                } else {
+                    search_result_to_tool_result(&reply, preview)
+                }
+                .into()
+            }
             Err(error) if error.code() == EngineError::NOT_FOUND => {
                 return self
                     .setup_state
@@ -1108,6 +1124,17 @@ pub struct RelationshipInput {
     pub limit: Option<usize>,
 }
 
+/// Presentation of media embedded in matching Word documents.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum SearchMedia {
+    #[default]
+    Reference,
+    None,
+    Inline,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchInput {
@@ -1144,6 +1171,10 @@ pub struct SearchInput {
     /// CLI source display: short bounds snippets; full returns each complete stored entity without changing retrieval or ranking. Freshness precedes results.
     #[serde(default)]
     pub preview: SearchPreview,
+    /// Word media: reference (default) returns markers and signed handles without reading images.
+    /// Use none for text only, or inline to add up to three preview images within the response budget.
+    #[serde(default)]
+    pub media: SearchMedia,
     /// Ordered path glob rules; later matching rules take precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GlobListInput")]
@@ -2968,7 +2999,6 @@ fn context_result_to_tool_result(reply: &ContextResult) -> CallToolResult {
     result
 }
 
-#[cfg(test)]
 fn search_result_to_tool_result(reply: &ContextResult, preview: SearchPreview) -> CallToolResult {
     search_result_to_tool_result_with_budget(reply, preview, MAX_SEARCH_SERIALIZED_RESPONSE_BYTES)
 }
@@ -2978,9 +3008,18 @@ fn search_result_to_tool_result_with_budget(
     preview: SearchPreview,
     max_serialized_response_bytes: usize,
 ) -> CallToolResult {
-    let mut result = CallToolResult::success(vec![ContentBlock::text(
-        search_format::format_search_result(reply, preview),
-    )]);
+    let text = search_format::format_search_result(reply, preview);
+    let result = build_search_tool_result(reply, text, Vec::new());
+    fit_search_result_to_budget(reply, preview, None, result, max_serialized_response_bytes)
+}
+
+fn build_search_tool_result(
+    reply: &ContextResult,
+    text: String,
+    mut content: Vec<ContentBlock>,
+) -> CallToolResult {
+    content.insert(0, ContentBlock::text(text));
+    let mut result = CallToolResult::success(content);
     result.structured_content = Some(search_format::structured_search_payload(reply));
     if !reply.stage_traces.is_empty() {
         // Keep observations out of the agent-visible search text. The caller owns
@@ -2992,7 +3031,7 @@ fn search_result_to_tool_result_with_budget(
         );
         result.meta = Some(rmcp::model::MetaObject(metadata));
     }
-    fit_search_result_to_budget(reply, preview, None, result, max_serialized_response_bytes)
+    result
 }
 
 fn serialized_tool_result_len(result: &CallToolResult) -> usize {
@@ -3088,7 +3127,7 @@ fn append_budget_notice(
 ///
 /// Degradation ladder:
 /// 1. Drop optional `zg_stage_trace` metadata.
-/// 2. Drop non-text blocks and the redundant trailing `\nattached_media:\n...` summary block.
+/// 2. Inline mode drops trailing previews first and keeps the matching references before entering this function.
 /// 3. Trim complete trailing result items wholesale (binary search on kept item count).
 /// 4. On the single remaining item that still exceeds budget:
 ///    - Trim complete trailing media records wholesale (never split mid-handle).
@@ -3111,29 +3150,6 @@ fn fit_search_result_to_budget(
     // Step 1: Drop optional stage trace metadata first so agent-visible search text stays intact.
     if result.meta.is_some() {
         result.meta = None;
-        if serialized_tool_result_len(&result) <= max_serialized_response_bytes {
-            return result;
-        }
-    }
-
-    // Step 2: Drop any non-text blocks and the redundant trailing `attached_media:` summary
-    // (per-item media lines already retain complete handles and locations).
-    if result.content.len() > 1 {
-        result.content.truncate(1);
-        if serialized_tool_result_len(&result) <= max_serialized_response_bytes {
-            return result;
-        }
-    }
-    if let Some(ContentBlock::Text(text_block)) = result.content.first_mut()
-        && let Some(idx) = text_block.text.find("\nattached_media:\n")
-    {
-        use std::fmt::Write as _;
-
-        text_block.text.truncate(idx);
-        let _ = writeln!(
-            text_block.text,
-            "\n[attached_media summary omitted; response truncated to fit {max_serialized_response_bytes}-byte serialized budget]"
-        );
         if serialized_tool_result_len(&result) <= max_serialized_response_bytes {
             return result;
         }
@@ -3424,97 +3440,6 @@ fn media_result_to_tool_result(media: &ReadMediaResult) -> CallToolResult {
     ])
 }
 
-fn build_search_tool_result_with_plan(
-    reply: &ContextResult,
-    preview: SearchPreview,
-    plan: &zg_app::MediaDeliveryPlan,
-    image_blocks: &[ContentBlock],
-) -> CallToolResult {
-    let mut text = search_format::format_search_result_with_media_plan(reply, preview, plan);
-    let mut media_notes: Vec<String> = Vec::new();
-    let mut seen_omitted_blobs: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    for (group_idx, item_idx, media_idx, item, media) in
-        zg_app::MediaDeliveryPlan::iter_result_media(reply)
-    {
-        let Some(entry) = plan.get(group_idx, item_idx, media_idx) else {
-            continue;
-        };
-        let path_display = output_path(&item.relative_path).display().to_string();
-        match &entry.status {
-            zg_app::MediaDeliveryStatus::Attached {
-                index,
-                width,
-                height,
-                byte_size,
-                resized,
-            } => {
-                let handle_part = media
-                    .handle
-                    .as_deref()
-                    .map_or_else(String::new, |h| format!(" handle={h}"));
-                let pages_part = format_media_location(&media.location)
-                    .map_or_else(String::new, |p| format!(", pages: {p}"));
-                media_notes.push(format!(
-                    "  - #{index} [{}] {path_display} ({width}x{height}, {byte_size} bytes, resized: {resized}{pages_part}){handle_part}",
-                    media.occurrence_id,
-                ));
-            }
-            zg_app::MediaDeliveryStatus::Deduplicated { target_index } => {
-                let pages_part = format_media_location(&media.location)
-                    .map_or_else(String::new, |p| format!(" ({p})"));
-                media_notes.push(format!(
-                    "  - [{}] {path_display}{pages_part} -> attached image #{target_index} (deduplicated)",
-                    media.occurrence_id,
-                ));
-            }
-            zg_app::MediaDeliveryStatus::Omitted { reason } => {
-                if let Some(sha) = media.blob_sha256.as_deref()
-                    && !seen_omitted_blobs.insert(sha.to_owned())
-                {
-                    continue;
-                }
-                if let Some(handle) = media.handle.as_deref() {
-                    let root_hint = media
-                        .workspace_root
-                        .as_deref()
-                        .filter(|ws| *ws != reply.root.as_path())
-                        .map_or_else(String::new, |ws| format!(" root={}", ws.display()));
-                    media_notes.push(format!(
-                        "  - [{}] {path_display} omitted ({reason}); call zvec_grep_read_media with handle={handle}{root_hint}",
-                        media.occurrence_id,
-                    ));
-                }
-            }
-            zg_app::MediaDeliveryStatus::AvailableByHandle { .. } => {}
-        }
-    }
-    if !media_notes.is_empty() {
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str("\nattached_media:\n");
-        for note in media_notes {
-            text.push_str(&note);
-            text.push('\n');
-        }
-    }
-    let mut content = Vec::with_capacity(1 + image_blocks.len());
-    content.push(ContentBlock::text(text));
-    content.extend(image_blocks.iter().cloned());
-    let mut result = CallToolResult::success(content);
-    result.structured_content = Some(search_format::structured_search_payload(reply));
-    if !reply.stage_traces.is_empty() {
-        let mut metadata = serde_json::Map::new();
-        metadata.insert(
-            "zg_stage_trace".to_owned(),
-            serde_json::json!(reply.stage_traces),
-        );
-        result.meta = Some(rmcp::model::MetaObject(metadata));
-    }
-    result
-}
-
 async fn search_result_with_media_to_tool_result(
     engine: &ZvecGrep,
     reply: &ContextResult,
@@ -3544,103 +3469,27 @@ async fn search_result_with_media_to_tool_result_with_budget(
         );
     }
 
-    let entries = zg_app::MediaDeliveryPlan::iter_result_media(reply);
-    let mut plan = zg_app::MediaDeliveryPlan::new();
-    let mut attached_by_blob: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut attached_positions: Vec<(String, (usize, usize, usize))> = Vec::new();
-    let mut dedup_positions: std::collections::HashMap<String, Vec<(usize, usize, usize)>> =
-        std::collections::HashMap::new();
-    let mut omitted_blobs: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut image_blocks: Vec<ContentBlock> = Vec::new();
+    let mut plan = zg_app::MediaDeliveryPlan::for_text_output(reply);
+    let mut attached_positions = Vec::new();
+    let mut image_blocks = Vec::new();
     let mut total_attached_bytes: usize = 0;
 
-    for (group_idx, item_idx, media_idx, _, media) in entries {
-        if let zg_engine::api::context::result::MediaRenderStatus::Failed { reason } =
-            &media.render_status
-        {
-            plan.insert(
-                group_idx,
-                item_idx,
-                media_idx,
-                zg_app::PlannedMediaEntry {
-                    index: None,
-                    status: zg_app::MediaDeliveryStatus::Omitted {
-                        reason: format!("render failed: {reason}"),
-                    },
-                },
-            );
-            continue;
-        }
-        let Some(blob_sha256) = media.blob_sha256.as_deref() else {
-            plan.insert(
-                group_idx,
-                item_idx,
-                media_idx,
-                zg_app::PlannedMediaEntry {
-                    index: None,
-                    status: zg_app::MediaDeliveryStatus::Omitted {
-                        reason: "media blob unavailable".to_owned(),
-                    },
-                },
-            );
-            continue;
-        };
-        if let Some(&idx) = attached_by_blob.get(blob_sha256) {
-            plan.insert(
-                group_idx,
-                item_idx,
-                media_idx,
-                zg_app::PlannedMediaEntry {
-                    index: Some(idx),
-                    status: zg_app::MediaDeliveryStatus::Deduplicated { target_index: idx },
-                },
-            );
-            dedup_positions
-                .entry(blob_sha256.to_owned())
-                .or_default()
-                .push((group_idx, item_idx, media_idx));
-            continue;
-        }
-        if let Some(reason) = omitted_blobs.get(blob_sha256) {
-            plan.insert(
-                group_idx,
-                item_idx,
-                media_idx,
-                zg_app::PlannedMediaEntry {
-                    index: None,
-                    status: zg_app::MediaDeliveryStatus::Omitted {
-                        reason: reason.clone(),
-                    },
-                },
-            );
+    for (group, item, occurrence, _, media) in zg_app::MediaDeliveryPlan::iter_result_media(reply) {
+        let key = (group, item, occurrence);
+        if !matches!(
+            plan.get(group, item, occurrence).map(|entry| &entry.status),
+            Some(zg_app::MediaDeliveryStatus::AvailableByHandle { .. })
+        ) {
             continue;
         }
         let Some(handle) = media.handle.as_deref() else {
-            plan.insert(
-                group_idx,
-                item_idx,
-                media_idx,
-                zg_app::PlannedMediaEntry {
-                    index: None,
-                    status: zg_app::MediaDeliveryStatus::Omitted {
-                        reason: "media handle unavailable".to_owned(),
-                    },
-                },
-            );
             continue;
         };
         if image_blocks.len() >= MAX_SEARCH_ATTACHED_IMAGES {
-            let reason = format!("attachment count budget {MAX_SEARCH_ATTACHED_IMAGES} reached");
-            omitted_blobs.insert(blob_sha256.to_owned(), reason.clone());
-            plan.insert(
-                group_idx,
-                item_idx,
-                media_idx,
-                zg_app::PlannedMediaEntry {
-                    index: None,
-                    status: zg_app::MediaDeliveryStatus::Omitted { reason },
+            plan.set_status(
+                key,
+                zg_app::MediaDeliveryStatus::Omitted {
+                    reason: format!("attachment count budget {MAX_SEARCH_ATTACHED_IMAGES} reached"),
                 },
             );
             continue;
@@ -3656,125 +3505,57 @@ async fn search_result_with_media_to_tool_result_with_budget(
             max_bytes: Some(MAX_SEARCH_SINGLE_IMAGE_BYTES),
             max_dimension: Some(SEARCH_PREVIEW_MAX_DIMENSION),
         };
-        match engine.read_media(read_opts).await {
-            Ok(payload) => {
-                let next_total = total_attached_bytes.saturating_add(payload.bytes.len());
-                if payload.bytes.len() > MAX_SEARCH_SINGLE_IMAGE_BYTES
-                    || next_total > MAX_SEARCH_TOTAL_IMAGE_BYTES
-                {
-                    let reason = "response byte budget reached".to_owned();
-                    omitted_blobs.insert(blob_sha256.to_owned(), reason.clone());
-                    plan.insert(
-                        group_idx,
-                        item_idx,
-                        media_idx,
-                        zg_app::PlannedMediaEntry {
-                            index: None,
-                            status: zg_app::MediaDeliveryStatus::Omitted { reason },
-                        },
-                    );
-                } else {
-                    let idx = image_blocks.len() + 1;
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(&payload.bytes);
-                    let candidate_block = ContentBlock::image(encoded, payload.mime.clone());
-                    let candidate_entry = zg_app::PlannedMediaEntry {
-                        index: Some(idx),
-                        status: zg_app::MediaDeliveryStatus::Attached {
-                            index: idx,
-                            width: payload.width,
-                            height: payload.height,
-                            byte_size: u64::try_from(payload.byte_size).unwrap_or(u64::MAX),
-                            resized: payload.resized,
-                        },
-                    };
-                    // Enforce the hard response cap on the ACTUAL serialized CallToolResult JSON
-                    // (including formatted text, Base64 image blocks, handles, and trace metadata, S08 / T26).
-                    plan.insert(group_idx, item_idx, media_idx, candidate_entry);
-                    image_blocks.push(candidate_block);
-                    let trial =
-                        build_search_tool_result_with_plan(reply, preview, &plan, &image_blocks);
-                    let serialized_len =
-                        serde_json::to_vec(&trial).map_or(usize::MAX, |bytes| bytes.len());
-                    if serialized_len > max_serialized_response_bytes {
-                        image_blocks.pop();
-                        let reason = format!(
-                            "serialized response budget {max_serialized_response_bytes} bytes reached"
-                        );
-                        omitted_blobs.insert(blob_sha256.to_owned(), reason.clone());
-                        plan.insert(
-                            group_idx,
-                            item_idx,
-                            media_idx,
-                            zg_app::PlannedMediaEntry {
-                                index: None,
-                                status: zg_app::MediaDeliveryStatus::Omitted { reason },
-                            },
-                        );
-                    } else {
-                        total_attached_bytes = next_total;
-                        attached_by_blob.insert(blob_sha256.to_owned(), idx);
-                        attached_positions
-                            .push((blob_sha256.to_owned(), (group_idx, item_idx, media_idx)));
-                    }
+        let status = match engine.read_media(read_opts).await {
+            Ok(payload)
+                if payload.bytes.len() <= MAX_SEARCH_SINGLE_IMAGE_BYTES
+                    && total_attached_bytes.saturating_add(payload.bytes.len())
+                        <= MAX_SEARCH_TOTAL_IMAGE_BYTES =>
+            {
+                total_attached_bytes += payload.bytes.len();
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&payload.bytes);
+                image_blocks.push(ContentBlock::image(encoded, payload.mime));
+                attached_positions.push(key);
+                zg_app::MediaDeliveryStatus::Attached {
+                    index: image_blocks.len(),
+                    width: payload.width,
+                    height: payload.height,
+                    byte_size: u64::try_from(payload.byte_size).unwrap_or(u64::MAX),
+                    resized: payload.resized,
                 }
             }
-            Err(error) => {
-                let reason = error.message().to_owned();
-                omitted_blobs.insert(blob_sha256.to_owned(), reason.clone());
-                plan.insert(
-                    group_idx,
-                    item_idx,
-                    media_idx,
-                    zg_app::PlannedMediaEntry {
-                        index: None,
-                        status: zg_app::MediaDeliveryStatus::Omitted { reason },
-                    },
-                );
-            }
-        }
+            Ok(_) => zg_app::MediaDeliveryStatus::Omitted {
+                reason: "response byte budget reached".to_owned(),
+            },
+            Err(error) => zg_app::MediaDeliveryStatus::Omitted {
+                reason: error.message().to_owned(),
+            },
+        };
+        plan.set_status(key, status);
     }
 
-    // Final exact post-loop shrink check: omitted/deduplicated notes emitted for later occurrences
-    // add text bytes, so pop trailing attached images if the complete serialized CallToolResult
-    // still exceeds `max_serialized_response_bytes` (S08 / T26).
-    let mut final_result = build_search_tool_result_with_plan(reply, preview, &plan, &image_blocks);
-    while !attached_positions.is_empty()
-        && serde_json::to_vec(&final_result).map_or(usize::MAX, |bytes| bytes.len())
-            > max_serialized_response_bytes
-    {
-        let (popped_sha, (g, i, m)) = attached_positions
-            .pop()
-            .expect("attached_positions non-empty");
-        image_blocks.pop();
-        let reason =
-            format!("serialized response budget {max_serialized_response_bytes} bytes reached");
-        plan.insert(
-            g,
-            i,
-            m,
-            zg_app::PlannedMediaEntry {
-                index: None,
-                status: zg_app::MediaDeliveryStatus::Omitted {
-                    reason: reason.clone(),
-                },
+    // Enforce the hard cap on the actual serialized CallToolResult JSON (S08 / T26).
+    // Pop trailing attachments and re-render their references without renumbering any media.
+    let text = search_format::format_search_result_with_media_plan(reply, preview, &plan);
+    let mut final_result = build_search_tool_result(reply, text, image_blocks);
+    while serialized_tool_result_len(&final_result) > max_serialized_response_bytes {
+        if final_result.meta.take().is_some() {
+            continue;
+        }
+        let Some(key) = attached_positions.pop() else {
+            break;
+        };
+        final_result.content.pop();
+        plan.set_status(
+            key,
+            zg_app::MediaDeliveryStatus::Omitted {
+                reason: format!(
+                    "serialized response budget {max_serialized_response_bytes} bytes reached"
+                ),
             },
         );
-        if let Some(dups) = dedup_positions.remove(&popped_sha) {
-            for (dg, di, dm) in dups {
-                plan.insert(
-                    dg,
-                    di,
-                    dm,
-                    zg_app::PlannedMediaEntry {
-                        index: None,
-                        status: zg_app::MediaDeliveryStatus::Omitted {
-                            reason: reason.clone(),
-                        },
-                    },
-                );
-            }
-        }
-        final_result = build_search_tool_result_with_plan(reply, preview, &plan, &image_blocks);
+        final_result.content[0] = ContentBlock::text(
+            search_format::format_search_result_with_media_plan(reply, preview, &plan),
+        );
     }
 
     // S08 / S07: Structure-aware final serialized JSON enforcement even when ALL images have been dropped!
@@ -3850,6 +3631,7 @@ mod tests {
             vector: None,
             limit: Some(8),
             preview: super::SearchPreview::Short,
+            media: super::SearchMedia::Reference,
             globs: Some(super::GlobListInput::Strings(vec!["*.rs".into()])),
             file_types: None,
             excluded_file_types: None,
@@ -4549,6 +4331,14 @@ mod tests {
                 jsonschema::validator_for(&serde_json::Value::Object((*tool.input_schema).clone()))
                     .expect("valid input schema");
             assert_schema_validates(&validator, &arguments);
+            if tool.name == "zvec_grep_search" {
+                let media = &tool.input_schema["properties"]["media"];
+                assert_eq!(
+                    media["enum"],
+                    serde_json::json!(["reference", "none", "inline"])
+                );
+                assert_eq!(media["default"], "reference");
+            }
             if tool.name == "zvec_grep_find_definition" {
                 let preview = &tool.input_schema["properties"]["preview"];
                 assert_eq!(
@@ -5919,10 +5709,14 @@ mod tests {
       <w:r><w:t>When canary deployment fails, execute rollback_procedure immediately to restore traffic stability.</w:t></w:r>
     </w:p>
     <w:p>
+      <w:r><w:t>before</w:t></w:r>
       <w:r><w:drawing><wp:inline><wp:docPr id="1" name="Diagram 1" descr="Canary diagram one"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+      <w:r><w:t>after</w:t></w:r>
     </w:p>
     <w:p>
-      <w:r><w:drawing><wp:inline><wp:docPr id="2" name="Diagram 2" descr="Canary diagram two"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+      <w:r><w:t>float</w:t></w:r>
+      <w:r><w:drawing><wp:anchor><wp:docPr id="2" name="Diagram 2" descr="Canary diagram two"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>
+      <w:r><w:t>end</w:t></w:r>
     </w:p>
     <w:p>
       <w:r><w:drawing><wp:inline><wp:docPr id="3" name="Diagram 3" descr="Canary diagram three"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg3"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
@@ -5933,7 +5727,8 @@ mod tests {
     <w:p>
       <m:oMathPara>
         <m:oMath>
-          <m:r><m:t>E=mc^2</m:t></m:r>
+          <m:r><m:t>E=m</m:t></m:r>
+          <m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>
         </m:oMath>
       </m:oMathPara>
     </w:p>
@@ -6065,13 +5860,48 @@ mod tests {
         // T16 + T25: Multi-group pure-FTS search hitting the SAME section (with 4+ distinct media) twice!
         // 1. Runs strictly offline (mock server is dead, dirty file on disk -> succeeds!).
         // 2. Deduplicates blobs across both query groups and enforces MAX_SEARCH_ATTACHED_IMAGES (3)!
-        let mut search_req = CallToolRequestParams::new("zvec_grep_search");
-        search_req.arguments = serde_json::json!({
+        let mut arguments = serde_json::json!({
             "root": root,
             "fts": ["rollback_procedure", "Canary Rollback Architecture"]
-        })
-        .as_object()
-        .cloned();
+        });
+        let mut reference_locations = None;
+        for mode in [None, Some("reference"), Some("none")] {
+            if let Some(mode) = mode {
+                arguments["media"] = mode.into();
+            }
+            let mut request = CallToolRequestParams::new("zvec_grep_search");
+            request.arguments = arguments.as_object().cloned();
+            let response = client
+                .call_tool(request)
+                .await
+                .expect("search without attachments");
+            assert_ne!(response.is_error, Some(true), "{response:?}");
+            let [ContentBlock::Text(text)] = response.content.as_slice() else {
+                panic!("reference and none must only return text");
+            };
+            assert!(text.text.contains("rollback_procedure"), "{}", text.text);
+            let references = mode != Some("none");
+            for token in ["[image:M1]", "[formula:M", "media: M1", "handle="] {
+                assert_eq!(text.text.contains(token), references, "{}", text.text);
+            }
+            if references {
+                assert!(text.text.contains("before[image:M1]after"), "{}", text.text);
+                assert!(text.text.contains("floatend[image:M2]"), "{}", text.text);
+                assert_eq!(text.text.matches("handle=").count(), 5, "{}", text.text);
+            } else {
+                assert!(text.text.contains("beforeafter"), "{}", text.text);
+            }
+            assert!(!text.text.contains("(attached #"));
+            if mode.is_none() {
+                reference_locations = response.structured_content;
+                assert!(reference_locations.is_some());
+            } else {
+                assert_eq!(reference_locations, response.structured_content);
+            }
+        }
+        let mut search_req = CallToolRequestParams::new("zvec_grep_search");
+        arguments["media"] = "inline".into();
+        search_req.arguments = arguments.as_object().cloned();
         let search_reply = client.call_tool(search_req).await.expect("mcp search");
         assert_ne!(
             search_reply.is_error,
@@ -6087,8 +5917,8 @@ mod tests {
             text_block.text
         );
         assert!(
-            text_block.text.contains("attached_media:"),
-            "must include attached_media summary: {}",
+            text_block.text.contains("[image:M1]") && text_block.text.contains("[formula:M"),
+            "inline results must retain media references: {}",
             text_block.text
         );
         assert!(
@@ -6109,15 +5939,16 @@ mod tests {
             text_block.text
         );
         assert!(
-            text_block.text.contains("media: #1 [") && text_block.text.contains("(attached)"),
-            "S08: inline hit media must carry unified #1 (attached) status: {}",
+            text_block.text.contains("media: M1 [") && text_block.text.contains("(attached #1,"),
+            "S08: inline hit media must carry unified M1 (attached) status: {}",
             text_block.text
         );
         assert!(
-            text_block.text.contains("media: #2 [") && text_block.text.contains("media: #3 ["),
-            "S08: distinct media must receive unified #1, #2, #3 numbering: {}",
+            text_block.text.contains("media: M2 [") && text_block.text.contains("media: M3 ["),
+            "S08: distinct media must receive unified M1, M2, M3 numbering: {}",
             text_block.text
         );
+        assert_eq!(reference_locations, search_reply.structured_content);
         let serialized_len = serde_json::to_vec(&search_reply)
             .expect("serialize search reply")
             .len();
@@ -6149,6 +5980,31 @@ mod tests {
             })
             .await
             .expect("direct fts reply");
+        // A failed preview keeps its reference. The next attachment is #1 even though its marker is M2.
+        let mut missing = direct_reply.clone();
+        missing.group_results[0].items[0].media[0].handle = Some("invalid".into());
+        let partial = super::search_result_with_media_to_tool_result(
+            &engine,
+            &missing,
+            super::SearchPreview::Short,
+        )
+        .await;
+        let ContentBlock::Text(partial_text) = &partial.content[0] else {
+            panic!("missing media metadata");
+        };
+        assert!(
+            partial_text
+                .text
+                .lines()
+                .any(|line| line.contains("media: M1 ") && line.contains("(omitted:"))
+        );
+        assert!(
+            partial_text
+                .text
+                .lines()
+                .any(|line| line.contains("media: M2 ") && line.contains("(attached #1,"))
+        );
+
         let full_result = super::search_result_with_media_to_tool_result(
             &engine,
             &direct_reply,
@@ -6334,6 +6190,7 @@ mod tests {
             pdf_boxes: Vec::new(),
             source_page_spans: Vec::new(),
             media: vec![ContextMediaItem {
+                anchor_byte_offset: None,
                 occurrence_id: "occ:0".to_owned(),
                 kind: MediaKind::Image,
                 handle: Some("zgmv1.dummy.handle".to_owned()),
@@ -6888,6 +6745,7 @@ mod tests {
         let handle2 = format!("zgmv1.beta_handle_token_{}_end", "2".repeat(80));
         let mk_media =
             |occ: &str, caption: &str, handle: &str, sha_char: char, page: u32| ContextMediaItem {
+                anchor_byte_offset: Some(5),
                 occurrence_id: occ.to_owned(),
                 kind: MediaKind::Image,
                 handle: Some(handle.to_owned()),
@@ -6945,11 +6803,11 @@ mod tests {
         assert!(serde_json::to_vec(&res_mid_h2).expect("json").len() <= cap_mid_handle2);
         let out_mid_h2 = extract_text(&res_mid_h2);
         assert!(
-            out_mid_h2.contains(&handle1),
+            out_mid_h2.contains(&handle1) && out_mid_h2.contains("[image:M1]"),
             "S08: intact 1st media handle must remain complete:\n{out_mid_h2}"
         );
         assert!(
-            !out_mid_h2.contains("zgmv1.beta"),
+            !out_mid_h2.contains("zgmv1.beta") && !out_mid_h2.contains("[image:M2]"),
             "S08: 2nd media record MUST be omitted wholesale, NEVER split mid-handle:\n{out_mid_h2}"
         );
         assert!(
@@ -6982,6 +6840,7 @@ mod tests {
         );
         assert!(serde_json::to_vec(&res_mid_h1).expect("json").len() <= cap_mid_handle1);
         let out_mid_h1 = extract_text(&res_mid_h1);
+        assert!(!out_mid_h1.contains("[image:M"), "{out_mid_h1}");
         assert!(!out_mid_h1.contains("zgmv1.alpha"), "{out_mid_h1}");
         assert!(!out_mid_h1.contains("zgmv1.beta"), "{out_mid_h1}");
         assert!(

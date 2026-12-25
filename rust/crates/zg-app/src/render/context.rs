@@ -22,13 +22,16 @@ use crate::{
     highlight::QueryHighlighter,
     output_path,
     preview::{
-        minimal_preview_spans, minimal_source_line, source_preview, split_lines,
+        minimal_preview_spans, minimal_source_line_with_span, source_preview, split_lines,
         truncate_utf16 as truncate,
     },
     theme::StatusTheme,
 };
 
-use super::{compact::CompactRenderOverrides, media_plan::MediaDeliveryPlan};
+use super::{
+    compact::CompactRenderOverrides,
+    media_plan::{MediaDeliveryPlan, MediaMarkers},
+};
 
 pub(super) fn write(
     writer: &mut impl Write,
@@ -40,8 +43,9 @@ pub(super) fn write(
 ) -> io::Result<()> {
     let terminal = target.terminal();
     let theme = StatusTheme::new(options.color, terminal);
-    // CLI previews are text-only. MCP can offer handles even without inline attachments.
-    let default_plan = (matches!(target, ContextTarget::Mcp) && explicit_media_plan.is_none())
+    // CLI and MCP share short media references. Only MCP exposes signed handles.
+    let default_plan = explicit_media_plan
+        .is_none()
         .then(|| MediaDeliveryPlan::for_text_output(result));
     let media_plan = explicit_media_plan.or(default_plan.as_ref());
     if options.preview == PreviewMode::Detail {
@@ -382,7 +386,8 @@ fn write_item_preview(
     media_plan: Option<&MediaDeliveryPlan>,
 ) -> io::Result<()> {
     let outline = outline_lines(item, options.preview);
-    let source = source_lines(item, options.preview, highlighter);
+    let markers = MediaMarkers::new(&item.media, media_plan, (group_idx, item_idx));
+    let source = source_lines(item, options.preview, highlighter, &markers);
     match &item.range {
         ContentRange::Pdf { pages, .. } => {
             writeln!(
@@ -482,8 +487,8 @@ fn write_item_preview(
     for line in source {
         writeln!(writer, "{line}")?;
     }
-    if let Some(plan) = media_plan {
-        plan.write_lines(writer, &item.media, (group_idx, item_idx), "", theme)?;
+    if !markers.related.is_empty() {
+        writeln!(writer, "  {}", markers.related)?;
     }
     Ok(())
 }
@@ -757,11 +762,12 @@ fn write_detail_items(
                 writeln!(writer, "  {line}")?;
             }
             write_pdf_boxes(writer, item, theme)?;
+            let markers = MediaMarkers::new(&item.media, media_plan, (group_idx, item_idx));
             for (label, lines) in [
                 ("Outline", outline_lines(item, PreviewMode::Detail)),
                 (
                     "Source",
-                    source_lines(item, PreviewMode::Detail, highlighter),
+                    source_lines(item, PreviewMode::Detail, highlighter, &markers),
                 ),
             ] {
                 if !lines.is_empty() {
@@ -771,7 +777,12 @@ fn write_detail_items(
                     }
                 }
             }
-            if let Some(plan) = media_plan {
+            if !markers.related.is_empty() {
+                writeln!(writer, "    {}", markers.related)?;
+            }
+            if matches!(target, ContextTarget::Mcp)
+                && let Some(plan) = media_plan
+            {
                 plan.write_lines(writer, &item.media, (group_idx, item_idx), "  ", theme)?;
             }
             if options.trace
@@ -922,20 +933,31 @@ fn source_lines(
     item: &ContextItem,
     preview: PreviewMode,
     highlighter: &QueryHighlighter,
+    markers: &MediaMarkers,
 ) -> Vec<String> {
     let source = source_preview(item, (preview == PreviewMode::None).then_some(1));
     let first = item.content_range.start_line();
+    let starts = std::iter::once(0)
+        .chain(item.content.match_indices('\n').map(|(i, _)| i + 1))
+        .skip(source.window.start);
     source
         .window
-        .map(|offset| {
+        .zip(starts)
+        .map(|(offset, line_start)| {
             let prefix = first.map_or(String::new(), |first| (first + offset).to_string());
             let line = source.lines[offset];
-            let text = if preview == PreviewMode::None {
-                minimal_source_line(item, offset, line)
+            let mut bounded = if preview == PreviewMode::None {
+                minimal_source_line_with_span(item, offset, line)
             } else {
-                line.to_owned()
+                crate::preview::BoundedLine {
+                    text: line.to_owned(),
+                    visible_in_line: 0..line.len(),
+                    truncated_before: false,
+                    truncated_after: false,
+                }
             };
-            format!("{prefix}\t{}", highlighter.highlight(&text))
+            markers.decorate(&mut bounded, line_start);
+            format!("{prefix}\t{}", highlighter.highlight(&bounded.text))
         })
         .collect()
 }
