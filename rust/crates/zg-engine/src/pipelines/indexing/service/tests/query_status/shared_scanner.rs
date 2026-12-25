@@ -149,7 +149,7 @@ async fn exercise_shared_scanner() {
         result = &mut update => panic!("update ended before reading the changed file: {result:?}"),
     }
     let options = inspected_fts(root);
-    let query = context(&service, &models, &options, None, false);
+    let query = context(&service, &models, &options, None, None);
     tokio::pin!(query);
     tokio::select! {
         () = scanner.walk_entered.notified() => {}

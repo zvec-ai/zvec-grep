@@ -26,10 +26,11 @@ On Unix the build invokes `python3`; on Windows it invokes `python` and
 another name.
 
 The first build needs network access to download the pinned Rust toolchain,
-Cargo dependencies and native SDK/runtime archives. Matching builds use prebuilt
-llama.cpp and zvec SDKs. Rust dependencies still compile C/C++ code, so the
-compiler and linker above are required. A GPU and CUDA Toolkit are not needed
-for this default build.
+Cargo dependencies, native runtime archives and pinned llama.cpp sources.
+Matching builds use prebuilt llama.cpp and zvec SDKs. The build compiles the
+matching mtmd library for image embeddings with the C++ compiler above and
+links it into the CLI. The default build requires neither a GPU nor a CUDA
+Toolkit.
 
 ## 2. Enter the Rust workspace
 
@@ -56,9 +57,9 @@ toolchain rather than choosing a separate Rust version.
 ## 3. Build and run
 
 ```sh
-cargo build --locked -p zg
-cargo run --locked -p zg -- --version
-cargo run --locked -p zg -- --rg -F "zvec-grep Rust workspace" README.md
+cargo build --locked -p zg-cli
+cargo run --locked -p zg-cli -- --version
+cargo run --locked -p zg-cli -- --rg -F "zvec-grep Rust workspace" README.md
 ```
 
 A successful last command prints the matching README heading. It exercises the
@@ -82,8 +83,8 @@ Use the debug build for routine edits. Use a release build for performance
 measurement or regular local use:
 
 ```sh
-cargo build --locked --release -p zg
-cargo run --locked --release -p zg -- --version
+cargo build --locked --release -p zg-cli
+cargo run --locked --release -p zg-cli -- --version
 ```
 
 The executable is now under `target/release/`. `CARGO_TARGET_DIR` or
@@ -94,6 +95,33 @@ For development checks, continue with [contributing](../../CONTRIBUTING.md#verif
 For distributable bundles, follow [packaging and releasing](releasing.md).
 Cargo output is a development layout and can depend on local SDK cache paths.
 
+## Build Lite
+
+Lite builds the `zg_lite` Rust library and a single `zg` executable for
+`zg --rg`. Use the pinned Rust toolchain, a C compiler and a linker. Run from
+`rust/` so Cargo uses the workspace's static PCRE2 setting.
+
+```sh
+cargo build --locked -p zg-lite --features cli --profile lite
+./target/lite/zg --rg -F "zvec-grep Rust workspace" README.md
+```
+
+On Windows, run `.\target\lite\zg.exe`. On a matching host, Lite runs
+standalone. [Git revision searches](rg-revisions.md) need Git on PATH only
+for commit-message searches and named references in reftable repositories.
+
+Lite does not start a daemon or load an index. It searches PDF bytes directly,
+even when a Full index contains extracted text.
+
+Both CLI packages name their binary `zg`. Build them separately and use the
+Lite profile to keep Full's executable intact. The Lite package enables its
+binary only with `--features cli`. For library-only use, omit the feature.
+Run its CLI tests in a separate target directory:
+
+```sh
+cargo test --locked -p zg-lite -p zg-pattern --features zg-lite/cli --target-dir target/lite-tests
+```
+
 ## Optional: build with CUDA
 
 CUDA builds are supported on Linux x86_64 and Windows x64. The pinned prebuilt
@@ -103,7 +131,7 @@ Use a separate output directory to avoid mixing CPU and CUDA libraries.
 Linux:
 
 ```sh
-LLAMA_CPP_BUILD_MODE=prebuilt cargo build --locked -p zg --features cuda --target-dir target/cuda
+LLAMA_CPP_BUILD_MODE=prebuilt cargo build --locked -p zg-cli --features cuda --target-dir target/cuda
 ./target/cuda/debug/zg --version
 ```
 
@@ -111,7 +139,7 @@ Windows Developer PowerShell:
 
 ```powershell
 $env:LLAMA_CPP_BUILD_MODE = 'prebuilt'
-cargo build --locked -p zg --features cuda --target-dir target/cuda
+cargo build --locked -p zg-cli --features cuda --target-dir target/cuda
 .\target\cuda\debug\zg.exe --version
 ```
 
@@ -136,6 +164,12 @@ Leave them unset for your first build.
 | zvec | The locked `zvec-rust` and `zvec-rust-build` dependencies acquire and stage the storage library. | Use the dependency's build diagnostics when SDK acquisition or source fallback fails. |
 | ONNX Runtime | The engine build script downloads, verifies and stages the pinned runtime, including for engine tests. | See the ONNX controls below. |
 | PDFium | LiteParse's bindings download the matching patched SDK; `zg-pdfium` stages its shared library and notices for parsing and rendering. | For offline builds, cache the SDK or set `PDFIUM_LIB_PATH` and `PDFIUM_INCLUDE_PATH` to its `lib/` and `include/` directories. Use LiteParse's matching SDK, not a stock PDFium build. |
+
+For mtmd, SDK builds cache the verified source archive in
+`$CARGO_HOME/llama-cpp-sources` or `LLAMA_CPP_SOURCE_CACHE`. An offline build
+can also use `LLAMA_CPP_SOURCE_ARCHIVE` for the pinned tarball or
+`LLAMA_CPP_SOURCE_DIR` for a trusted matching source tree. Source builds
+reuse the tree verified by `llama-cpp-sys-2`.
 
 Custom native source configurations require additional tools, including CMake,
 Ninja and libclang, plus the relevant backend SDK. They are not needed for the
@@ -170,4 +204,4 @@ automatically; do not run it separately for an ordinary Cargo build.
 | The executable cannot find a shared library | Run the original Cargo-built executable with its sibling libraries present. Remove stale `ORT_DYLIB_PATH` overrides; do not mix CPU/CUDA outputs or copy only the executable. |
 
 For a detailed build log, repeat the failing command with `-vv`, for example
-`cargo build --locked -p zg -vv`.
+`cargo build --locked -p zg-cli -vv`.

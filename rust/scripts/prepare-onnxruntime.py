@@ -132,11 +132,18 @@ def deploy(staged, destination, files, identity):
         (destination / name).unlink(missing_ok=True)
     state = {**identity, "files": files}
     if state != old:
+        # Watched outputs retain the archive mtime so Cargo does not consider a
+        # newly written marker newer than the build invocation and rebuild once.
+        marker_mtime_ns = max((staged / name).stat().st_mtime_ns for name in files)
         with tempfile.NamedTemporaryFile(mode="w", dir=destination, delete=False) as output:
             json.dump(state, output, indent=2)
             output.write("\n")
             temporary = Path(output.name)
-        temporary.replace(marker)
+        try:
+            os.utime(temporary, ns=(marker_mtime_ns, marker_mtime_ns))
+            temporary.replace(marker)
+        finally:
+            temporary.unlink(missing_ok=True)
     return [destination / name for name in files] + [marker]
 
 

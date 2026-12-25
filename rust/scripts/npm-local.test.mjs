@@ -711,9 +711,9 @@ test("Windows CUDA Cargo capture works with Legacy arguments, UTF-8 paths and bu
   await mkdir(join(project, "src"), { recursive: true });
   await mkdir(target);
   await writeFile(join(project, "Cargo.toml"),
-    '[package]\nname = "zg"\nversion = "0.0.0"\nedition = "2021"\n[features]\ncuda = []\n');
+    '[package]\nname = "zg-cli"\nversion = "0.0.0"\nedition = "2021"\n[[bin]]\nname = "zg"\npath = "src/main.rs"\n[features]\ncuda = []\n');
   await writeFile(join(project, "Cargo.lock"),
-    'version = 4\n[[package]]\nname = "zg"\nversion = "0.0.0"\n');
+    'version = 4\n[[package]]\nname = "zg-cli"\nversion = "0.0.0"\n');
   await writeFile(join(project, "src/main.rs"), "fn main() {}\n");
   const source = await readFile(new URL("./cuda/build.ps1", import.meta.url), "utf8");
   const start = source.indexOf('$messages = Join-Path');
@@ -740,7 +740,7 @@ test("Windows CUDA Cargo capture works with Legacy arguments, UTF-8 paths and bu
   const output = await records();
   assert.equal(output.at(-1).success, true);
   assert.ok(output.some((record) => record.reason === "compiler-artifact" &&
-    record.executable && record.manifest_path.includes("project 中文") &&
+    record.target.name === "zg" && record.executable && record.manifest_path.includes("project 中文") &&
     record.features.includes("cuda")));
   await writeFile(join(project, "src/main.rs"), "compile_error!(\"expected capture failure\");\nfn main() {}\n");
   const failure = execute();

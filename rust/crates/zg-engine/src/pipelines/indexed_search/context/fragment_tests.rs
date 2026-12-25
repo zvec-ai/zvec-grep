@@ -29,7 +29,8 @@ fn hit_with_fragment(source: &str, start: usize, end: usize) -> SearchHit {
             None,
             vec![stored_fragment],
         )
-        .expect("entity"),
+        .expect("entity")
+        .search_projection(),
         file: FileRecord::new(
             file_id,
             SourcePath::new("example.py").expect("source path"),

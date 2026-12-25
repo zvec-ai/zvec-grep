@@ -1,5 +1,45 @@
 use super::*;
 
+#[tokio::test]
+async fn find_definition_returns_only_exact_locations() {
+    let fixture = Fixture::new();
+    let request = |name: &str| DefinitionOptions {
+        root: Some(fixture.root.clone()),
+        symbol: name.into(),
+        ..DefinitionOptions::default()
+    };
+    for name in ["red.run", "red::run"] {
+        let matches = fixture
+            .engine
+            .find_definition(request(name))
+            .await
+            .expect("qualified lookup");
+        assert!(!matches.truncated);
+        assert_eq!(matches.matches.len(), 1);
+        let matches = matches.matches;
+        assert_eq!(matches[0].symbol.name, "red::run");
+        assert_eq!(matches[0].symbol.start_line, 2);
+        assert!(
+            serde_json::to_value(&matches[0])
+                .expect("match")
+                .get("edges")
+                .is_none()
+        );
+    }
+    fs::write(
+        fixture.root.join("green.py"),
+        "class green:\n    def run(self): pass\n",
+    )
+    .expect("unindexed edit");
+    let missing = fixture
+        .engine
+        .find_definition(request("green::run"))
+        .await
+        .expect("miss");
+    assert!(missing.matches.is_empty());
+    assert!(!missing.truncated);
+}
+
 #[test]
 fn invalid_queries_fail_validation() {
     for (symbol, limit) in [
@@ -101,6 +141,30 @@ async fn exact_definitions_keep_scopes_order_and_per_symbol_limits() {
 }
 
 #[tokio::test]
+async fn definition_limit_uses_source_order_across_batches_and_skips_later_files() {
+    let fixture = Fixture::new();
+    let later = fixture.add_symbols("z2.rs", &[("build", None, 1, "fn build() {}")]);
+    let definitions: Vec<_> = (1..=150)
+        .map(|line| ("build", None, line, "fn build() {}"))
+        .collect();
+    fixture.add_symbols("a2.rs", &definitions);
+    corrupt_entity_bodies(fixture.storage_home(), std::slice::from_ref(later[0].id()));
+    let result = fixture
+        .engine
+        .find_definition(DefinitionOptions {
+            root: Some(fixture.root.clone()),
+            symbol: "build".into(),
+            limit: Some(3),
+            ..DefinitionOptions::default()
+        })
+        .await
+        .expect("only the first file needs bodies");
+    assert!(result.truncated);
+    let lines: Vec<_> = result.matches.iter().map(|m| m.symbol.start_line).collect();
+    assert_eq!(lines, [1, 2, 3]);
+}
+
+#[tokio::test]
 async fn common_names_are_bounded_after_scope_filtering_without_fts_fallback() {
     let fixture = Fixture::new();
     let common: Vec<_> = (1..=120)
@@ -149,6 +213,24 @@ async fn common_names_are_bounded_after_scope_filtering_without_fts_fallback() {
         .expect_err("too many definitions even with a small edge limit");
     assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
     assert!(error.message().contains("more than 10 indexed definitions"));
+    for (name, limit, expected, truncated) in [
+        ("new", None, 10, true),
+        ("new", Some(1), 1, true),
+        ("new", Some(11), 11, true),
+        ("Other::new", Some(10), 10, false),
+    ] {
+        let result = engine
+            .find_definition(DefinitionOptions {
+                root: Some(fixture.root.clone()),
+                symbol: name.into(),
+                limit,
+                ..DefinitionOptions::default()
+            })
+            .await
+            .expect("bounded definition lookup");
+        assert_eq!(result.matches.len(), expected, "{name}");
+        assert_eq!(result.truncated, truncated, "{name}");
+    }
     let suggestions = fixture.callers("MissingScope::new").await;
     assert!(suggestions.matches.is_empty());
     assert_eq!(suggestions.suggestions.len(), 5);

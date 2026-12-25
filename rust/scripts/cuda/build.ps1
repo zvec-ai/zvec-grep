@@ -61,7 +61,7 @@ import subprocess, sys
 with open(sys.argv[1], "wb") as output:
     result = subprocess.run(sys.argv[2:], stdout=output)
 sys.exit(result.returncode)
-'@ | python - $messages cargo build --locked --release --package zg --features cuda --message-format=json-render-diagnostics
+'@ | python - $messages cargo build --locked --release --package zg-cli --features cuda --message-format=json-render-diagnostics
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build failed with exit code $LASTEXITCODE"
 }

@@ -16,12 +16,7 @@ import { scoreFileRetrieval } from "../metrics/files.mjs";
 import { scoreNdcg } from "../metrics/ndcg.mjs";
 import { validateSearchRoute } from "../engines/zg/parse.mjs";
 import { summarizeRepeatedQuality } from "../metrics/repetitions.mjs";
-import {
-  PILOT_NAMES,
-  PILOT_SUITES,
-  PILOT_PROTOCOL,
-  PILOT_QA_SCORING,
-} from "./config.mjs";
+import { PILOT_NAMES, PILOT_SUITES, PILOT_PROTOCOL } from "./config.mjs";
 import { summarizePilotEntity } from "./gold.mjs";
 import { loadPilot, pilotCorpusIds, targetsForTask } from "./datasets.mjs";
 import {
@@ -81,7 +76,7 @@ async function checkPilot(name, report, candidateCommit) {
       );
       assert.deepEqual(
         report.qa_scoring,
-        PILOT_QA_SCORING,
+        pilot.config.qaScoring,
         "Pilot scoring rules changed",
       );
     } else {
@@ -185,7 +180,7 @@ async function checkPilot(name, report, candidateCommit) {
         if (hasQa)
           assert.deepEqual(
             row.qa_quality_mean,
-            summarizePilotEntity(row.calls, entry),
+            summarizePilotEntity(row.calls, entry, name),
           );
       } else {
         assert.equal(row.status, "failed");

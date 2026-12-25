@@ -1,11 +1,14 @@
 //! Storage read primitives, optionally grouped under one store lock.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use super::{IndexStore, StoreState, graph_error};
 use crate::{
     EngineError, EngineResult,
-    domain::{CodeMetadata, Entity, EntityId, FileEdge, FileId, FileRecord, GraphEdgeKind},
+    domain::{CodeMetadata, EntityId, FileEdge, FileId, FileRecord, GraphEdgeKind, IndexedEntity},
     storage::{
         fragments,
         graph::Direction,
@@ -87,7 +90,7 @@ impl ReadView<'_> {
     }
 
     /// Enumerate a file's complete entities without ranked-search limits.
-    pub(crate) fn entities_for_file(&self, file_id: FileId) -> EngineResult<Vec<Entity>> {
+    pub(crate) fn entities_for_file(&self, file_id: FileId) -> EngineResult<Vec<IndexedEntity>> {
         let ids = self
             .state
             .entities
@@ -101,7 +104,7 @@ impl ReadView<'_> {
     pub(crate) fn fetch_entities(
         &self,
         ids: &[EntityId],
-    ) -> EngineResult<HashMap<EntityId, Entity>> {
+    ) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
         self.state.entities.fetch(ids)
     }
 
@@ -119,6 +122,16 @@ impl ReadView<'_> {
             after_read();
         }
         Ok(files)
+    }
+
+    /// Query the exact native path index without allocating a new file identity.
+    pub(crate) fn file_id_for_path(&self, relative: &Path) -> EngineResult<Option<FileId>> {
+        Ok(self
+            .state
+            .files
+            .lookup_paths(&HashSet::from([relative.to_owned()]))?
+            .first()
+            .map(|(id, _)| *id))
     }
 
     pub(crate) fn fetch_files(&self, ids: &[FileId]) -> EngineResult<HashMap<FileId, FileRecord>> {

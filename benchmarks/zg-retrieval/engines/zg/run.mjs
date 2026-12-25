@@ -69,11 +69,25 @@ export function callPlan(tasks, protocol) {
   );
 }
 
-export async function benchmarkFtsArguments(cli, options) {
-  const { stdout } = await run(cli, ["--index", "--help"], options);
+export async function benchmarkFtsArguments(
+  cli,
+  { ftsLang = null, runCommand = run, ...options } = {},
+) {
+  if (ftsLang == null) return [];
+  assert.ok(
+    typeof ftsLang === "string" && /^[a-z0-9][a-z0-9_-]*$/i.test(ftsLang),
+    `invalid benchmark FTS language preset: ${ftsLang}`,
+  );
+  const { stdout } = await runCommand(cli, ["--index", "--help"], options);
   assert.match(stdout, /^\s*--embedding\s/m, "expected index help");
+  if (/^\s*--fts-lang\s/m.test(stdout)) return ["--fts-lang", ftsLang];
   // Candidates predating language presets already use Jieba with lowercase.
-  return /^\s*--fts-lang\s/m.test(stdout) ? ["--fts-lang", "zh"] : [];
+  assert.equal(
+    ftsLang,
+    "zh",
+    `candidate does not support --fts-lang ${ftsLang}`,
+  );
+  return [];
 }
 
 export function indexSelectionArguments(protocol) {
@@ -373,7 +387,9 @@ async function runRepository({ suite, repo, tasks, candidate, options }) {
     });
     phase = "index";
     console.log(`${repo.repository}: building a fresh index`);
+    // SWE-QA20 is a code suite and preserves zg's default FTS settings.
     const ftsArgs = await benchmarkFtsArguments(candidate.cli, {
+      ftsLang: null,
       env,
       cwd: root,
     });

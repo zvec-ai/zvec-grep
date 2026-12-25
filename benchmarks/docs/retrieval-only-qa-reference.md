@@ -35,7 +35,8 @@ Use this reference when preparing data or writing scoring code. For the core rul
 - Partial overlap is a miss. A returned class may match every Gold method whose full range it contains.
 - One result may match several Gold targets. Give each target its first matching result's rank; do not split or renumber results.
 - Use reliable source ranges for retrieved content. Reading a source file during verification does not make the whole file a retrieved result.
-- MCP source ranges describe the retrieved Entity before formatting. When a line range cannot establish containment, use verified byte coordinates or leave the affected score unknown.
+- MCP source ranges describe the retrieved Entity before formatting. For code, compare inclusive lines. A hit requires the result to start on or before the first Gold line and end on or after the last, even for single-line targets. Ignore columns.
+- For passages, require full containment of the verified UTF-8 byte range. If the required coordinates are unavailable, leave the affected score unknown.
 - When a response explicitly returns the full Entity, its content can be aligned to the pinned source to verify the coordinates. Require an unambiguous alignment. An excerpt cannot establish the full Entity's boundaries.
 - Changing `preview` between full and short must not change Entity scores for the same retrieved content. Preview text, indentation and truncation do not determine a hit.
 - Do not regenerate Gold using the parser under evaluation.
@@ -92,7 +93,7 @@ Preserve historical File metrics, the old rules that match code start and end po
 
 When Gold or scoring rules change, recalculate both sides using the same new rules. List any information missing from historical records.
 
-Reports record the Gold checksum and the containment scoring rules. Pilot reports additionally identify UTF-8 byte ranges as the matching evidence.
+Reports record the Gold checksum, scoring version and range unit for each suite.
 Retain earlier scores and recompute both versions before comparing them under
 these rules. Rescoring historical responses is not a new retrieval run.
 

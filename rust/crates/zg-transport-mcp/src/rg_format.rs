@@ -65,13 +65,13 @@ pub(crate) fn format(reply: &ContextResult) -> String {
         .as_ref()
         .is_some_and(|rg| rg.revision.is_some());
     for file in files {
-        lines.push(zg_cli::rg_path_heading(&file[0].relative_path, revision));
+        lines.push(zg_app::rg_path_heading(&file[0].relative_path, revision));
         lines.extend(source(&file).into_iter().map(|text| format!("  {text}")));
     }
     if reply.coverage == ContextCoverage::RgTruncated {
         lines.push("\nMore matches were omitted by the explicit output bound. Remove or increase the trailing `head` bound to see them.".to_owned());
     }
-    lines.extend(zg_cli::rg_warnings(reply).map(|warning| format!("Warning: {warning}")));
+    lines.extend(zg_app::rg_warnings(reply).map(|warning| format!("Warning: {warning}")));
     lines.join("\n")
 }
 

@@ -53,8 +53,15 @@ file-name lookup and its literal-source fallback without creating an index.
 
 Indexing coordinates the native scanner, source extraction, model runtimes,
 and zvec storage. Scan rules belong to the persisted workspace; query filters
-narrow retrieval without rewriting those rules. Text and code share one
-embedding model per workspace; images are currently skipped.
+narrow retrieval without rewriting those rules. Text and code share the `text`
+collection, BM25 statistics and embedding model.
+The [image indexing policy](crates/zg-engine/README.md#embedding-models) and
+model capabilities determine whether to create a vector-only `image` collection. Standalone
+images use the path in the file record. Their entities store the detected
+format and byte count. The engine uses the encoded bytes for identity and
+embedding, then discards them. When both collections use one model, the engine
+embeds the query once and merges the two vector rankings before fusion.
+Different models produce independent result groups.
 
 The workspace layer owns manifests, portable paths, credentials, locks,
 and recoverable index publication under `.zvec-grep/`. See the
@@ -87,7 +94,13 @@ resources for the command's lifetime. Mode differences are recorded in
 
 - `zg-engine`: typed engine API and private retrieval, indexing, extraction,
   model, storage, and workspace services.
-- `zg-cli` and `zg`: argument parsing, terminal rendering, and binary lifecycle.
+- `zg-cli` builds `zg` and `zg-launcher`. It handles command-line arguments,
+  terminal interaction, and the process lifecycle.
+- `zg-lite` builds a standalone `zg --rg` executable and a Rust library.
+- `zg-pattern` runs embedded ripgrep over files and Git revisions for both CLIs.
+  The full engine supplies indexed PDF text and collects structured results.
+- `zg-app` provides managed rg argument parsing, result and path formatting,
+  and the FTS-only fallback shared by `zg-cli` and `zg-transport-mcp`.
 - `zg-host-native`: native scanner and watcher implementations used by the engine.
 - `zg-llama-native`: native llama/ggml backend loading boundary.
 - `zg-pdfium`: shared PDFium loading for native PDF parsing and page rendering.

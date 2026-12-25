@@ -86,3 +86,10 @@ pub(super) fn overlaps(a: &Range, b: &Range) -> bool {
         _ => true,
     }
 }
+
+pub(super) fn strictly_encloses(outer: &Range, inner: &Range) -> bool {
+    match (interval(outer), interval(inner)) {
+        (Some((o0, o1)), Some((i0, i1))) => o0 <= i0 && i1 <= o1 && (o1 - o0) > (i1 - i0),
+        _ => false,
+    }
+}

@@ -750,13 +750,32 @@ test("rejected artifact identity cannot attribute stage evidence to the requeste
       assert.equal(suite[side].summary, null);
 });
 
+test("comparisons reject older byte-based Quarry scores with unchanged Gold", () => {
+  const before = result(baseSha);
+  const after = result(headSha);
+  for (const side of [before, after]) {
+    const report = side.pilots.quarry.report;
+    report.qa_gold = { id: "quarry20-entity-v1", sha256: "a".repeat(64) };
+    report.qa_scoring = { ...QA_SCORING };
+    for (const row of report.summary)
+      for (const key of PILOT_FILE_RECALL_METRICS) row.metrics[key] = 0.5;
+  }
+  const comparison = compareCombinedResults(before, after, metadata);
+  assert.deepEqual(comparison.pilot_qa_scoring.quarry, QA_SCORING);
+  before.pilots.quarry.report.qa_scoring = { ...PILOT_QA_SCORING.beir };
+  assert.throws(
+    () => compareCombinedResults(before, after, metadata),
+    /quarry: different pilot scoring rules/,
+  );
+});
+
 test("paired pilot reports render added scores only under the same Gold and scoring rules", () => {
   const before = result(baseSha);
   const after = result(headSha);
   for (const side of [before, after]) {
     const report = side.pilots.beir.report;
     report.qa_gold = { id: "beir20-entity-v2", sha256: "a".repeat(64) };
-    report.qa_scoring = { ...PILOT_QA_SCORING };
+    report.qa_scoring = { ...PILOT_QA_SCORING.beir };
     for (const row of report.summary) {
       for (const key of PILOT_FILE_RECALL_METRICS) row.metrics[key] = 0.375;
       row.qa_retrieval = {
@@ -794,7 +813,7 @@ test("paired pilot reports render added scores only under the same Gold and scor
     () => compareCombinedResults(before, after, metadata),
     /different pilot scoring rules/,
   );
-  after.pilots.beir.report.qa_scoring = { ...PILOT_QA_SCORING };
+  after.pilots.beir.report.qa_scoring = { ...PILOT_QA_SCORING.beir };
   after.pilots.beir.report.qa_gold.sha256 = "b".repeat(64);
   assert.throws(
     () => compareCombinedResults(before, after, metadata),

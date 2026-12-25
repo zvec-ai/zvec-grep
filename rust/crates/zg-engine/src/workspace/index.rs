@@ -440,6 +440,7 @@ mod tests {
                     )
                     .expect("embedding model"),
                     false,
+                    crate::domain::ImageIndexing::Auto,
                 )
                 .expect("index descriptor"),
             )),
@@ -916,6 +917,7 @@ mod tests {
             index.embedding_routes().clone(),
             index.default_embedding_model().clone(),
             index.graph(),
+            index.image_indexing(),
         )
         .expect("descriptor");
         crate::domain::Workspace::new(

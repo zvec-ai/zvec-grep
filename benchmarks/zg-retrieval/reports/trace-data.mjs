@@ -1,23 +1,14 @@
 import assert from "node:assert/strict";
-import { loadSuite } from "../core/suite.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { loadSuite, QA_SCORING } from "../core/suite.mjs";
 import { PILOT_NAMES, PILOT_SUITES } from "../expansion/config.mjs";
 import { loadPilot } from "../expansion/datasets.mjs";
 import { GOLD_STAGES, summarizeGoldStages } from "../metrics/gold-stages.mjs";
-import { validateGoldStageSummary } from "./gold-stages.mjs";
+import { goldStageSummary, validateGoldStageSummary } from "./gold-stages.mjs";
 import { validatePdfReport } from "./pdf.mjs";
 import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 
 const MODES = ["fts", "vector", "hybrid"];
-
-function cachedSummary(side, name) {
-  return (
-    side?.reports?.[name]?.gold_stages ??
-    (name === "zg"
-      ? side?.summary?.sweqa?.gold_stages
-      : side?.summary?.pilots?.[name]?.report?.gold_stages) ??
-    null
-  );
-}
 
 function validateCalls(calls, tasks, repetitions) {
   assert.ok(Array.isArray(calls), "Stage calls must be an array");
@@ -90,7 +81,11 @@ function buildSide(side, name, definitions, repetitions) {
   }));
   let summary = null;
   try {
-    const report = side?.reports?.[name];
+    const report =
+      side?.reports?.[name] ??
+      (name === "zg"
+        ? side?.summary?.sweqa
+        : side?.summary?.pilots?.[name]?.report);
     for (const row of report?.[name === "zg" ? "tasks" : "rows"] ?? []) {
       const task = tasks.find(({ id }) => id === row.task_id);
       assert.ok(task, "Unknown report task");
@@ -104,24 +99,31 @@ function buildSide(side, name, definitions, repetitions) {
       if (row.corpus_id) task.corpus = row.corpus_id;
     }
     const trace = side?.traces?.[name];
-    if (!trace) {
-      const cached = cachedSummary(side, name);
-      if (cached) {
-        validateGoldStageSummary(cached);
-        summary = cached;
-      }
-      return { summary, tasks };
-    }
+    const cached = report?.gold_stages;
+    if (!trace && !cached) return { summary, tasks };
+    const scoring = name === "zg" ? QA_SCORING : PILOT_SUITES[name].qaScoring;
+    assert.deepEqual(
+      report?.qa_scoring,
+      scoring,
+      "Unsupported report scoring rules",
+    );
+    assert.deepEqual(
+      cached?.qa_scoring,
+      scoring,
+      "Missing or mismatched stage scoring rules",
+    );
+    validateGoldStageSummary(cached);
+    if (!trace) return { summary: cached, tasks };
+    assert.ok(
+      isDeepStrictEqual(trace.summary, cached),
+      "Stage summary differs from the main report",
+    );
     validateCalls(trace.calls, tasks, repetitions);
-    const rebuilt = summarizeGoldStages(trace.calls);
-    validateGoldStageSummary(rebuilt);
-    if (trace.summary)
-      assert.deepEqual(
-        validateGoldStageSummary(trace.summary),
-        validateGoldStageSummary(rebuilt),
-        "Cached stage summary differs from per-call evidence",
-      );
-    summary = rebuilt;
+    assert.ok(
+      isDeepStrictEqual(goldStageSummary(trace.calls, scoring), cached),
+      "Cached stage summary differs from per-call evidence",
+    );
+    summary = cached;
     for (const task of tasks) {
       const calls = trace.calls.filter(({ task_id }) => task_id === task.id);
       if (!calls.length) continue;

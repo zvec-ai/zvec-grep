@@ -8,9 +8,9 @@ use serde_saphyr::{
 };
 
 use super::{
-    AgentInstallResult, AgentOptions, GUIDANCE_END, GUIDANCE_START, InstallError,
-    McpInstallTransport, atomic_write, expand_home, guidance_block, home_dir, non_empty_env,
-    read_if_exists, resolve_server_url, stdio_args, update_with_guidance,
+    Agent, AgentInstallResult, AgentOptions, FileUpdatePlan, GUIDANCE_END, GUIDANCE_START,
+    InstallError, Kind, McpInstallTransport, expand_home, guidance_block, home_dir,
+    managed_mcp::ManagedMcp, non_empty_env, resolve_server_url, stdio_args,
 };
 
 const CLIENT: &str = "@deepseek-ai/dsh-mcp-client";
@@ -25,7 +25,21 @@ pub(super) fn config_path() -> PathBuf {
     home().join("cordis.patch.yml")
 }
 
-pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, InstallError> {
+fn integration() -> ManagedMcp {
+    ManagedMcp {
+        agent: Agent::DeepSeek,
+        config: config_path(),
+        guidance: home().join("AGENTS.md"),
+        start: GUIDANCE_START,
+        end: GUIDANCE_END,
+        dedicated: false,
+    }
+}
+
+pub(super) fn install(
+    plan: &mut FileUpdatePlan,
+    options: &AgentOptions,
+) -> Result<AgentInstallResult, InstallError> {
     let timeout = options
         .timeout_seconds
         .checked_mul(1000)
@@ -44,35 +58,35 @@ pub(super) fn install(options: &AgentOptions) -> Result<AgentInstallResult, Inst
         }
     }
     let settings = render_config(&config, options.token_env.as_deref());
-    let guidance = guidance_block("mcp__zvec_grep__", false, "");
-    update(Some(&settings), Some(&guidance), options.force)?;
+    let files = integration();
+    update(plan, &files, Some(&settings), options.force)?;
     Ok(AgentInstallResult {
-        config_path: Some(config_path()),
-        config_note: None,
+        config_path: Some(files.config),
+        ..AgentInstallResult::default()
     })
 }
 
-pub(super) fn uninstall() -> Result<(), InstallError> {
-    update(None, None, false)
+pub(super) fn uninstall(plan: &mut FileUpdatePlan) -> Result<(), InstallError> {
+    update(plan, &integration(), None, false)
 }
 
-fn update(settings: Option<&str>, guidance: Option<&str>, force: bool) -> Result<(), InstallError> {
-    let path = config_path();
-    let source = read_if_exists(&path)?;
+fn update(
+    plan: &mut FileUpdatePlan,
+    files: &ManagedMcp,
+    settings: Option<&str>,
+    force: bool,
+) -> Result<(), InstallError> {
+    let guidance = settings.map(|_| guidance_block("mcp__zvec_grep__", false, ""));
+    files.plan_guidance(plan, guidance.as_deref())?;
+    let path = &files.config;
+    let source = plan.read(path, Kind::Config)?;
     let next = Patch::parse(&source)
         .and_then(|document| document.edit(settings, force))
         .map_err(|error| InstallError::Message(format!("{}: {error}", path.display())))?;
-    update_with_guidance(
-        &home().join("AGENTS.md"),
-        (GUIDANCE_START, GUIDANCE_END),
-        guidance,
-        || {
-            if source != next {
-                atomic_write(&path, &next)?;
-            }
-            Ok(())
-        },
-    )
+    if source != next {
+        plan.write(path, Kind::Config, next)?;
+    }
+    Ok(())
 }
 
 fn render_config(config: &Value, token_env: Option<&str>) -> String {
@@ -468,4 +482,46 @@ fn dedicated(row: &Value) -> bool {
         && row["insert"]
             .as_array()
             .is_some_and(|entries| entries.len() == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn concurrent_saves_prevent_publishing_either_profile_file() {
+        let settings = r#"{"serverName":"zvec_grep","transport":"stdio","command":"zg"}"#;
+        let dir = tempfile::tempdir().expect("temporary profile");
+        let files = ManagedMcp {
+            config: dir.path().join("cordis.patch.yml"),
+            guidance: dir.path().join("AGENTS.md"),
+            ..integration()
+        };
+        fs::write(&files.guidance, "User notes\n").expect("guidance");
+        let mut plan = FileUpdatePlan::default();
+        update(&mut plan, &files, Some(settings), false).expect("plan install");
+        assert_eq!(
+            fs::read(&files.guidance).expect("unpublished"),
+            b"User notes\n"
+        );
+        fs::write(&files.guidance, "New notes\n").expect("editor save");
+        let error = plan.commit().expect_err("guidance changed");
+        assert!(error.to_string().contains("AGENTS.md"));
+        assert_eq!(fs::read(&files.guidance).expect("saved"), b"New notes\n");
+        assert!(!files.config.exists());
+
+        let mut plan = FileUpdatePlan::default();
+        update(&mut plan, &files, Some(settings), false).expect("retry install");
+        plan.commit().expect("install");
+        let installed = fs::read(&files.guidance).expect("installed guidance");
+        let mut plan = FileUpdatePlan::default();
+        update(&mut plan, &files, None, false).expect("plan uninstall");
+        fs::write(&files.config, "[] # saved\n").expect("editor save");
+        let error = plan.commit().expect_err("config changed");
+        assert!(error.to_string().contains("cordis.patch.yml"));
+        assert_eq!(fs::read(&files.config).expect("user save"), b"[] # saved\n");
+        assert_eq!(fs::read(&files.guidance).expect("unchanged"), installed);
+    }
 }

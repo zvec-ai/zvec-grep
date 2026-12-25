@@ -135,6 +135,29 @@ impl<'a> LockWait<'a> {
         }
     }
 
+    /// A consent check must wait for queued writers without creating a
+    /// workspace, recovering its WAL or holding a lock during the prompt.
+    pub(crate) async fn wait_for_writers(
+        &self,
+        layout: &WorkspaceLayout,
+    ) -> Result<(), EngineError> {
+        self.check_cancelled()?;
+        reject_symlink(layout.locks_dir())?;
+        for (path, mode) in [
+            (layout.write_intent_lock_path(), LockMode::Exclusive),
+            (layout.workspace_lock_path(), LockMode::Shared),
+        ] {
+            if crate::utils::file_exists(path)? {
+                let file = File::open(path).map_err(|error| {
+                    EngineError::from_io("open query authorization lock", &error)
+                })?;
+                self.acquire_file(&file, layout.storage_dir(), mode, "query authorization")
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn acquire(
         &self,
         source_root: &Path,

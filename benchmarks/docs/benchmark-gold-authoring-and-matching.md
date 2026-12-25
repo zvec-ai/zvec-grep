@@ -18,7 +18,7 @@ Gold must preserve all known relevant targets from the declared annotation sourc
 
 - Check retrieved results against the specified source version.
 - File matches require the full repository-relative path.
-- Match each Gold source span by full containment in one returned Entity's `content` in the same file. Partial overlap is a miss.
+- Require one returned Entity in the same file to cover the entire Gold span. Use inclusive lines for code and verified UTF-8 byte ranges for passages. Partial overlap is a miss.
 - One result may cover several Gold targets. Count each target once, at the rank where it first becomes fully covered.
 - Preserve alternative evidence groups from the source dataset. Cover every span in any one group to hit the target; other alternatives do not add credit.
 - `preview` affects display and information density, not Entity matches or Recall.

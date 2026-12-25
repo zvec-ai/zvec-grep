@@ -111,7 +111,7 @@ jobs:
         run: |
           rustup show active-toolchain
           npm run release:verify
-          version="$(cargo metadata --locked --no-deps --format-version 1 | node -e 'let s=""; process.stdin.on("data", d => s+=d).on("end", () => console.log(JSON.parse(s).packages.find(p => p.name === "zg").version))')"
+          version="$(node --input-type=module -e 'import { cargoPackageVersion } from "./scripts/npm-package-core.mjs"; console.log(cargoPackageVersion())')"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if [[ "$PUBLISH" == "true" ]]; then
             if [[ "$RELEASE_REF" != "refs/heads/main" && "$RELEASE_REF" != refs/tags/* ]]; then

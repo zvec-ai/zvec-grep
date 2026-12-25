@@ -188,7 +188,7 @@ test("Entity ranges only cover Gold in the same repository-relative file", () =>
   );
 });
 
-test("single-line Gold at an Entity boundary stays unknown without source columns", () => {
+test("code matches single-line Gold at either inclusive boundary without source columns", () => {
   const single = { ...a, start_line: 11, end_line: 11 };
   for (const [start, end] of [
     [11, 11],
@@ -204,11 +204,9 @@ test("single-line Gold at an Entity boundary stays unknown without source column
       ],
       pair([single]),
     ).entity;
-    assert.equal(score.hit_at_1, null);
-    assert.equal(score.recall_at_10, null);
-    assert.deepEqual(score.unknown_ranks, [
-      { rank: 1, target_ids: [single.id] },
-    ]);
+    assert.equal(score.hit_at_1, 1);
+    assert.equal(score.recall_at_10, 1);
+    assert.deepEqual(score.unknown_ranks, []);
   }
   const enclosing = {
     ...item(single),

@@ -5,7 +5,10 @@
 
 use std::{collections::HashSet, panic::AssertUnwindSafe, path::Path, time::Duration};
 
-use futures_util::FutureExt;
+use futures_util::{
+    FutureExt,
+    stream::{self, StreamExt},
+};
 
 use super::{
     ArtifactHttpClient, ArtifactSource, ArtifactSourceKind, Manifest,
@@ -22,6 +25,7 @@ use crate::models::{
 };
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(10);
+const LIVE_SOURCE_CONCURRENCY: usize = 4;
 
 #[tokio::test]
 #[ignore = "requires Hugging Face/CDN access; downloads all local model artifacts"]
@@ -87,28 +91,33 @@ async fn download_all_local_models_from(kind: ArtifactSourceKind) {
         })
     );
     let mut failures = Vec::new();
-    for (model, download) in models {
-        if !supports_source(download, kind) {
-            continue;
-        }
-        if selected_model
-            .as_ref()
-            .is_some_and(|selected| selected != model)
-        {
-            continue;
-        }
-        // Isolate failures, including panics, so every catalog entry is attempted.
-        let result = AssertUnwindSafe(tokio::time::timeout(
-            DOWNLOAD_TIMEOUT,
-            download_local_model_from(model, download, kind),
-        ))
-        .catch_unwind()
-        .await;
-        let result = match result {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("download and verification exceeded 10 minutes".to_owned()),
-            Err(_) => Err("live download check panicked".to_owned()),
-        };
+    let mut checks = stream::iter(
+        models
+            .into_iter()
+            .filter(move |(model, download)| {
+                supports_source(download, kind)
+                    && selected_model
+                        .as_ref()
+                        .is_none_or(|selected| selected == model)
+            })
+            .map(|(model, download)| async move {
+                // Isolate failures, including panics, so every catalog entry is attempted.
+                let result = AssertUnwindSafe(tokio::time::timeout(
+                    DOWNLOAD_TIMEOUT,
+                    download_local_model_from(model, download, kind),
+                ))
+                .catch_unwind()
+                .await;
+                let result = match result {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => Err("download and verification exceeded 10 minutes".to_owned()),
+                    Err(_) => Err("live download check panicked".to_owned()),
+                };
+                (model, download, result)
+            }),
+    )
+    .buffer_unordered(LIVE_SOURCE_CONCURRENCY);
+    while let Some((model, download, result)) = checks.next().await {
         let mut record = serde_json::json!({
             "model": model,
             "source": kind.label(),

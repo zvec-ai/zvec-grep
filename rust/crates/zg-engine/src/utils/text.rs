@@ -1,7 +1,18 @@
+use std::borrow::Cow;
+
 use crate::{
     EngineError, EngineResult,
     domain::{Range, TextRange},
 };
+
+/// Keep terms on either side of a NUL separate without changing source offsets.
+pub(crate) fn replace_nul_with_space(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', " "))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
 
 pub(crate) fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
@@ -139,6 +150,15 @@ pub(crate) fn map_text_range(local: TextRange, origin: TextRange) -> EngineResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nul_replacement_only_allocates_for_affected_text() {
+        assert_eq!(replace_nul_with_space("before\0after"), "before after");
+        assert!(matches!(
+            replace_nul_with_space(r"before\0after"),
+            Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn normal_text_operations() {

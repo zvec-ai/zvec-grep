@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { goldPaths } from "../core/gold-stage-capture.mjs";
-import { entityMatch, evidenceCompletionRank } from "./entities.mjs";
+import {
+  entityMatch,
+  evidenceCompletionRank,
+  validLineRange,
+} from "./entities.mjs";
 
 const LIMIT = 10;
 
@@ -34,6 +38,12 @@ export const GOLD_STAGES = [
 
 function location(path, range, sourceOffset) {
   const text = range?.text;
+  // Check the original endpoints before arithmetic can coerce a malformed line.
+  if (text)
+    assert.ok(
+      validLineRange(text.start?.line, text.end?.line),
+      "invalid stage source range",
+    );
   return {
     path,
     range: text

@@ -29,7 +29,7 @@ pub(super) fn open(path: &std::path::Path) -> IndexStore {
         fts: crate::domain::FtsConfig::default(),
         storage_path: path.to_owned(),
         graph_enabled: true,
-        embeddings: vec![
+        indexes: vec![crate::domain::ContentIndex::text(
             EmbeddingModelInfo::new(
                 ModelInfo::new(
                     "fixture".to_owned(),
@@ -44,7 +44,7 @@ pub(super) fn open(path: &std::path::Path) -> IndexStore {
                 None,
             )
             .expect("valid embedding metadata"),
-        ],
+        )],
     })
     .expect("open storage")
 }

@@ -46,9 +46,9 @@ import { snapshotIndex } from "../engines/zg/snapshot.mjs";
 import {
   PILOT_FILE_RECALL_METRICS,
   PILOT_PREVIEW,
-  PILOT_QA_SCORING,
   PILOT_PROTOCOL,
   PILOT_SUITES_BY_ID,
+  pilotUsesBytes,
 } from "./config.mjs";
 import {
   loadPilot,
@@ -328,7 +328,7 @@ export function markdownPilotReport(report) {
         `- \`${String(failure.task_id).replaceAll("`", "")}\`: ${String(failure.reason).replaceAll(/\r?\n/g, " ")}`,
       );
   }
-  lines.push(...goldStagesMarkdown(report.gold_stages));
+  lines.push(...goldStagesMarkdown(report.gold_stages, report.qa_scoring));
   return `${lines.join("\n")}\n`;
 }
 
@@ -356,7 +356,8 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
   await mkdir(evidence, { recursive: true });
   const root = resolve(group.root);
   const goldSources = await verifyPilotGoldSources(pilot.gold, group);
-  if (options.goldStages) {
+  const useBytes = pilotUsesBytes(pilot.name);
+  if (options.goldStages && useBytes) {
     const offsets = indexedSourceOffsets(goldSources);
     if (Object.keys(offsets).length)
       report.gold_stage_source_offsets[group.id] = offsets;
@@ -411,6 +412,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
     );
     await run(candidate.cli, ["--server", "off"], { cwd: root, env });
     const ftsArgs = await benchmarkFtsArguments(candidate.cli, {
+      ftsLang: pilot.config.ftsLang,
       cwd: root,
       env,
     });
@@ -529,13 +531,15 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
             const parsed = parseVisibleResponse(response);
             validateSearchRoute(parsed.items, mode);
             parsedItems = rankedLocations(parsed.items);
-            for (const [index, item] of parsedItems.entries()) {
-              const file = goldSources.get(item.path);
-              if (!file) continue;
-              const location = locateFullEntity(parsed.items[index], file);
-              if (location) item.source_bytes = location;
-              else
-                item.range_unverified_reason = "full_entity_range_unverified";
+            if (useBytes) {
+              for (const [index, item] of parsedItems.entries()) {
+                const file = goldSources.get(item.path);
+                if (!file) continue;
+                const location = locateFullEntity(parsed.items[index], file);
+                if (location) item.source_bytes = location;
+                else
+                  item.range_unverified_reason = "full_entity_range_unverified";
+              }
             }
             if (repetition === REPETITIONS) {
               row.file = scoreFileRetrieval(parsed.items, task.targets);
@@ -595,6 +599,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
           row.qa_quality_mean = summarizePilotEntity(
             row.calls,
             pilot.gold.tasks[task.id],
+            pilot.name,
           );
         }
       }
@@ -683,7 +688,7 @@ export async function main(args = process.argv.slice(2)) {
     preview: PILOT_PREVIEW,
     quality_aggregation: "mean_of_five",
     qa_gold: pilot.gold.identity,
-    qa_scoring: PILOT_QA_SCORING,
+    qa_scoring: pilot.config.qaScoring,
     suite: pilot.lock.suite,
     label: pilot.config.report.title,
     model: pilot.model,
@@ -800,13 +805,17 @@ export async function main(args = process.argv.slice(2)) {
             mode: row.mode,
             repetition,
             qualification: "diagnostic",
-            useBytes: true,
+            useBytes: pilotUsesBytes(pilot.name),
             sourceOffsets: report.gold_stage_source_offsets[row.corpus_id],
           }),
         );
       }
     }
-    report.gold_stages = await writeGoldStages(output, calls);
+    report.gold_stages = await writeGoldStages(
+      output,
+      calls,
+      report.qa_scoring,
+    );
   }
   await writeReport(output, report, pilot);
   console.log(`Report: ${join(output, "report.md")}`);

@@ -13,8 +13,9 @@ export const suiteDirectory = resolve(
 
 // Scoring changes do not change the frozen Gold or the retrieval requests.
 export const QA_SCORING = Object.freeze({
-  version: 2,
+  version: 3,
   entity_match: "contains",
+  range: "source_lines",
 });
 
 export async function loadSuite({

@@ -362,7 +362,7 @@ export function markdownCiSummary(result) {
       result.rows.map((row) => [row.label, row.qa_retrieval]),
       result.rows[0]?.expected_questions,
     ),
-    ...goldStagesMarkdown(result.gold_stages),
+    ...goldStagesMarkdown(result.gold_stages, result.qa_scoring),
   );
   if (result.tasks?.length) {
     lines.push(

@@ -13,6 +13,7 @@ use crate::domain::{FileFormat, GraphEdgeKind};
 use crate::utils::collapse_whitespace;
 
 use super::super::csharp_preprocessor;
+use super::kotlin;
 use super::vocabulary::{
     CALLEE_FIELDS, COMMON_CALL_TYPES, HeritageVocabulary, heritage_vocabulary_for,
     import_vocabulary_for,
@@ -523,7 +524,9 @@ pub(crate) fn scan_call_edges(
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
-    if !context.is_collecting() {
+    // Ruby calls store the method separately. The generic fallback would
+    // report the receiver of queue.push(job) as a call to queue.
+    if !context.is_collecting() || format == FileFormat::Ruby {
         return;
     }
     visit_for_calls(entity_node, owner_index, source, format, context, boundary);
@@ -546,7 +549,12 @@ fn visit_for_calls(
     // A call node still descends below: `outer(inner())` and `factory().run()`
     // reach their inner calls only through its subtree, and the declaration
     // walk never comes back for them.
-    if format == FileFormat::CSharp && node.kind() == "invocation_expression" {
+    if format == FileFormat::Kotlin {
+        if node.kind() == "annotation" {
+            return;
+        }
+        kotlin::call(node, owner_index, source, context);
+    } else if format == FileFormat::CSharp && node.kind() == "invocation_expression" {
         if let Some((ref_name, receiver_name)) = csharp_invocation_callee(node, source)
             && let Some(callee) = callee_text_of(node, source)
         {
@@ -812,6 +820,10 @@ pub(crate) fn scan_binding_declarations(
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
     if !context.is_collecting() {
+        return;
+    }
+    if format == FileFormat::Kotlin {
+        kotlin::bindings(entity_node, owner_index, source, context, boundary);
         return;
     }
     if format == FileFormat::CSharp {
@@ -4136,6 +4148,9 @@ fn strip_trailing_semicolons(value: &str) -> &str {
 
 /// Extracts the module path from an import node via grammar fields or text.
 pub(crate) fn module_path_of(node: Node<'_>, source: &[u8], format: FileFormat) -> Option<String> {
+    if format == FileFormat::Kotlin {
+        return kotlin::import(node, source);
+    }
     if matches!(format, FileFormat::TypeScript | FileFormat::JavaScript)
         && let Some(clause) = named_children(node)
             .into_iter()
@@ -4479,6 +4494,10 @@ pub(crate) fn collect_inheritance_edges(
     context: &mut WalkContext,
 ) {
     if !context.is_collecting() {
+        return;
+    }
+    if format == FileFormat::Kotlin {
+        kotlin::heritage(entity_node, owner_index, source, context);
         return;
     }
     let Some(vocabulary) = heritage_vocabulary_for(format) else {

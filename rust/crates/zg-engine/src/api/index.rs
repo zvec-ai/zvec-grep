@@ -63,8 +63,19 @@ pub mod options {
         pub changes: Vec<WorkspaceChange>,
         #[serde(default)]
         pub scan: ScanRulesUpdate,
-        /// The single model used to embed text content in this workspace.
+        /// Default model for all supported collections without an override.
         pub embedding: Option<EmbeddingModelSpec>,
+        /// Override for documents and code. `default` restores inheritance.
+        /// Omitting a collection setting preserves the saved choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub text_embedding: Option<String>,
+        /// Override for images. `default` restores inheritance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub image_embedding: Option<String>,
+        /// Omission keeps the saved policy, or uses Auto for a new workspace.
+        /// Disabling image indexing clears the saved image model override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub image_indexing: Option<ImageIndexing>,
         /// Caller-resolved default. An explicit or saved model takes precedence,
         /// but first builds can reuse the workspace analysis after model selection.
         /// Daemon clients must check setup capabilities before sending this
@@ -81,6 +92,12 @@ pub mod options {
         /// Maximum time to wait for workspace admission, in milliseconds (default: 30 seconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub lock_timeout_ms: Option<u64>,
+        /// Restrict remote requests to services configured by the operator. Set by MCP.
+        #[serde(skip)]
+        pub configured_endpoints_only: bool,
+        /// Pin an explicit key to the destination resolved before waiting for a writer.
+        #[serde(skip)]
+        pub expected_key_destination: Option<(String, String)>,
         /// Allows remote embedding for this operation without persisting a grant.
         #[serde(default)]
         pub allow_remote: bool,
@@ -88,6 +105,9 @@ pub mod options {
         /// Separate from the explicit blanket `allow_remote` option.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub authorized_remote: Vec<crate::authorization::IndexAuthorization>,
+        /// For explicit storage, save interactive approval only once the index is discoverable.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub save_workspace_grant: bool,
         /// Encrypts and saves a remote API key in the workspace for subsequent operations.
         #[serde(default)]
         pub api_key: Option<String>,
@@ -129,7 +149,7 @@ pub mod options {
         super::FtsConfigUpdate::deserialize(deserializer).map(Some)
     }
 
-    pub use crate::domain::{ContentKind, FileFormat, GlobRule, ScanRules};
+    pub use crate::domain::{ContentKind, FileFormat, GlobRule, ImageIndexing, ScanRules};
 
     /// Changes to filesystem scanning. `null` clears an optional limit.
     #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -845,8 +865,7 @@ pub mod result {
         pub entities_created: usize,
         pub duration_micros: u64,
         pub timings: Vec<TimingEntry>,
-        /// Bounded samples of paths whose content holds no indexable text,
-        /// covering both scan-time rejects and preparation-time decode failures.
+        /// Bounded samples of files skipped during scanning or source preparation.
         pub skipped: Vec<SkippedFile>,
         /// Full skip counts, independent of the bounded diagnostic samples.
         #[serde(default)]
@@ -869,6 +888,8 @@ pub mod result {
         Unsupported,
         /// The bytes hold binary content rather than text.
         Binary,
+        PdfPasswordRequired,
+        PdfUnsupportedSecurityHandler,
     }
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

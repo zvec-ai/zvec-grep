@@ -9,6 +9,7 @@ import { MAX_NPM_TARBALL_BYTES } from "../npm/meta/plugins.cjs";
 
 export { MAX_NPM_TARBALL_BYTES };
 
+const cargoCliPackage = "zg-cli";
 const scriptPath = fileURLToPath(import.meta.url);
 export const workspaceDir = resolve(dirname(scriptPath), "..");
 export const npmManifestPath = join(workspaceDir, "npm", "platforms.json");
@@ -182,7 +183,7 @@ export async function buildNative(entry, { cpuOnly = false, runCommand = run } =
     if (!cpuOnly && defaultReleaseVariant(entry) === "cuda") {
       console.log("CUDA toolkit not found; building CPU-only native artifacts");
     }
-    runCommand("cargo", ["build", "--locked", "--release", "--package", "zg"], { env });
+    runCommand("cargo", ["build", "--locked", "--release", "--package", cargoCliPackage], { env });
   }
   const build = {
     target: entry.target,
@@ -247,9 +248,9 @@ export function cargoPackageVersion() {
     { capture: true },
   );
   const metadata = JSON.parse(stdout);
-  const zgPackage = metadata.packages.find((entry) => entry.name === "zg");
+  const zgPackage = metadata.packages.find((entry) => entry.name === cargoCliPackage);
   if (!zgPackage) {
-    throw new Error("cargo metadata did not contain the zg package");
+    throw new Error(`cargo metadata did not contain the ${cargoCliPackage} package`);
   }
   return zgPackage.version;
 }

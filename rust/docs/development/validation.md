@@ -12,7 +12,7 @@ changed; the workflows own the full platform and hardware matrices.
 | Collected standalone archives | `node scripts/standalone-smoke.mjs --directory dist/standalone` on the matching platform; first [prepare or download the candidate](releasing.md). |
 | npm packaging or installation | `node --test scripts/npm-*.test.mjs npm/meta/install.test.cjs` |
 | ONNX runtime deployment | `python3 scripts/test-prepare-onnxruntime.py` and `python3 scripts/test-check-glibc.py` |
-| PDF extraction or source mapping | `cargo test --locked -p zg-engine --lib pdf` and `cargo test --locked -p zg --test pdf_direct` |
+| PDF extraction or source mapping | `cargo test --locked -p zg-engine --lib pdf` and `cargo test --locked -p zg-cli --test pdf_direct` |
 | PDFium packaging | `python3 scripts/test-prepare-pdfium.py`; use `python3 scripts/pdf-package-smoke.py --help` for the packaged PDF index/query checks. |
 | Documentation only | Check local links, heading anchors, command examples and `git diff --check`. |
 

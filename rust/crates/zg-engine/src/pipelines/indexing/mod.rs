@@ -6,6 +6,7 @@ use crate::{
 };
 
 pub(crate) mod embedding_policy;
+mod fts;
 mod graph_assembly;
 pub(crate) mod graph_resolver;
 mod input_budget;

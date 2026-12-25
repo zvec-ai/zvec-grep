@@ -1,21 +1,45 @@
 //! Reconciliation proofs belong to the revision and recovery epoch a job observed.
 
-use std::{collections::HashMap, path::Path, sync::atomic::Ordering};
+use std::{collections::HashMap, path::Path, sync::Arc, sync::atomic::Ordering};
 
 use futures::FutureExt;
 use uuid::Uuid;
+use zg_engine::api::context::result::ContextWorkspaceIndex;
 
 use super::{
-    ContextResult, IndexOptions, RuntimeActivity, ScanRulesUpdate, WorkspaceRuntime,
+    ContextResult, IndexOptions, RuntimeActivity, ScanRules, WatcherHandle, WorkspaceRuntime,
     WorkspaceWatch, lock,
 };
 use crate::job_scheduler::{
     IndexJobCompletion, IndexJobScheduler, JobReason, JobState, SchedulerError,
-    SubmitIndexJobResult,
+    SubmitIndexJobResult, has_selection_update,
 };
+
+/// The native watcher filters paths using both scan rules and image coverage.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct WatchSelection {
+    pub(super) scan: Arc<ScanRules>,
+    pub(super) images_enabled: bool,
+}
+
+impl WatchSelection {
+    pub(super) fn from_read(index: &ContextWorkspaceIndex) -> Option<Self> {
+        Some(Self {
+            scan: index.scan.clone()?,
+            images_enabled: index.images_enabled,
+        })
+    }
+
+    fn matches(&self, watch: &WorkspaceWatch) -> bool {
+        self.images_enabled == watch.images_enabled && *self.scan == watch.scan
+    }
+}
 
 pub(super) struct Freshness {
     pub(super) watch: Option<WorkspaceWatch>,
+    // Registration consumes earlier observations and checks new ones at installation.
+    pub(super) pending_scan: Option<WatchSelection>,
+    pub(super) background_scan_repair: bool,
     required_epoch: u64,
     reconciled_epoch: u64,
     jobs: HashMap<Uuid, Proof>,
@@ -48,12 +72,13 @@ impl<'a> SearchFreshness<'a> {
         };
         let state = lock(&runtime.freshness);
         let mut after = runtime.search_freshness_snapshot(&state);
-        if !state
-            .watch
+        if !reply
+            .workspace_index
             .as_ref()
-            .zip(reply.workspace_index.as_ref())
-            .is_some_and(|(watch, index)| {
-                watch.session.registration_intact() && index.scan.as_deref() == Some(&watch.scan)
+            .and_then(WatchSelection::from_read)
+            .zip(state.watch.as_ref())
+            .is_some_and(|(selection, watch)| {
+                watch.session.registration_intact() && selection.matches(watch)
             })
         {
             after.reconciliation = None;
@@ -104,6 +129,8 @@ impl Default for Freshness {
     fn default() -> Self {
         Self {
             watch: None,
+            pending_scan: None,
+            background_scan_repair: false,
             required_epoch: 1,
             reconciled_epoch: 0,
             jobs: HashMap::new(),
@@ -115,6 +142,66 @@ impl Default for Freshness {
 }
 
 impl WorkspaceRuntime {
+    pub(super) fn begin_watch_registration(
+        &self,
+        current: Option<&WatcherHandle>,
+        configured_job: Option<Uuid>,
+    ) -> bool {
+        let mut state = lock(&self.freshness);
+        if let Some(handle) = current
+            && !handle.task.is_finished()
+            && state.watch.is_some()
+            && state.pending_scan.is_none()
+            && (configured_job.is_none() || handle.configured_job == configured_job)
+        {
+            return false;
+        }
+        // Registration rereads the manifest. Only observations from this point
+        // forward can race that read, even when they repeat the same rules.
+        state.pending_scan = None;
+        // The old session still delivers events, but cannot prove freshness.
+        state.watch = None;
+        state.required_epoch += 1;
+        self.invalidate_status();
+        true
+    }
+
+    pub(super) fn install_watch(&self, watch: WorkspaceWatch, previous: Option<&WatcherHandle>) {
+        let mut state = lock(&self.freshness);
+        if let Some(previous) = previous {
+            previous.cancellation.cancel();
+        }
+        // A later refresh can observe another direct write while registration is in flight.
+        if state
+            .pending_scan
+            .as_ref()
+            .is_some_and(|pending| pending.matches(&watch))
+        {
+            state.pending_scan = None;
+        }
+        state.watch = Some(watch);
+        self.watcher_active.store(true, Ordering::Release);
+    }
+
+    pub(super) fn watcher_stopped(&self, state: &mut Freshness) {
+        state.watch = None;
+        self.watcher_active.store(false, Ordering::Release);
+        state.required_epoch += 1;
+        self.invalidate_status();
+    }
+
+    pub(super) fn observe_scan_for_refresh(&self, selection: WatchSelection) {
+        let mut state = lock(&self.freshness);
+        // Once a gap has been observed, even a switch back needs reconciliation.
+        if state.pending_scan.is_some()
+            || !state.watch.as_ref().is_some_and(|watch| {
+                watch.session.registration_intact() && selection.matches(watch)
+            })
+        {
+            state.pending_scan = Some(selection);
+        }
+    }
+
     pub(super) fn observe_file_changes(&self, revision: u64) {
         lock(&self.freshness).observe_change(revision);
     }
@@ -172,7 +259,8 @@ impl WorkspaceRuntime {
     }
 
     fn reconciled_epoch(&self, state: &Freshness) -> Option<u64> {
-        (self.watcher_active.load(Ordering::Acquire)
+        (state.watch.is_some()
+            && state.pending_scan.is_none()
             && state.jobs.is_empty()
             && state.reconciled_epoch == state.required_epoch
             && self.indexed_revision.load(Ordering::Acquire)
@@ -189,8 +277,7 @@ impl WorkspaceRuntime {
         let mut state = lock(&self.freshness);
         let full = options.changes.is_empty()
             || options.changes.contains(&super::IndexChange::Rescan)
-            || options.reset_paths
-            || options.scan != ScanRulesUpdate::default();
+            || has_selection_update(&options);
         let revision = self.dirty_revision.load(Ordering::Acquire);
         let full_epoch = (reason == JobReason::Watch && full).then_some(state.required_epoch);
         let submitted = match scheduler.submit(self.canonical_root.clone(), options, reason) {

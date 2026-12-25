@@ -447,7 +447,7 @@ test("malformed successful CLI output is a harness failure, never an ordinary ze
     dep = dependencies(f, () => "not the public detail protocol\n");
   await assert.rejects(
     () => executePageRun(f.options, dep.injected),
-    /header|context/i,
+    /unexplained empty/i,
   );
   const report = await json(join(f.output, "report.json"));
   assert.equal(report.status, "harness_failure");

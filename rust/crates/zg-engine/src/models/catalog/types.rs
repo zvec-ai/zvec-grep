@@ -2,7 +2,7 @@ use crate::domain::{
     ContentKind,
     model::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo},
 };
-use crate::models::artifacts::ArtifactDownloadConfig;
+use crate::models::artifacts::{ArtifactConfig, ArtifactDownloadConfig};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EmbeddingCatalogEntry {
@@ -24,7 +24,9 @@ impl EmbeddingCatalogEntry {
                 entry.dimension,
                 entry.metric,
                 entry.context_size,
-                None,
+                entry
+                    .projector
+                    .map(|_| crate::utils::image::MAX_IMAGE_BYTES),
             ),
             Self::Qwen(entry) => (
                 entry.provider,
@@ -64,7 +66,7 @@ impl EmbeddingCatalogEntry {
             ),
         };
         let mut kinds = vec![ContentKind::Text, ContentKind::Code];
-        if matches!(self, Self::Qwen(entry) if entry.kind == "multimodal") {
+        if image_limit.is_some() {
             kinds.push(ContentKind::Image);
         }
         let model = ModelInfo::new(provider, name, kinds, batch_size).expect("valid catalog model");
@@ -148,7 +150,14 @@ pub(crate) struct BekkoConfig {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LlamaProjector {
+    pub(crate) artifact: ArtifactConfig,
+    pub(crate) cache_file: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LlamaCppConfig {
+    pub(crate) projector: Option<&'static LlamaProjector>,
     pub(crate) reference: &'static str,
     pub(crate) provider: &'static str,
     pub(crate) model: &'static str,

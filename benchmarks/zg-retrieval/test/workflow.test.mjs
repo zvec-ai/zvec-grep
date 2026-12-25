@@ -687,9 +687,14 @@ test("the selected source is built from rust/ and exact-commit package caching b
   assert.match(rustAction, /ref: \$\{\{ inputs\.candidate_ref \}\}/);
   assert.match(rustAction, /path: candidate/);
   assert.match(rustAction, /working-directory: candidate\/rust/);
-  // PR-scoped Cargo caches are never restored by other PRs, so only the
-  // commit-bound package is cached.
-  assert.doesNotMatch(rustAction, /candidate\/rust\/target\//);
+  // PRs restore main's compiled release dependencies read-only and never write
+  // PR-scoped Cargo caches that other PRs cannot reuse.
+  assert.match(rustAction, /save_cargo_cache:\n[\s\S]*?default: "false"/);
+  assert.match(
+    rustAction,
+    /save-if: \$\{\{ inputs\.save_cargo_cache == 'true' \}\}/,
+  );
+  assert.doesNotMatch(job, /save_cargo_cache/);
   assert.match(
     rustAction,
     /\$\{\{ inputs\.cache_namespace \}\}-package-v1-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ steps\.source\.outputs\.commit \}\}/,

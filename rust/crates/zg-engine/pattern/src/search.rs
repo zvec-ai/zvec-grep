@@ -1,0 +1,204 @@
+//! Typed pattern search. No CLI state, index, process logger or stdin probes.
+
+use std::{
+    fs::File,
+    io,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use anyhow::{Context, Result, ensure};
+use ripgrep::{
+    Input, Plan, Reporter, SearchOptions, SearchResult,
+    grep::{
+        matcher::Matcher,
+        searcher::{Searcher, sinks::Bytes},
+    },
+    ignore::{DirEntry, WalkState},
+};
+
+use crate::{
+    revision::Snapshot,
+    selection::{StorageExclusions, resolve_match_path, within_size_limit, workspace_filter},
+};
+
+/// A typed search with rg's matching and file selection options.
+pub struct PatternQuery {
+    /// Alternative patterns, as with repeated `-e`.
+    pub patterns: Vec<String>,
+    pub options: SearchOptions,
+}
+
+impl PatternQuery {
+    /// Start with a regular expression and skip binary inputs by default.
+    pub fn new(pattern: impl Into<String>) -> Self {
+        let mut options = SearchOptions::default();
+        options.search.ban_nul = true;
+        Self {
+            patterns: vec![pattern.into()],
+            options,
+        }
+    }
+}
+
+/// One matching line or multiline span. Preserve non-UTF-8 content and paths.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchHit {
+    /// Relative to the search root for files underneath it.
+    pub path: PathBuf,
+    /// One-based line number at the start of the match.
+    pub line_number: u64,
+    /// Matching bytes without the trailing LF.
+    pub content: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
+struct Lines(Vec<SearchHit>);
+
+impl Reporter for Lines {
+    fn report<M: Matcher>(
+        &mut self,
+        path: &Path,
+        matcher: &M,
+        searcher: &mut Searcher,
+        input: Input<'_>,
+    ) -> io::Result<SearchResult> {
+        input.search(
+            searcher,
+            matcher,
+            Bytes(|line_number, bytes| {
+                self.0.push(SearchHit {
+                    path: path.to_owned(),
+                    line_number,
+                    content: bytes.strip_suffix(b"\n").unwrap_or(bytes).to_vec(),
+                });
+                Ok(true)
+            }),
+        )?;
+        Ok(SearchResult::from_match(!self.0.is_empty()))
+    }
+}
+
+/// Search local files or a Git revision without changing the working directory.
+/// The options use paths relative to `root`. Multiple patterns are alternatives.
+///
+/// # Errors
+/// Returns invalid query, traversal, repository or file read errors.
+pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>> {
+    let PatternQuery {
+        patterns,
+        mut options,
+    } = query;
+    ensure!(
+        !patterns.is_empty() || !options.pattern_files.is_empty(),
+        "a search pattern is required"
+    );
+    let root = std::path::absolute(root)?;
+    let paths = std::mem::take(&mut options.paths);
+    options.paths = paths
+        .iter()
+        .map(|path| resolve_match_path(&root, path))
+        .collect();
+    let mut plan = Plan::compile(&root, &patterns, options)?;
+    let max_filesize = plan.selection().max_filesize;
+    if plan.revision().is_none() && (!plan.matches_possible() || max_filesize == Some(0)) {
+        return Ok(Vec::new());
+    }
+    let worker = plan.worker(Lines::default())?;
+    if plan.revision().is_some() {
+        let mut matches = Vec::new();
+        if let Some(snapshot) = Snapshot::open(&root, &plan, &paths, &|| false)? {
+            snapshot.scan(
+                false,
+                worker,
+                |worker, path, data| -> Result<_> {
+                    worker.search_bytes(path, data)?;
+                    let lines = &mut worker.printer().0;
+                    Ok((!lines.is_empty()).then(|| std::mem::take(lines)))
+                },
+                |mut lines| {
+                    matches.append(&mut lines);
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+        }
+        return Ok(matches);
+    }
+    plan.filter_entry(workspace_filter(
+        &root,
+        &paths,
+        StorageExclusions::load(&root)?,
+    ));
+    let mut matches = collect_files(
+        &plan,
+        None,
+        worker,
+        |worker, entry, hits| -> Result<()> {
+            if entry.file_type().is_some_and(|kind| kind.is_file())
+                && within_size_limit(entry, max_filesize)?
+            {
+                let path = entry.path();
+                let mut file =
+                    File::open(path).with_context(|| format!("opening {}", path.display()))?;
+                let label = match path.strip_prefix(&root) {
+                    Ok(name) if name.as_os_str().is_empty() => {
+                        root.file_name().map_or(path, Path::new)
+                    }
+                    Ok(name) => name,
+                    Err(_) => path,
+                };
+                worker.search_reader(label, &mut file)?;
+                hits.append(&mut worker.printer().0);
+            }
+            Ok(())
+        },
+        anyhow::Error::msg,
+    )?;
+    matches.sort_by(|a, b| (&a.path, a.line_number).cmp(&(&b.path, b.line_number)));
+    Ok(matches)
+}
+
+/// Use rg's per-thread workers for both structured result collectors.
+/// Only matching files and errors acquire the shared output lock.
+///
+/// # Errors
+/// Stops the walk on the first error from the visitor or the filesystem.
+pub fn collect_files<W: Clone + Send, T: Clone + Send, E: Send>(
+    plan: &Plan,
+    selected: Option<&[PathBuf]>,
+    worker: W,
+    visit: impl Fn(&mut W, &DirEntry, &mut Vec<T>) -> Result<(), E> + Sync,
+    walk_error: impl Fn(String) -> E + Sync,
+) -> Result<Vec<T>, E> {
+    let collected = Mutex::new(Ok(Vec::new()));
+    plan.visit(
+        selected,
+        &mut (worker, Vec::new()),
+        |(worker, hits), entry| {
+            let result = match entry {
+                Ok(entry) => visit(worker, &entry, hits),
+                Err(error) => Err(walk_error(format!("failed to traverse workspace: {error}"))),
+            };
+            if result.is_ok() && hits.is_empty() {
+                return WalkState::Continue;
+            }
+            let mut all = collected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Ok(items) = &mut *all else {
+                return WalkState::Quit;
+            };
+            if let Err(error) = result {
+                *all = Err(error);
+                return WalkState::Quit;
+            }
+            items.append(hits);
+            WalkState::Continue
+        },
+    )
+    .map_err(|error| walk_error(format!("{error:#}")))?;
+    collected
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

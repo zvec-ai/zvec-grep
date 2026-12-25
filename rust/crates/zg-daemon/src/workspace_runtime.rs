@@ -21,9 +21,10 @@ use zg_engine::{
     EngineError, ErrorSite, WorkspaceWatch, ZvecGrep,
     api::{
         context::{ContextOptions, ContextResult, options::RefreshPolicy},
+        definitions::{DefinitionOptions, DefinitionResult},
         index::{
             IndexOptions, IndexResult,
-            options::{ScanRulesUpdate, WorkspaceChange as IndexChange},
+            options::{ScanRules, WorkspaceChange as IndexChange},
         },
         info::{DropResult, InfoOptions, InfoResult, result::IndexStatusSnapshot},
         relationships::{Direction, RelationshipOptions, RelationshipResult},
@@ -35,7 +36,7 @@ use zg_host_native::{
 
 use crate::job_scheduler::{
     IndexExecutor, IndexJobScheduler, IndexJobSnapshot, JobReason, JobState, SchedulerConfig,
-    SchedulerError, SchedulerSnapshot,
+    SchedulerError, SchedulerSnapshot, has_selection_update,
 };
 mod lifecycle;
 use lifecycle::{RuntimeActivity, RuntimeLifecycle};
@@ -45,7 +46,7 @@ use zg_transport_mcp::{
 };
 
 mod freshness;
-use freshness::{Freshness, SearchFreshness};
+use freshness::{Freshness, SearchFreshness, WatchSelection};
 
 #[derive(Clone)]
 pub(crate) struct WorkspaceRuntimeManager {
@@ -66,8 +67,8 @@ struct RuntimeManagerInner {
 struct WorkspaceRuntime {
     lifecycle: Mutex<RuntimeLifecycle>,
     canonical_root: PathBuf,
-    index_template: Mutex<IndexOptions>,
-    pending_watcher_configuration: Mutex<Option<(uuid::Uuid, IndexOptions)>>,
+    index_dir: PathBuf,
+    pending_watcher_configuration: Mutex<Option<uuid::Uuid>>,
     index_status: Mutex<CachedIndexStatus>,
     status_inspection: tokio::sync::Mutex<()>,
     watcher: tokio::sync::Mutex<Option<WatcherHandle>>,
@@ -137,9 +138,29 @@ impl CachedIndexStatus {
 }
 
 impl WorkspaceRuntime {
+    // Saved workspace settings are authoritative for watch jobs. Starting from
+    // defaults keeps one-operation consent and configuration patches out of them.
+    fn watch_options(&self) -> IndexOptions {
+        IndexOptions {
+            root: Some(self.canonical_root.clone()),
+            expected_index_dir: Some(self.index_dir.clone()),
+            // Watchers run unattended and can be activated by an MCP request after
+            // a status check has already created the workspace runtime.
+            configured_endpoints_only: true,
+            ..IndexOptions::default()
+        }
+    }
+
     fn invalidate_status(&self) {
         lock(&self.index_status).invalidate();
     }
+}
+
+enum RefreshMode {
+    Wait,
+    Background,
+    // The detached worker waits for admission but can use the caller's consent only once.
+    BackgroundRepair,
 }
 
 struct WatcherHandle {
@@ -151,16 +172,31 @@ struct WatcherHandle {
 }
 
 impl WatcherHandle {
-    async fn wait_for_pending_batches(&self) -> Result<(), EngineError> {
-        let (sender, receiver) = oneshot::channel();
-        self.barrier
-            .send(sender)
-            .await
-            .map_err(|_| EngineError::resource_closed("workspace watcher has stopped"))?;
-        receiver
-            .await
-            .map_err(|_| EngineError::resource_closed("workspace watcher barrier was interrupted"))
+    async fn close(self) -> Result<(), WorkspaceRuntimeError> {
+        self.cancellation.cancel();
+        let close_result = self.session.close().await;
+        let join_result = self.task.await;
+        close_result?;
+        join_result.map_err(|error| {
+            WorkspaceRuntimeError::Watcher(HostError::internal(format!(
+                "workspace watcher orchestration failed: {error}"
+            )))
+        })?;
+        Ok(())
     }
+}
+
+async fn wait_for_pending_batches(
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+) -> Result<(), EngineError> {
+    let (sender, receiver) = oneshot::channel();
+    barrier
+        .send(sender)
+        .await
+        .map_err(|_| EngineError::resource_closed("workspace watcher has stopped"))?;
+    receiver
+        .await
+        .map_err(|_| EngineError::resource_closed("workspace watcher barrier was interrupted"))
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +305,18 @@ impl RuntimeWatcherFactory for EngineWatcherFactory {
     }
 }
 
+/// Use the same effective refresh policy for consent and execution.
+pub(crate) fn normalize_query_refresh(request: &mut ContextOptions) -> RefreshPolicy {
+    let policy = request.refresh.unwrap_or(if request.auto_update {
+        RefreshPolicy::Background
+    } else {
+        RefreshPolicy::Off
+    });
+    request.auto_update = false;
+    request.refresh = Some(policy);
+    policy
+}
+
 impl WorkspaceRuntimeManager {
     #[cfg(test)]
     pub(crate) fn native(engine: Arc<ZvecGrep>) -> Self {
@@ -345,12 +393,12 @@ impl WorkspaceRuntimeManager {
             // A submitted background job outlives the request that created it.
             options.signal = None;
         }
-        zg_engine::workspace_location::prepare_index(&mut options)?;
+        options = zg_engine::workspace_location::prepare_index_request(options).await?;
         let canonical_root = canonical_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
-        let runtime = self.runtime(canonical_root, &options)?;
-        let reconfigure = options.reset_paths || options.scan != ScanRulesUpdate::default();
-        let template = index_template(&options);
+        let runtime =
+            self.runtime_with_storage(canonical_root, options.expected_index_dir.as_deref(), None)?;
+        let reconfigure = has_selection_update(&options);
         runtime.require_reconciliation();
         let target_revision = runtime.dirty_revision.load(Ordering::Acquire);
         let submitted =
@@ -358,7 +406,6 @@ impl WorkspaceRuntimeManager {
         {
             let manager = self.clone();
             let job_id = submitted.job.id;
-            let template = template.clone();
             let activity = runtime.continuation();
             tokio::spawn(async move {
                 let Ok(completed) = manager.inner.scheduler.wait(job_id).await else {
@@ -372,7 +419,6 @@ impl WorkspaceRuntimeManager {
                             Arc::clone(&activity),
                             completed.job.id,
                             target_revision,
-                            template,
                             reconfigure,
                         )
                         .await;
@@ -399,7 +445,6 @@ impl WorkspaceRuntimeManager {
                     Arc::clone(&runtime),
                     completed.job.id,
                     target_revision,
-                    template,
                     reconfigure,
                 )
                 .await
@@ -431,22 +476,69 @@ impl WorkspaceRuntimeManager {
     }
 
     /// Returns whether refresh work was scheduled or is already in flight.
-    #[allow(clippy::too_many_lines)] // Keep admission, draining, and completion in one sequence.
-    async fn refresh_index(
+    async fn refresh_index_for_scan(
         &self,
         mut options: IndexOptions,
         wait: bool,
+        scan: Option<WatchSelection>,
     ) -> Result<bool, EngineError> {
         let root = canonical_root(options.root.as_deref())
             .map_err(WorkspaceRuntimeError::into_engine_error)?;
-        let runtime = self.runtime(root.clone(), &options)?;
-        options.expected_index_dir = lock(&runtime.index_template).expected_index_dir.clone();
+        let runtime =
+            self.runtime_with_storage(root, options.expected_index_dir.as_deref(), None)?;
+        options.expected_index_dir = Some(runtime.index_dir.clone());
         zg_engine::workspace_location::prepare_index(&mut options)?;
-        let reporter = options.on_progress.take();
+        if let Some(scan) = scan {
+            runtime.observe_scan_for_refresh(scan);
+        }
         if !wait {
             // A submitted background job outlives the request that created it.
             options.signal = None;
+            options.on_progress = None;
+            let mut state = lock(&runtime.freshness);
+            if state.background_scan_repair {
+                return Ok(true);
+            }
+            if state.pending_scan.is_some() && runtime.watcher_active.load(Ordering::Acquire) {
+                state.background_scan_repair = true;
+                drop(state);
+                let manager = self.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let result = manager
+                            .refresh_runtime(&runtime, &mut options, RefreshMode::BackgroundRepair)
+                            .await;
+                        let mut state = lock(&runtime.freshness);
+                        if let Err(error) = result {
+                            warn!(%error, root = %runtime.canonical_root.display(), "background watcher repair failed");
+                        } else if state.pending_scan.is_some() {
+                            continue;
+                        }
+                        state.background_scan_repair = false;
+                        break;
+                    }
+                });
+                return Ok(true);
+            }
         }
+        let mode = if wait {
+            RefreshMode::Wait
+        } else {
+            RefreshMode::Background
+        };
+        Box::pin(self.refresh_runtime(&runtime, &mut options, mode)).await
+    }
+
+    // Keep admission, draining, and completion in one sequence.
+    async fn refresh_runtime(
+        &self,
+        runtime: &RuntimeActivity,
+        options: &mut IndexOptions,
+        mode: RefreshMode,
+    ) -> Result<bool, EngineError> {
+        let root = &runtime.canonical_root;
+        let wait = !matches!(mode, RefreshMode::Background);
+        let reporter = options.on_progress.take();
         let mut scheduled = false;
         loop {
             let refresh = if wait {
@@ -458,17 +550,17 @@ impl WorkspaceRuntimeManager {
                 refresh
             };
             if !wait
-                && let Some(job) = self.job_for_root(&root)
+                && let Some(job) = self.job_for_root(root)
                 && matches!(job.state, JobState::Queued | JobState::Running)
             {
                 return Ok(true);
             }
-            self.ensure_watching(Arc::clone(&runtime))
+            self.ensure_watching(Arc::clone(runtime))
                 .await
                 .map_err(WorkspaceRuntimeError::into_engine_error)?;
-            self.flush_watcher(&runtime).await?;
+            self.flush_watcher(runtime).await?;
             if !wait
-                && let Some(job) = self.job_for_root(&root)
+                && let Some(job) = self.job_for_root(root)
                 && matches!(job.state, JobState::Queued | JobState::Running)
             {
                 return Ok(true);
@@ -476,7 +568,7 @@ impl WorkspaceRuntimeManager {
             // Apply proofs ourselves as well: completion callbacks can be scheduled
             // after scheduler waiters, and must not cause a duplicate reconciliation.
             if !runtime.settle_completed_jobs(&self.inner.scheduler)
-                || self.inner.scheduler.has_active_root(&root)
+                || self.inner.scheduler.has_active_root(root)
             {
                 if !wait {
                     return Ok(true);
@@ -486,7 +578,7 @@ impl WorkspaceRuntimeManager {
                 drop(refresh);
                 self.inner
                     .scheduler
-                    .wait_for_root_idle_with_progress(&root, reporter.clone())
+                    .wait_for_root_idle_with_progress(root, reporter.clone())
                     .await;
                 runtime
                     .settle_jobs(&self.inner.scheduler, reporter.clone())
@@ -503,6 +595,10 @@ impl WorkspaceRuntimeManager {
             let submitted = runtime
                 .submit_tracked(&self.inner.scheduler, options.clone(), JobReason::Watch)
                 .map_err(|error| WorkspaceRuntimeError::from(error).into_engine_error())?;
+            if matches!(mode, RefreshMode::BackgroundRepair) {
+                // Later recovery epochs belong to the watcher, even across worker retries.
+                *options = runtime.watch_options();
+            }
             scheduled = true;
             {
                 let manager = self.clone();
@@ -558,7 +654,7 @@ impl WorkspaceRuntimeManager {
             .flush_pending()
             .await
             .map_err(map_host_error)?;
-        handle.wait_for_pending_batches().await
+        wait_for_pending_batches(&handle.barrier).await
     }
 
     /// Explicit inspection always reads disk. The runtime keeps the observation for cheap
@@ -585,14 +681,8 @@ impl WorkspaceRuntimeManager {
                 include_counts: false,
             })
             .await?;
-        let runtime = self.runtime_with_storage(
-            metadata.root.clone(),
-            &IndexOptions {
-                root: Some(metadata.root.clone()),
-                ..IndexOptions::default()
-            },
-            Some(metadata.home.as_path()),
-        )?;
+        let runtime =
+            self.runtime_with_storage(metadata.root.clone(), None, Some(&metadata.home))?;
         let _inspection = runtime.status_inspection.lock().await;
         let epoch = lock(&runtime.index_status).invalidate();
         let observed_job = self
@@ -705,18 +795,14 @@ impl WorkspaceRuntimeManager {
         }
     }
 
-    fn runtime(
-        &self,
-        canonical_root: PathBuf,
-        options: &IndexOptions,
-    ) -> Result<RuntimeActivity, EngineError> {
-        self.runtime_with_storage(canonical_root, options, None)
+    fn runtime(&self, canonical_root: PathBuf) -> Result<RuntimeActivity, EngineError> {
+        self.runtime_with_storage(canonical_root, None, None)
     }
 
     fn runtime_with_storage(
         &self,
         canonical_root: PathBuf,
-        options: &IndexOptions,
+        expected_index_dir: Option<&Path>,
         inspected_storage: Option<&Path>,
     ) -> Result<RuntimeActivity, EngineError> {
         let mut runtimes = lock(&self.inner.runtimes);
@@ -725,16 +811,13 @@ impl WorkspaceRuntimeManager {
                 "workspace runtimes have been closed",
             ));
         }
-        let mut storage = match (options.expected_index_dir.as_deref(), inspected_storage) {
+        let mut storage = match (expected_index_dir, inspected_storage) {
             (Some(target), _) | (None, Some(target)) => target.to_path_buf(),
             (None, None) => zg_engine::workspace_location::resolve(&canonical_root)?,
         };
         if let Some(old) = runtimes.get(&canonical_root) {
-            let previous = lock(&old.index_template).expected_index_dir.clone();
-            if previous
-                .as_ref()
-                .is_some_and(|previous| previous != &storage)
-                && options.expected_index_dir.is_none()
+            if old.index_dir != storage
+                && expected_index_dir.is_none()
                 && inspected_storage.is_some()
             {
                 match zg_engine::workspace_location::resolve(&canonical_root) {
@@ -748,13 +831,10 @@ impl WorkspaceRuntimeManager {
                     }
                 }
             }
-            if previous
-                .as_ref()
-                .is_some_and(|previous| previous != &storage)
-            {
+            if old.index_dir != storage {
                 // An in-flight initial external build has not published its config.json
                 // mapping yet, so status callers without an explicit target see default storage.
-                let pending_unregistered = options.expected_index_dir.is_none()
+                let pending_unregistered = expected_index_dir.is_none()
                     && self.inner.scheduler.has_active_root(&canonical_root)
                     && !zg_engine::workspace_location::is_registered(&canonical_root)?;
                 if !pending_unregistered {
@@ -774,12 +854,10 @@ impl WorkspaceRuntimeManager {
             }
         }
         let runtime = runtimes.entry(canonical_root.clone()).or_insert_with(|| {
-            let mut template = index_template(options);
-            template.expected_index_dir = Some(storage);
             Arc::new(WorkspaceRuntime {
                 lifecycle: Mutex::new(RuntimeLifecycle::default()),
                 canonical_root,
-                index_template: Mutex::new(template),
+                index_dir: storage,
                 pending_watcher_configuration: Mutex::new(None),
                 index_status: Mutex::new(CachedIndexStatus::default()),
                 status_inspection: tokio::sync::Mutex::new(()),
@@ -818,18 +896,27 @@ impl WorkspaceRuntimeManager {
             .iter()
             .filter(|(candidate, runtime)| {
                 root.starts_with(candidate)
-                    && lock(&runtime.index_template)
-                        .expected_index_dir
-                        .as_ref()
-                        .is_none_or(|expected| {
-                            zg_engine::workspace_location::resolve(candidate)
-                                .as_ref()
-                                .ok()
-                                == Some(expected)
-                        })
+                    && zg_engine::workspace_location::resolve(candidate)
+                        .is_ok_and(|current| current == runtime.index_dir)
             })
             .max_by_key(|(candidate, _)| candidate.components().count())
             .and_then(|(_, runtime)| RuntimeActivity::begin(runtime, true)))
+    }
+
+    async fn wait_for_search_jobs(&self, request: &ContextOptions) -> Result<(), EngineError> {
+        let requested_root = canonical_root(request.root.as_deref())
+            .map_err(WorkspaceRuntimeError::into_engine_error)?;
+        let root = lock(&self.inner.runtimes)
+            .keys()
+            .filter(|root| requested_root.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .cloned()
+            .unwrap_or(requested_root);
+        self.inner
+            .scheduler
+            .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
+            .await;
+        Ok(())
     }
 
     pub(crate) async fn search_with_watcher(
@@ -848,19 +935,14 @@ impl WorkspaceRuntimeManager {
             });
         }
         let activity = self.existing_activity(request.root.as_deref())?;
-        let policy = request.refresh.unwrap_or(if request.auto_update {
-            RefreshPolicy::Background
-        } else {
-            RefreshPolicy::Off
-        });
-        request.auto_update = false;
-        request.refresh = Some(policy);
+        let policy = normalize_query_refresh(&mut request);
         let options = IndexOptions {
             root: request.root.clone(),
             on_progress: request.on_progress.clone(),
             signal: request.signal.clone(),
+            configured_endpoints_only: request.configured_endpoints_only,
             allow_remote: request.allow_remote,
-            authorized_remote: request.authorized_remote.clone(),
+            authorized_remote: request.refresh_authorizations().to_vec(),
             embedding_concurrency: request.embedding_concurrency,
             lock_timeout_ms: request.lock_timeout_ms,
             runtime_device: request.device,
@@ -877,7 +959,11 @@ impl WorkspaceRuntimeManager {
             reply.background_refresh = Some(if policy == RefreshPolicy::Off {
                 "off".to_owned()
             } else {
-                match self.refresh_index(options, false).await {
+                let scan = reply
+                    .workspace_index
+                    .as_ref()
+                    .and_then(WatchSelection::from_read);
+                match self.refresh_index_for_scan(options, false, scan).await {
                     Ok(true) => "scheduled".to_owned(),
                     Ok(false) => "idle".to_owned(),
                     Err(error) => {
@@ -890,20 +976,11 @@ impl WorkspaceRuntimeManager {
             let after = SearchFreshness::after_read(result_activity.as_ref(), &reply);
             return Ok(self.finalize_search_reply(reply, before, after));
         }
-        let requested_root = canonical_root(request.root.as_deref())
-            .map_err(WorkspaceRuntimeError::into_engine_error)?;
-        let root = lock(&self.inner.runtimes)
-            .keys()
-            .filter(|root| requested_root.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .cloned()
-            .unwrap_or(requested_root);
-        let refresh_activity = wait_for_search_refresh(&request, async {
-            let info = wait_for_search_admission(&request, async {
-                self.inner
-                    .scheduler
-                    .wait_for_root_idle_with_progress(&root, request.on_progress.clone())
-                    .await;
+        let prepared = request.prepare_for_refresh().await?;
+        let request = prepared.options();
+        let refresh_activity = wait_for_search_refresh(request, async {
+            let info = wait_for_search_admission(request, async {
+                self.wait_for_search_jobs(request).await?;
                 // Metadata admission also waits on writers outside this daemon.
                 engine
                     .info(InfoOptions {
@@ -921,17 +998,22 @@ impl WorkspaceRuntimeManager {
                 // Preserve the engine's missing-index error without silently creating one.
                 return Ok(None);
             }
-            let activity = self.runtime(info.root.clone(), &options)?;
+            prepared.validate_refresh_targets(&info)?;
+            let activity = self.runtime(info.root.clone())?;
             let mut options = options;
             options.root = Some(info.root);
-            self.refresh_index(options, true).await?;
+            let scan = info.workspace_index.map(|index| WatchSelection {
+                scan: Arc::new(index.scan),
+                images_enabled: index.image_embedding.is_some(),
+            });
+            self.refresh_index_for_scan(options, true, scan).await?;
             Ok(Some(activity))
         })
         .await?;
         // Resident Wait reconciles delivered watcher events. OS notifications
         // still in flight belong to a later refresh, not a second disk scan.
         let before = SearchFreshness::capture(refresh_activity.as_ref());
-        let mut reply = engine.context_after_refresh(request).await?;
+        let mut reply = engine.prepared_context_after_refresh(prepared).await?;
         let after = SearchFreshness::after_read(refresh_activity.as_ref(), &reply);
         reply.background_refresh = Some("idle".to_owned());
         Ok(self.finalize_search_reply(reply, before, after))
@@ -967,7 +1049,6 @@ impl WorkspaceRuntimeManager {
         runtime: Arc<WorkspaceRuntime>,
         job_id: uuid::Uuid,
         revision: u64,
-        template: IndexOptions,
         reconfigure: bool,
     ) -> Result<(), WorkspaceRuntimeError> {
         let Some(_activity) = RuntimeActivity::begin(&runtime, false) else {
@@ -976,13 +1057,9 @@ impl WorkspaceRuntimeManager {
         runtime
             .indexed_revision
             .fetch_max(revision, Ordering::AcqRel);
-        let result = if reconfigure {
-            self.configure_watcher(Arc::clone(&runtime), Some((job_id, template)))
-                .await
-        } else {
-            *lock(&runtime.index_template) = template;
-            self.ensure_watching(Arc::clone(&runtime)).await
-        };
+        let result = self
+            .configure_watcher(Arc::clone(&runtime), reconfigure.then_some(job_id))
+            .await;
         if result.is_err() {
             // A successor may already hold the workspace write lock. Keep the old
             // session alive and retry the pending policy after the writer drains.
@@ -1013,7 +1090,7 @@ impl WorkspaceRuntimeManager {
     async fn configure_watcher(
         &self,
         runtime: Arc<WorkspaceRuntime>,
-        completed: Option<(uuid::Uuid, IndexOptions)>,
+        completed: Option<uuid::Uuid>,
     ) -> Result<(), WorkspaceRuntimeError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Ok(());
@@ -1028,16 +1105,11 @@ impl WorkspaceRuntimeManager {
         if let Some(completed) = completed {
             *lock(&runtime.pending_watcher_configuration) = Some(completed);
         }
-        let pending = lock(&runtime.pending_watcher_configuration).clone();
-        let configured_job = pending.as_ref().map(|(id, _)| *id);
-        if let Some(handle) = watcher.as_ref()
-            && !handle.task.is_finished()
-            && (configured_job.is_none() || handle.configured_job == configured_job)
-        {
+        let configured_job = *lock(&runtime.pending_watcher_configuration);
+        if !runtime.begin_watch_registration(watcher.as_ref(), configured_job) {
             lock(&runtime.pending_watcher_configuration).take();
             return Ok(());
         }
-        runtime.require_reconciliation();
         let cancellation = self.inner.shutdown.child_token();
         let watch = self
             .inner
@@ -1055,38 +1127,43 @@ impl WorkspaceRuntimeManager {
             session.close().await?;
             return Ok(());
         }
+        let (barrier, barriers) = mpsc::channel(1);
+        let weak_runtime = Arc::downgrade(&runtime);
+        let mut batches = Box::pin(watch_loop(
+            Arc::downgrade(&self.inner),
+            weak_runtime.clone(),
+            Arc::clone(&session),
+            cancellation.clone(),
+            barriers,
+        ));
         // Prepare the new policy before retiring the current session. A failed
         // initialization leaves the previous watcher running.
-        if let Some(previous) = watcher.take() {
-            previous.cancellation.cancel();
-            if let Err(error) = previous.session.close().await {
-                warn!(%error, "previous watcher close failed during replacement");
+        let replacing = runtime.watcher_active.load(Ordering::Acquire);
+        if replacing
+            && let Err(error) =
+                initialize_replacement(session.as_ref(), &barrier, &mut batches).await
+        {
+            cancellation.cancel();
+            drop(batches);
+            if let Err(close_error) = session.close().await {
+                warn!(%close_error, "replacement watcher close failed");
             }
-            if let Err(error) = previous.task.await {
-                warn!(%error, "previous watcher task failed during replacement");
-            }
+            return Err(error);
         }
-        if let Some((_, template)) = pending {
-            *lock(&runtime.index_template) = template;
-            lock(&runtime.pending_watcher_configuration).take();
-        }
-        lock(&runtime.freshness).watch = Some(watch);
-        runtime.watcher_active.store(true, Ordering::Release);
-        let weak_inner = Arc::downgrade(&self.inner);
-        let weak_runtime = Arc::downgrade(&runtime);
-        let task_session = Arc::clone(&session);
+        lock(&runtime.pending_watcher_configuration).take();
+        runtime.install_watch(watch, watcher.as_ref());
         let task_cancellation = cancellation.clone();
-        let (barrier, barriers) = mpsc::channel(1);
         let task = tokio::spawn(async move {
-            watch_loop(
-                weak_inner,
-                weak_runtime,
-                task_session,
-                task_cancellation,
-                barriers,
-            )
-            .await;
+            batches.await;
+            if let Some(runtime) = weak_runtime.upgrade() {
+                // A retiring loop must not invalidate the successor's proof.
+                let mut state = lock(&runtime.freshness);
+                if !task_cancellation.is_cancelled() {
+                    runtime.watcher_stopped(&mut state);
+                }
+            }
         });
+        let previous = watcher.take();
         let handle = watcher.insert(WatcherHandle {
             configured_job,
             barrier,
@@ -1094,10 +1171,19 @@ impl WorkspaceRuntimeManager {
             session,
             task,
         });
-        // Cover the interval between indexing and installing a watcher, including
-        // first activation. A barrier ensures the daemon has queued the reconciliation.
-        handle.session.flush().await?;
-        handle.wait_for_pending_batches().await?;
+        if let Some(previous) = previous
+            && let Err(error) = previous.close().await
+        {
+            warn!(%error, "previous watcher close failed during replacement");
+        }
+        // On first activation the native session is the only source of background
+        // recovery. Keep its retry loop running even if the first flush fails.
+        if !replacing
+            && let Err(error) = reconcile_watcher(handle.session.as_ref(), &handle.barrier).await
+        {
+            lock(&runtime.freshness).watch = None;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1110,21 +1196,12 @@ impl WorkspaceRuntimeManager {
     }
 
     async fn close_watcher(runtime: &WorkspaceRuntime) -> Result<(), WorkspaceRuntimeError> {
-        let handle = runtime.watcher.lock().await.take();
-        let Some(handle) = handle else {
+        let mut watcher = runtime.watcher.lock().await;
+        let Some(handle) = watcher.take() else {
             return Ok(());
         };
-        handle.cancellation.cancel();
-        let close_result = handle.session.close().await;
-        let join_result = handle.task.await;
-        runtime.watcher_active.store(false, Ordering::Release);
-        close_result?;
-        join_result.map_err(|error| {
-            WorkspaceRuntimeError::Watcher(HostError::internal(format!(
-                "workspace watcher orchestration failed: {error}"
-            )))
-        })?;
-        Ok(())
+        runtime.watcher_stopped(&mut lock(&runtime.freshness));
+        handle.close().await
     }
 }
 
@@ -1133,6 +1210,25 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
     fn supports_background_indexing(&self) -> bool {
         true
     }
+
+    async fn query_authorizations(
+        &self,
+        mut request: ContextOptions,
+    ) -> Result<Vec<zg_engine::authorization::QueryAuthorization>, EngineError> {
+        if !request.rg && normalize_query_refresh(&mut request) == RefreshPolicy::Wait {
+            let start = tokio::time::Instant::now();
+            wait_for_search_refresh(
+                &request,
+                wait_for_search_admission(&request, self.wait_for_search_jobs(&request)),
+            )
+            .await?;
+            // The scheduler and writers in other processes share one admission budget.
+            let remaining = search_admission_timeout(&request).saturating_sub(start.elapsed());
+            request.lock_timeout_ms = Some(remaining.as_millis().try_into().unwrap_or(u64::MAX));
+        }
+        zg_engine::authorization::preflight_query(request).await
+    }
+
     async fn submit_index(
         &self,
         options: IndexOptions,
@@ -1160,6 +1256,18 @@ impl IndexOperationProvider for WorkspaceRuntimeManager {
         options: InfoOptions,
     ) -> Result<InfoResult, EngineError> {
         WorkspaceRuntimeManager::info(self, engine, options).await
+    }
+
+    async fn find_definition(
+        &self,
+        engine: &ZvecGrep,
+        mut request: DefinitionOptions,
+    ) -> Result<DefinitionResult, EngineError> {
+        if request.signal.is_none() {
+            request.signal = Some(self.inner.shutdown.child_token());
+        }
+        let _activity = self.existing_activity(request.root.as_deref())?;
+        engine.find_definition(request).await
     }
 
     async fn relationships(
@@ -1315,13 +1423,16 @@ async fn wait_for_search_refresh<T>(
     }
 }
 
+fn search_admission_timeout(request: &ContextOptions) -> std::time::Duration {
+    std::time::Duration::from_millis(request.lock_timeout_ms.unwrap_or(30_000))
+}
+
 async fn wait_for_search_admission<T>(
     request: &ContextOptions,
     work: impl std::future::Future<Output = Result<T, EngineError>>,
 ) -> Result<T, EngineError> {
-    let timeout = std::time::Duration::from_millis(request.lock_timeout_ms.unwrap_or(30_000));
     let deadline = tokio::time::Instant::now()
-        .checked_add(timeout)
+        .checked_add(search_admission_timeout(request))
         .ok_or_else(|| EngineError::invalid_argument("workspace lock timeout is too large"))?;
     tokio::time::timeout_at(deadline, work)
         .await
@@ -1345,6 +1456,45 @@ impl Drop for RuntimeManagerInner {
     }
 }
 
+async fn reconcile_watcher(
+    session: &dyn WorkspaceWatchSessionPort,
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+) -> Result<(), WorkspaceRuntimeError> {
+    // Cover the interval between indexing and installing a watcher, including
+    // first activation. A barrier ensures the daemon has queued the reconciliation.
+    session.flush().await?;
+    wait_for_pending_batches(barrier).await?;
+    Ok(())
+}
+
+async fn initialize_replacement(
+    session: &dyn WorkspaceWatchSessionPort,
+    barrier: &mpsc::Sender<oneshot::Sender<()>>,
+    batches: impl Future<Output = ()>,
+) -> Result<(), WorkspaceRuntimeError> {
+    let check_registration = || {
+        // Native registration may be retrying after creation or after a gap during flush.
+        if !session.registration_intact() {
+            return Err(HostError::storage_failure(
+                "workspace watcher",
+                "replacement watcher could not register the workspace",
+            )
+            .into());
+        }
+        Ok(())
+    };
+    check_registration()?;
+    // Drain the bounded stream during flush, but keep it scoped to this
+    // request until the replacement is ready to take over.
+    tokio::select! {
+        () = batches => Err(EngineError::resource_closed("workspace watcher stopped during registration").into()),
+        result = reconcile_watcher(session, barrier) => {
+            result?;
+            check_registration()
+        }
+    }
+}
+
 async fn watch_loop(
     weak_inner: Weak<RuntimeManagerInner>,
     weak_runtime: Weak<WorkspaceRuntime>,
@@ -1353,11 +1503,14 @@ async fn watch_loop(
     mut barriers: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
     let control = TaskControl::new(cancellation);
+    let mut initialized = false;
     loop {
         let changes = tokio::select! {
             biased;
+            () = control.cancellation.cancelled() => break,
             batch = session.next_changes(&control) => batch,
             Some(acknowledge) = barriers.recv() => {
+                initialized = true;
                 let _ = acknowledge.send(());
                 continue;
             }
@@ -1398,10 +1551,10 @@ async fn watch_loop(
         }) {
             runtime.observe_file_changes(revision);
         }
-        // One-operation consent must never authorize later watcher jobs.
-        let mut options = lock(&runtime.index_template).clone();
-        options.root = Some(runtime.canonical_root.clone());
-        options.changes = batch.changes.into_iter().map(map_change).collect();
+        let options = IndexOptions {
+            changes: batch.changes.into_iter().map(map_change).collect(),
+            ..runtime.watch_options()
+        };
         if options.changes.contains(&IndexChange::Rescan) {
             runtime.require_reconciliation();
         }
@@ -1417,18 +1570,15 @@ async fn watch_loop(
                 return;
             };
             runtime.complete_job(&completed);
-            if completed.job.state != JobState::Succeeded {
+            // Batches before the first barrier belong to registration itself.
+            // A failed flush can emit a rescan; it must not retry itself in a loop.
+            if completed.job.state != JobState::Succeeded || !initialized {
                 return;
             }
             if let Err(error) = manager.ensure_watching(Arc::clone(&runtime)).await {
                 warn!(%error, "watch successor could not activate pending configuration");
             }
         });
-    }
-    if let Some(runtime) = weak_runtime.upgrade() {
-        runtime.require_reconciliation();
-        runtime.watcher_active.store(false, Ordering::Release);
-        lock(&runtime.freshness).watch = None;
     }
 }
 
@@ -1448,36 +1598,6 @@ fn canonical_root(root: Option<&Path>) -> Result<PathBuf, WorkspaceRuntimeError>
         };
         WorkspaceRuntimeError::Engine(error)
     })
-}
-
-fn index_template(options: &IndexOptions) -> IndexOptions {
-    let mut template = options.clone();
-    // Saved workspace settings are authoritative for subsequent watch jobs.
-    // Configuration patches and one-operation controls must never be replayed.
-    template.index_dir = None;
-    template.signal = None;
-    template.lock_timeout_ms = None;
-    template.on_progress = None;
-    template.allow_remote = false;
-    template.authorized_remote.clear();
-    template.runtime_api_key = None;
-    template.runtime_device = None;
-    template.runtime_model_cache = None;
-    template.model_cache = None;
-    template.api_key = None;
-    template.endpoint = None;
-    template.device = None;
-    template.embedding_concurrency = None;
-    template.rebuild = false;
-    template.reset_paths = false;
-    template.changes.clear();
-    template.scan = ScanRulesUpdate::default();
-    template.graph_indexing = None;
-    template.fts = None;
-    template.auto_code_filter = None;
-    template.embedding = None;
-    template.embedding_default = None;
-    template
 }
 
 fn map_change(change: WorkspaceChange) -> IndexChange {
@@ -1562,7 +1682,7 @@ mod tests {
     use zg_engine::{
         EngineError,
         api::index::{
-            IndexOptions, IndexResult,
+            FtsConfigUpdate, IndexOptions, IndexResult,
             options::{ScanRules, WorkspaceChange as IndexChange},
         },
         api::info::{DropResult, InfoOptions},
@@ -1576,43 +1696,31 @@ mod tests {
 
     use super::WorkspaceRuntimeManager;
 
-    #[test]
-    fn watch_template_does_not_replay_model_configuration() {
-        use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
+    impl WorkspaceRuntimeManager {
+        async fn refresh_index(
+            &self,
+            options: IndexOptions,
+            wait: bool,
+        ) -> Result<bool, EngineError> {
+            self.refresh_index_for_scan(options, wait, None).await
+        }
+    }
 
-        let template = super::index_template(&IndexOptions {
-            auto_code_filter: Some(false),
-            api_key: Some("one-operation-key".into()),
-            endpoint: Some("https://example.test/embeddings".into()),
-            device: Some(Device::Cpu),
-            model_cache: Some("saved-cache".into()),
-            runtime_api_key: Some("temporary-key".into()),
-            runtime_device: Some(Device::Auto),
-            runtime_model_cache: Some("temporary-cache".into()),
-            embedding_default: Some(zg_engine::api::index::embedding::EmbeddingSelection {
-                model: "local/bekko-256-int8".into(),
-                source: zg_engine::api::index::embedding::EmbeddingSelectionSource::Automatic,
-                analysis: None,
-            }),
-            embedding: Some(EmbeddingModelSpec {
-                reference: "local/potion-code-16m-v2".into(),
-                revision: None,
-                cache_dir: Some("local-model-cache".into()),
-                endpoint: None,
-                device: Device::Cpu,
-            }),
-            ..IndexOptions::default()
-        });
-        assert!(template.runtime_api_key.is_none());
-        assert!(template.runtime_device.is_none());
-        assert!(template.runtime_model_cache.is_none());
-        assert!(template.model_cache.is_none());
-        assert!(template.api_key.is_none());
-        assert!(template.endpoint.is_none());
-        assert!(template.embedding.is_none());
-        assert!(template.embedding_default.is_none());
-        assert!(template.auto_code_filter.is_none());
-        assert!(template.device.is_none());
+    async fn deliver(
+        manager: &WorkspaceRuntimeManager,
+        sender: &mpsc::Sender<WorkspaceChangeBatch>,
+        root: &std::path::Path,
+        change: WorkspaceChange,
+    ) {
+        sender
+            .send(WorkspaceChangeBatch {
+                changes: vec![change],
+            })
+            .await
+            .expect("event");
+        let runtime = manager.runtime(root.to_path_buf()).expect("runtime");
+        manager.flush_watcher(&runtime).await.expect("flush");
+        runtime.settle_jobs(&manager.inner.scheduler, None).await;
     }
 
     #[derive(Default)]
@@ -1668,6 +1776,7 @@ mod tests {
             };
             let session = self.watch(&request, control).await?;
             Ok(super::WorkspaceWatch {
+                images_enabled: false,
                 session,
                 scan: ScanRules::default(),
             })
@@ -1877,9 +1986,7 @@ mod tests {
             }),
             SchedulerConfig::default(),
         );
-        let runtime = manager
-            .runtime(root.clone(), &IndexOptions::default())
-            .expect("runtime");
+        let runtime = manager.runtime(root.clone()).expect("runtime");
         let epoch = super::lock(&runtime.index_status).invalidate();
         assert!(super::lock(&runtime.index_status).record(epoch, &inspected_info(), None));
         let submitted = manager
@@ -1981,6 +2088,7 @@ mod tests {
                 &engine,
                 ContextOptions {
                     root: Some(workspace.path().to_path_buf()),
+                    query: Some("orchard".into()),
                     refresh: Some(RefreshPolicy::Wait),
                     lock_timeout_ms: Some(25),
                     ..Default::default()
@@ -2092,6 +2200,7 @@ mod tests {
         let signal = tokio_util::sync::CancellationToken::new();
         let request = ContextOptions {
             root: Some(root.clone()),
+            query: Some("orchard".into()),
             refresh: Some(RefreshPolicy::Wait),
             signal: Some(signal.clone()),
             on_progress: Some(reporter),
@@ -2129,6 +2238,7 @@ mod tests {
                 &ZvecGrep::new(),
                 ContextOptions {
                     root: Some(root.clone()),
+                    query: Some("orchard".into()),
                     refresh: Some(RefreshPolicy::Wait),
                     lock_timeout_ms: Some(10),
                     ..ContextOptions::default()
@@ -2250,9 +2360,7 @@ mod tests {
         assert_eq!(indexed.job.canonical_root, canonical_root);
         assert_eq!(manager.snapshot().active_runtimes, 1);
         assert!(manager.runtime_snapshot(&canonical_root).watcher_active);
-        let runtime = manager
-            .runtime(canonical_root.clone(), &IndexOptions::default())
-            .expect("runtime");
+        let runtime = manager.runtime(canonical_root.clone()).expect("runtime");
         assert_eq!(
             watchers
                 .watches
@@ -2570,24 +2678,89 @@ mod tests {
             assert_eq!(error.code(), EngineError::RESOURCE_CLOSED);
         }
     }
-    #[tokio::test]
-    async fn manual_updates_replace_the_watcher_once_without_replaying_configuration() {
-        use zg_engine::api::index::{FtsConfigUpdate, options::ScanRulesUpdate};
-        let workspace = tempdir().expect("workspace");
-        let root = workspace.path().canonicalize().expect("root");
-        let fts = FtsConfigUpdate::new(Some("standard".into()), None, None).expect("FTS update");
-        let executor = Arc::new(RecordingExecutor::default());
+    fn watcher_fixture(
+        executor: Arc<dyn IndexExecutor>,
+    ) -> (
+        WorkspaceRuntimeManager,
+        Arc<ManualWatcherFactory>,
+        mpsc::Sender<WorkspaceChangeBatch>,
+    ) {
         let (sender, receiver) = mpsc::channel(4);
         let watchers = Arc::new(ManualWatcherFactory {
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
             watches: Mutex::new(Vec::new()),
             closes: Arc::new(AtomicUsize::new(0)),
         });
-        let manager = WorkspaceRuntimeManager::new(
-            executor.clone(),
-            watchers.clone(),
-            SchedulerConfig::default(),
-        );
+        let manager =
+            WorkspaceRuntimeManager::new(executor, watchers.clone(), SchedulerConfig::default());
+        (manager, watchers, sender)
+    }
+
+    fn manual_reconfiguration_options(root: &Path, fts: FtsConfigUpdate) -> IndexOptions {
+        use zg_engine::api::index::{
+            embedding::{EmbeddingSelection, EmbeddingSelectionSource},
+            options::{Device, EmbeddingModelSpec, ImageIndexing, ScanRulesUpdate},
+        };
+
+        IndexOptions {
+            root: Some(root.to_path_buf()),
+            rebuild: true,
+            reset_paths: true,
+            allow_remote: true,
+            save_workspace_grant: true,
+            embedding_concurrency: Some(8),
+            lock_timeout_ms: Some(500),
+            api_key: Some("saved-key".into()),
+            runtime_api_key: Some("one-operation-key".into()),
+            endpoint: Some("https://once.example.test/embedding".into()),
+            device: Some(Device::Cpu),
+            runtime_device: Some(Device::Auto),
+            model_cache: Some("saved-cache".into()),
+            runtime_model_cache: Some("temporary-cache".into()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: "qwen/text-embedding-v4".into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: None,
+                device: Device::Cpu,
+            }),
+            text_embedding: Some("default".into()),
+            image_embedding: Some("local/embeddinggemma-2".into()),
+            image_indexing: Some(ImageIndexing::Enabled),
+            embedding_default: Some(EmbeddingSelection {
+                model: "local/bekko-256-int8".into(),
+                source: EmbeddingSelectionSource::Automatic,
+                analysis: None,
+            }),
+            authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
+                images: false,
+                index_dir: None,
+                root: root.to_path_buf(),
+                workspace_roots: vec![root.to_path_buf()],
+                model: "qwen/text-embedding-v4".into(),
+                endpoint: "https://once.example.test/embedding".into(),
+                endpoint_host: "once.example.test".into(),
+            }],
+            scan: ScanRulesUpdate {
+                globs: Some(vec!["*.rs".into()]),
+                include_hidden: Some(false),
+                max_depth: Some(None),
+                ..ScanRulesUpdate::default()
+            },
+            fts: Some(fts),
+            auto_code_filter: Some(false),
+            graph_indexing: Some(true),
+            ..IndexOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_updates_replace_the_watcher_once_without_replaying_configuration() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let fts = FtsConfigUpdate::new(Some("standard".into()), None, None).expect("FTS update");
+        let executor = Arc::new(RecordingExecutor::default());
+        let (manager, watchers, sender) = watcher_fixture(executor.clone());
         manager
             .submit_index(
                 IndexOptions {
@@ -2599,70 +2772,38 @@ mod tests {
             .await
             .expect("initial index");
         manager
-            .submit_index(
-                IndexOptions {
-                    root: Some(root.clone()),
-                    rebuild: true,
-                    reset_paths: true,
-                    allow_remote: true,
-                    embedding_concurrency: Some(8),
-                    authorized_remote: vec![zg_engine::authorization::IndexAuthorization {
-                        index_dir: None,
-                        root: root.clone(),
-                        workspace_roots: vec![root.clone()],
-                        model: "qwen/text-embedding-v4".into(),
-                        endpoint: "https://once.example.test/embedding".into(),
-                        endpoint_host: "once.example.test".into(),
-                    }],
-                    scan: ScanRulesUpdate {
-                        globs: Some(vec!["*.rs".into()]),
-                        include_hidden: Some(false),
-                        max_depth: Some(None),
-                        ..ScanRulesUpdate::default()
-                    },
-                    fts: Some(fts.clone()),
-                    graph_indexing: Some(true),
-                    ..IndexOptions::default()
-                },
-                true,
-            )
+            .submit_index(manual_reconfiguration_options(&root, fts.clone()), true)
             .await
             .expect("manual reconfiguration");
         assert_eq!(watchers.watches.lock().expect("watches").len(), 2);
         assert_eq!(watchers.closes.load(Ordering::Acquire), 1);
-        sender
-            .send(WorkspaceChangeBatch {
-                changes: vec![WorkspaceChange::Upsert("changed.rs".into())],
-            })
-            .await
-            .expect("watch change");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while executor.calls.lock().expect("calls").len() < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("watch job starts");
-        manager.inner.scheduler.wait_for_root_idle(&root).await;
+        deliver(
+            &manager,
+            &sender,
+            &root,
+            WorkspaceChange::Upsert("changed.rs".into()),
+        )
+        .await;
         {
             let calls = executor.calls.lock().expect("calls");
             assert_eq!(calls[1].embedding_concurrency, Some(8));
             assert_eq!(calls[1].fts.as_ref(), Some(&fts));
+            assert_eq!(calls[1].auto_code_filter, Some(false));
             let watched = &calls[2];
-            assert!(watched.fts.is_none());
-            assert_eq!(watched.embedding_concurrency, None);
-            assert_eq!(watched.scan, ScanRulesUpdate::default());
             assert_eq!(
-                watched.graph_indexing, None,
-                "the graph switch is a saved setting, never a replayed request"
-            );
-            assert!(!watched.rebuild);
-            assert!(!watched.reset_paths);
-            assert!(!watched.allow_remote);
-            assert!(watched.authorized_remote.is_empty());
-            assert_eq!(
-                watched.changes,
-                vec![IndexChange::Upsert("changed.rs".into())]
+                watched,
+                &IndexOptions {
+                    expected_index_dir: Some(root.join(".zvec-grep")),
+                    root: Some(root),
+                    changes: vec![IndexChange::Upsert("changed.rs".into())],
+                    require_existing_index: true,
+                    configured_endpoints_only: true,
+                    // The scheduler attaches progress and cancellation to every job.
+                    on_progress: watched.on_progress.clone(),
+                    signal: watched.signal.clone(),
+                    ..IndexOptions::default()
+                },
+                "watch jobs must not replay manual settings or one-operation consent"
             );
         }
         assert_eq!(
@@ -2698,9 +2839,7 @@ mod tests {
             watchers.clone(),
             SchedulerConfig::default(),
         );
-        let runtime = manager
-            .runtime(root.clone(), &IndexOptions::default())
-            .expect("runtime");
+        let runtime = manager.runtime(root.clone()).expect("runtime");
         manager
             .ensure_watching(Arc::clone(&runtime))
             .await
@@ -2760,31 +2899,17 @@ mod tests {
         .await
         .expect("pending policy is retried after idle");
         assert_eq!(watchers.inner.closes.load(Ordering::Acquire), 1);
-        assert_eq!(
-            super::lock(&runtime.index_template).embedding_concurrency,
-            None
-        );
         assert!(super::lock(&runtime.pending_watcher_configuration).is_none());
         manager.shutdown_all().await.expect("shutdown");
     }
 
     #[tokio::test]
-    async fn failed_manual_update_preserves_the_live_watcher_and_execution_template() {
+    async fn failed_manual_update_leaves_the_existing_watcher_processing_changes() {
         use zg_engine::api::index::options::ScanRulesUpdate;
         let workspace = tempdir().expect("workspace");
         let root = workspace.path().canonicalize().expect("root");
         let executor = Arc::new(RecordingExecutor::default());
-        let (_sender, receiver) = mpsc::channel(4);
-        let watchers = Arc::new(ManualWatcherFactory {
-            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
-            watches: Mutex::new(Vec::new()),
-            closes: Arc::new(AtomicUsize::new(0)),
-        });
-        let manager = WorkspaceRuntimeManager::new(
-            executor.clone(),
-            watchers.clone(),
-            SchedulerConfig::default(),
-        );
+        let (manager, watchers, sender) = watcher_fixture(executor.clone());
         manager
             .submit_index(
                 IndexOptions {
@@ -2815,18 +2940,22 @@ mod tests {
         assert_eq!(failed.job.state, crate::job_scheduler::JobState::Failed);
         assert_eq!(watchers.watches.lock().expect("watches").len(), 1);
         assert_eq!(watchers.closes.load(Ordering::Acquire), 0);
-        let runtime = manager
-            .runtime(root.clone(), &IndexOptions::default())
-            .expect("runtime");
-        assert_eq!(
-            super::lock(&runtime.index_template).embedding_concurrency,
-            None
-        );
         assert!(manager.runtime_snapshot(&root).watcher_active);
+        executor.fail.store(false, Ordering::Release);
+        deliver(
+            &manager,
+            &sender,
+            &root,
+            WorkspaceChange::Upsert("changed.rs".into()),
+        )
+        .await;
         {
             let calls = executor.calls.lock().expect("calls");
             assert_eq!(calls[0].embedding_concurrency, Some(2));
             assert_eq!(calls[1].embedding_concurrency, Some(99));
+            assert_eq!(calls[2].embedding_concurrency, None);
+            assert_eq!(calls[2].scan, ScanRulesUpdate::default());
+            assert_eq!(calls[2].changes, [IndexChange::Upsert("changed.rs".into())]);
         }
         manager.shutdown_all().await.expect("shutdown");
     }
@@ -2915,30 +3044,18 @@ mod tests {
     ) {
         // A stale pre-registration metadata snapshot must reuse the live external runtime.
         let live = manager
-            .runtime(
-                project.to_path_buf(),
-                &IndexOptions {
-                    root: Some(project.to_path_buf()),
-                    expected_index_dir: Some(storage.to_path_buf()),
-                    ..IndexOptions::default()
-                },
-            )
+            .runtime_with_storage(project.to_path_buf(), Some(storage), None)
             .expect("live external runtime");
         let reused = manager
             .runtime_with_storage(
                 project.to_path_buf(),
-                &IndexOptions {
-                    root: Some(project.to_path_buf()),
-                    ..IndexOptions::default()
-                },
+                None,
                 Some(project.join(".zvec-grep").as_path()),
             )
             .expect("stale inspected snapshot rechecks current registration");
         assert!(Arc::ptr_eq(&live, &reused));
         assert_eq!(
-            super::lock(&reused.index_template)
-                .expected_index_dir
-                .as_deref(),
+            reused.watch_options().expected_index_dir.as_deref(),
             Some(storage)
         );
         drop(reused);
@@ -2951,10 +3068,7 @@ mod tests {
         let err = manager
             .runtime_with_storage(
                 project.to_path_buf(),
-                &IndexOptions {
-                    root: Some(project.to_path_buf()),
-                    ..IndexOptions::default()
-                },
+                None,
                 Some(project.join(".zvec-grep").as_path()),
             )
             .err()

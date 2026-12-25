@@ -1,8 +1,9 @@
 //! Symbol-based queries over persisted directed relationships.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use super::native_path;
+pub use super::symbols::{MAX_SYMBOL_CHARS as MAX_RELATIONSHIP_SYMBOL_CHARS, SymbolDefinition};
+use super::{native_path, symbols::validate_symbol};
 
 pub use crate::domain::{Direction, GlobRule, GraphEdgeKind};
 
@@ -12,8 +13,6 @@ use serde::{Deserialize, Serialize};
 pub const MAX_SYMBOL_MATCHES: usize = 10;
 /// Maximum returned edges per matched definition.
 pub const MAX_RELATIONSHIP_EDGES: usize = 50;
-/// Maximum length of a relationship symbol query in characters.
-pub const MAX_RELATIONSHIP_SYMBOL_CHARS: usize = 1024;
 
 /// Reads an existing workspace index without loading models or refreshing it.
 /// Requires a workspace indexed with [`crate::api::index::IndexOptions::graph_indexing`].
@@ -53,18 +52,7 @@ impl RelationshipOptions {
     /// # Errors
     /// Returns an invalid-argument error for an empty/overlong symbol, invalid glob, or out-of-range limit.
     pub fn validate(&self) -> crate::EngineResult<()> {
-        let symbol = self.symbol.trim();
-        if symbol.is_empty() || symbol.chars().count() > MAX_RELATIONSHIP_SYMBOL_CHARS {
-            return Err(crate::EngineError::invalid_argument(format!(
-                "symbol must contain between 1 and {MAX_RELATIONSHIP_SYMBOL_CHARS} characters",
-            )));
-        }
-        if symbol.ends_with("::") {
-            return Err(crate::EngineError::invalid_argument(
-                "expected a symbol name after '::', e.g. 'Foo::bar'",
-            ));
-        }
-        crate::file_selection::GlobMatcher::new(Path::new(""), &self.globs)?;
+        validate_symbol(&self.symbol, &self.globs)?;
         if self.limit == Some(0) {
             return Err(crate::EngineError::invalid_argument(
                 "relationship limit must be positive",
@@ -80,17 +68,6 @@ impl RelationshipOptions {
         }
         Ok(())
     }
-}
-
-/// A definition in workspace-relative source coordinates.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SymbolDefinition {
-    pub name: String,
-    #[serde(with = "native_path")]
-    pub file_path: PathBuf,
-    pub start_line: usize,
-    pub end_line: usize,
 }
 
 /// One resolved edge. `symbol` describes the opposite endpoint when available.

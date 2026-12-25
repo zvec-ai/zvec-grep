@@ -84,6 +84,46 @@ fn check_home_orphaned_index_preserved(home: &Path) {
     fs::remove_dir_all(home.join(".zvec-grep")).expect("cleanup orphaned home dir");
 }
 
+fn check_destination_grant_requires_new_consent(
+    home: &Path,
+    options: &IndexOptions,
+    target: &crate::authorization::IndexAuthorization,
+) {
+    let storage = home.join("old-grant");
+    fs::create_dir(&storage).expect("old storage");
+    fs::write(storage.join("authorization.lock"), b"").expect("authorization lock");
+    let path = storage.join("authorization.json");
+    let old = serde_json::json!([{
+        "version": 1, "username": "location-test-user", "root": target.root,
+        "scope": "workspace", "capability": "embedding",
+        "model": target.model, "endpoint": target.endpoint,
+    }])
+    .to_string();
+    fs::write(&path, &old).expect("old destination grant");
+    assert!(is_storage_directory(&storage));
+    assert!(!reusable_storage(home, &storage).expect("protected storage"));
+    let options = IndexOptions {
+        index_dir: Some(storage.clone()),
+        ..options.clone()
+    };
+    let consent = crate::authorization::index_authorization(&options)
+        .expect("preflight")
+        .expect("previous destination needs new consent");
+    crate::authorization::require_with_targets(
+        &target.root,
+        &target.model,
+        &target.endpoint,
+        false,
+        &[],
+        Some(&storage),
+        false,
+    )
+    .expect_err("old destination cannot authorize requests");
+    assert_eq!(fs::read_to_string(&path).expect("old consent"), old);
+    crate::authorization::grant_index(&consent).expect_err("storage is not registered yet");
+    assert_eq!(fs::read_to_string(&path).expect("unchanged consent"), old);
+}
+
 async fn check_pending_consent(home: &Path) {
     let consent_root = home.join("remote-source");
     fs::create_dir(&consent_root).expect("remote source");
@@ -100,9 +140,17 @@ async fn check_pending_consent(home: &Path) {
         }),
         ..IndexOptions::default()
     };
+    let document = consent_root.join("note.txt");
+    assert!(
+        crate::authorization::index_authorizations(&options)
+            .expect("empty workspace")
+            .is_empty()
+    );
+    fs::write(&document, "pending text").expect("pending document");
     let consent = crate::authorization::index_authorization(&options)
         .expect("preflight")
         .expect("consent required");
+    check_destination_grant_requires_new_consent(home, &options, &consent);
     let unregistered_err = prepare_index(&mut options).expect_err("unregistered consent error");
     let unregistered_help = unregistered_err.help().expect("unregistered consent help");
     assert!(
@@ -111,8 +159,8 @@ async fn check_pending_consent(home: &Path) {
         "{unregistered_help}"
     );
     assert!(!storage.exists());
-    crate::authorization::grant_index(&consent).expect("grant in candidate storage");
-    assert!(storage.join("authorization.json").is_file());
+    options.authorized_remote.push(consent);
+    options.save_workspace_grant = true;
     prepare_index(&mut options).expect("prepare consented location");
     assert!(
         !is_registered(&resolve_directory(Some(&consent_root)).expect("root"))
@@ -120,16 +168,22 @@ async fn check_pending_consent(home: &Path) {
     );
     assert!(
         crate::authorization::index_authorization(&options)
-            .expect("saved grant")
+            .expect("approval for this build")
             .is_none()
     );
+    assert!(!storage.exists());
     assert!(!consent_root.join(".zvec-grep").exists());
+    // Publish the registration without sending data to the example endpoint.
+    fs::remove_file(&document).expect("remove pending document");
     options.runtime_api_key = Some("test-key".into());
     crate::ZvecGrep::new()
         .index(options)
         .await
-        .expect("execute with persisted candidate grant");
+        .expect("execute with approval");
     assert!(storage.join("manifest.json").is_file());
+    assert!(storage.join("authorization.json").is_file());
+    assert!(is_storage_directory(&storage));
+    assert!(!reusable_storage(home, &storage).expect("protected workspace storage"));
     assert!(!consent_root.join(".zvec-grep").exists());
 
     // After registration, revoking consent and re-specifying --index-dir must emit a runnable grant command.
@@ -139,21 +193,32 @@ async fn check_pending_consent(home: &Path) {
         index_dir: Some(storage.clone()),
         ..IndexOptions::default()
     };
+    prepare_index(&mut registered_recheck.clone()).expect("unchanged index needs no grant");
+    fs::write(&document, "new text").expect("new document");
     let registered_err =
         prepare_index(&mut registered_recheck).expect_err("registered missing consent");
     let registered_help = registered_err.help().expect("registered consent help");
     assert!(
         registered_help.contains("zg --auth grant")
             && registered_help.contains("--capability embedding --scope workspace")
-            && registered_help.contains("--embedding qwen/text-embedding-v4")
-            && registered_help.contains("--endpoint \"https://provider.test/embeddings\""),
+            && !registered_help.contains("--embedding")
+            && !registered_help.contains("--endpoint"),
         "{registered_help}"
     );
+
+    fs::remove_file(&document).expect("remove text");
+    image::RgbImage::new(1, 1)
+        .save(consent_root.join("photo.png"))
+        .expect("new image");
+    registered_recheck.image_embedding = Some("qwen/qwen3-vl-embedding".into());
+    registered_recheck.rebuild = true;
+    let image_error = prepare_index(&mut registered_recheck).expect_err("missing image consent");
+    assert_eq!(image_error.help(), Some(registered_help));
 
     // Non-regular authorization files in a registered external storage must still be rejected consistently.
     fs::create_dir(storage.join("authorization.json")).expect("non-regular authorization entry");
     assert!(crate::authorization::status_snapshot(&consent_root).is_err());
-    assert!(crate::authorization::grant(&consent_root, None, None).is_err());
+    assert!(crate::authorization::grant(&consent_root).is_err());
     assert!(crate::authorization::revoke_all(&consent_root).is_err());
     fs::remove_dir(storage.join("authorization.json")).expect("cleanup non-regular entry");
 }
@@ -179,14 +244,7 @@ async fn check_auth_file_validation_and_drop_locking(home: &Path) {
         let _ = fs::remove_file(&bad);
         fs::create_dir(&bad).expect("non-regular auth entry");
         assert!(crate::authorization::status_snapshot(&root).is_err());
-        assert!(
-            crate::authorization::grant(
-                &root,
-                Some("qwen/text-embedding-v4"),
-                Some("https://provider.test/embeddings"),
-            )
-            .is_err()
-        );
+        assert!(crate::authorization::grant(&root).is_err());
         assert!(crate::authorization::revoke_all(&root).is_err());
         assert!(
             engine
@@ -281,12 +339,8 @@ async fn check_drop_blocks_concurrent_grant_until_unregistered(
     assert!(!storage.join("manifest.json").exists());
     assert!(!drop_task.is_finished(), "drop must wait on config lock");
 
-    let grant_err = crate::authorization::grant(
-        root,
-        Some("qwen/text-embedding-v4"),
-        Some("https://provider.test/embeddings"),
-    )
-    .expect_err("grant during external drop unregistration must be blocked");
+    let grant_err = crate::authorization::grant(root)
+        .expect_err("grant during external drop unregistration must be blocked");
     assert_eq!(grant_err.code(), EngineError::RESOURCE_BUSY);
     assert!(!storage.join("authorization.json").exists());
 

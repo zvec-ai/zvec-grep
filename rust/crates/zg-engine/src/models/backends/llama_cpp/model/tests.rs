@@ -58,7 +58,7 @@ fn only_gpu_backend_failures_trigger_cpu_fallback() {
 }
 
 #[tokio::test]
-async fn nul_input_is_rejected_without_loading_or_replacing_the_runtime() {
+async fn empty_input_is_rejected_without_loading_or_replacing_the_runtime() {
     let cache = tempfile::tempdir().expect("isolated cache");
     let model = LlamaCppEmbeddingModel::new(
         entry("local/embeddinggemma-300m"),
@@ -70,7 +70,7 @@ async fn nul_input_is_rejected_without_loading_or_replacing_the_runtime() {
     for concurrency in [1, 8] {
         let error = model
             .embed(
-                &[vec![Content::Text("invalid\0input".to_owned())]],
+                &[vec![]],
                 EmbeddingOptions {
                     execution_concurrency: concurrency,
                     ..EmbeddingOptions::default()
@@ -196,6 +196,21 @@ fn entry(reference: &str) -> LlamaCppConfig {
     get_embedding_model_catalog_entry(reference)
         .and_then(EmbeddingCatalogEntry::llama_cpp_config)
         .expect("llama.cpp catalog entry")
+}
+
+#[test]
+fn nul_bytes_separate_terms_in_llama_documents_and_queries() {
+    let inputs = [
+        vec![Content::Code("\0left\0\0右\0".into())],
+        vec![Content::Text("plain".into())],
+    ];
+    for format in ["embeddinggemma", "qwen3"] {
+        for purpose in [EmbeddingPurpose::Document, EmbeddingPurpose::Query] {
+            let texts = format_inputs(&inputs, purpose, format).expect("mixed batch");
+            assert_eq!(texts[0], format_text(" left  右 ", purpose, format));
+            assert_eq!(texts[1], format_text("plain", purpose, format));
+        }
+    }
 }
 
 #[test]
@@ -1178,12 +1193,15 @@ async fn invalid_input_preserves_shared_gpu_runtime(device: Device) {
             .await
             .expect("GPU model");
         assert!(original.gpu, "fixture must actually use GPU");
-        let inputs = vec![vec![Content::Text("find authentication middleware".to_owned())]; 2];
+        let inputs = [
+            vec![Content::Code("find\0authentication middleware".to_owned())],
+            vec![Content::Text("find authentication middleware".to_owned())],
+        ];
         let mut expected: Option<Vec<f32>> = None;
         for concurrency in [1, 8, 1] {
             let error = model
                 .embed(
-                    &[vec![Content::Text("bad\0input".to_owned())]],
+                    &[vec![]],
                     EmbeddingOptions {
                         execution_concurrency: concurrency,
                         ..EmbeddingOptions::default()
@@ -1219,6 +1237,7 @@ async fn invalid_input_preserves_shared_gpu_runtime(device: Device) {
                 )
                 .await
                 .expect("valid request after invalid input");
+            assert_embedding_close(&result.vectors[0], &result.vectors[1]);
             let current = model.state.lock().await.clone().expect("cached runtime");
             assert!(current.gpu);
             assert!(

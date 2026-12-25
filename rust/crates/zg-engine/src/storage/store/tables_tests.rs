@@ -37,7 +37,7 @@ fn metadata_store(path: &Path) -> IndexStore {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: path.to_owned(),
-        embeddings: vec![model()],
+        indexes: vec![ContentIndex::text(model())],
     })
     .expect("metadata storage")
 }
@@ -149,7 +149,7 @@ fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
         stored.file.relative_path().as_ref(),
         Path::new("manual.pdf")
     );
-    assert_eq!(stored.entity, entities[0]);
+    assert_eq!(stored.entity, entities[0].search_projection());
     let map = stored.entity.source_map().expect("PDF map");
     assert_eq!(
         map.locate(0..map.text_len)
@@ -195,11 +195,11 @@ fn entity_document(store: &IndexStore, id: &str) -> Doc {
         .expect("fetch entity")
 }
 
-fn fragment_document(store: &IndexStore, model: &str, id: &str) -> Doc {
+fn fragment_document(store: &IndexStore, kind: CollectionKind, id: &str) -> Doc {
     store
         .read(|state| {
             Ok(
-                fetch_map(state.fragments.collection(model)?, &[id.to_owned()])?
+                fetch_map(state.fragments.collection(kind)?, &[id.to_owned()])?
                     .remove(id)
                     .expect("stored fragment"),
             )
@@ -256,6 +256,7 @@ fn metadata_fragments(
             is_exported: false,
             is_declaration: false,
             is_conditional: false,
+            has_rust_path_override: false,
             package: None,
             has_internal_linkage: false,
             declares_type: false,
@@ -296,7 +297,7 @@ fn metadata_fragments(
 
 fn assert_projection(store: &IndexStore, entry: &IndexedFragment) {
     let id = entry.fragment_id.as_str();
-    let doc = fragment_document(store, "fixture/fixture", id);
+    let doc = fragment_document(store, CollectionKind::Text, id);
     assert_eq!(
         string_field(&doc, "text").expect("prepared searchable text"),
         entry.fts_text.replace('\0', " "),
@@ -323,25 +324,20 @@ fn assert_projection(store: &IndexStore, entry: &IndexedFragment) {
 }
 
 #[test]
-fn counts_live_fragments_across_models_and_read_only_reopens() {
+fn counts_live_fragments_across_files_and_read_only_reopens() {
     let temporary = tempfile::tempdir().expect("temporary storage");
-    let mut other = serde_json::to_value(model()).expect("model metadata");
-    other["model"]["name"] = serde_json::json!("other");
-    let embeddings = vec![
-        model(),
-        serde_json::from_value(other).expect("second model"),
-    ];
+    let indexes = vec![ContentIndex::text(model())];
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: temporary.path().to_owned(),
-        embeddings: embeddings.clone(),
+        indexes: indexes.clone(),
     })
-    .expect("two model storage");
+    .expect("text storage");
     assert_eq!(store.count_fragments().expect("empty count"), 0);
 
     for (id, name) in ["fixture", "other"].into_iter().enumerate() {
-        let (source, entities, mut entries) =
+        let (source, entities, entries) =
             metadata_fragments(u32::try_from(id).expect("fixture ID"), name);
         let source = FileRecord::new(
             source.id(),
@@ -350,9 +346,6 @@ fn counts_live_fragments_across_models_and_read_only_reopens() {
             source.index_status().clone(),
         )
         .expect("file record");
-        for entry in &mut entries {
-            entry.model = format!("fixture/{name}");
-        }
         store
             .apply_fixture_records(&source, &entities, &entries)
             .expect("write one entity with two fragments");
@@ -380,7 +373,7 @@ fn counts_live_fragments_across_models_and_read_only_reopens() {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: temporary.path().to_owned(),
-        embeddings,
+        indexes,
     })
     .expect("reopen writer");
     store
@@ -441,7 +434,7 @@ fn stores_shared_metadata_once_and_filters_windows_by_owner_fields() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].document_id, entities[0].fragments()[1].id.as_str());
     let vectors = store
-        .search_vector("fixture/fixture", &entries[1].vector, 10, Some(&filter))
+        .search_vector(CollectionKind::Text, &entries[1].vector, 10, Some(&filter))
         .expect("filtered vector retrieval");
     assert_eq!(vectors.len(), 2);
     assert!(
@@ -453,7 +446,10 @@ fn stores_shared_metadata_once_and_filters_windows_by_owner_fields() {
         .load_search_hits(&hits)
         .expect("selected window details");
     assert_eq!(loaded.entities.len(), 1);
-    assert_eq!(loaded.entities[owner.id()].entity, *owner);
+    assert_eq!(
+        loaded.entities[owner.id()].entity,
+        owner.search_projection()
+    );
     assert_eq!(loaded.entities[owner.id()].file, source);
     assert_eq!(
         loaded.fragments[entities[0].fragments()[1].id.as_str()],
@@ -478,7 +474,12 @@ fn stores_shared_metadata_once_and_filters_windows_by_owner_fields() {
         );
         assert!(
             store
-                .search_vector("fixture/fixture", &entries[1].vector, 10, Some(&rejected))
+                .search_vector(
+                    CollectionKind::Text,
+                    &entries[1].vector,
+                    10,
+                    Some(&rejected)
+                )
                 .expect("filtered vector retrieval")
                 .is_empty()
         );
@@ -508,7 +509,7 @@ fn retrieval_defers_corrupt_metadata_until_selected_details_are_loaded() {
             .search_fts("orchard", 10, None)
             .expect("lightweight FTS"),
         store
-            .search_vector("fixture/fixture", &entries[1].vector, 10, None)
+            .search_vector(CollectionKind::Text, &entries[1].vector, 10, None)
             .expect("lightweight vectors"),
     ] {
         let window = hits
@@ -550,7 +551,7 @@ fn native_search_and_loading_preserve_compact_ids_without_reencoding() {
             .search_fts("orchard", 10, Some(&filter))
             .expect("ID-filtered FTS"),
         store
-            .search_vector("fixture/fixture", &entries[1].vector, 10, Some(&filter))
+            .search_vector(CollectionKind::Text, &entries[1].vector, 10, Some(&filter))
             .expect("ID-filtered vectors"),
     ] {
         assert!(hits.iter().all(|hit| &hit.entity_id == entity_id));
@@ -562,7 +563,10 @@ fn native_search_and_loading_preserve_compact_ids_without_reencoding() {
             .load_search_hits(std::slice::from_ref(window))
             .expect("load compact IDs");
         let owner = &entities[0];
-        assert_eq!(loaded.entities[owner.id()].entity, *owner);
+        assert_eq!(
+            loaded.entities[owner.id()].entity,
+            owner.search_projection()
+        );
         assert_eq!(loaded.fragments[window_id], owner.fragments()[1]);
     }
     let entity_doc = entity_document(&store, entity_id.as_str());
@@ -574,7 +578,7 @@ fn native_search_and_loading_preserve_compact_ids_without_reencoding() {
         string_field(&entity_doc, "entity_id").expect("stored owner ID"),
         entity_id.as_str()
     );
-    let doc = fragment_document(&store, "fixture/fixture", window_id);
+    let doc = fragment_document(&store, CollectionKind::Text, window_id);
     assert_eq!(doc_key(&doc).expect("fragment primary key"), window_id);
     assert_eq!(
         string_field(&doc, "entity_id").expect("stored owner ID"),
@@ -617,7 +621,13 @@ fn entity_content_is_canonical_and_fragments_have_one_model() {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.path().to_owned(),
-        embeddings: vec![text, other],
+        indexes: vec![
+            ContentIndex::text(text),
+            ContentIndex {
+                kind: CollectionKind::Image,
+                embedding: other,
+            },
+        ],
     })
     .expect("two models");
     let (source, entities, mut entries) = metadata_fragments(0, "owner");
@@ -649,9 +659,9 @@ fn entity_content_is_canonical_and_fragments_have_one_model() {
     );
     store
         .read(|state| {
-            for model in ["fixture/fixture", "fixture/other"] {
-                let schema = state.fragments.collection(model)?.schema().expect("schema");
-                assert!(schema.has_index("text"));
+            for kind in [CollectionKind::Text, CollectionKind::Image] {
+                let schema = state.fragments.collection(kind)?.schema().expect("schema");
+                assert_eq!(schema.has_index("text"), kind == CollectionKind::Text);
                 assert!(schema.has_index("embedding"));
                 assert!(!schema.has_field("payload"));
             }
@@ -702,7 +712,13 @@ fn fragment_ids_cannot_be_reused_by_another_file_in_a_different_model_table() {
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.path().to_owned(),
-        embeddings: vec![first, second],
+        indexes: vec![
+            ContentIndex::text(first),
+            ContentIndex {
+                kind: CollectionKind::Image,
+                embedding: second,
+            },
+        ],
     })
     .expect("two models");
     let (source, entities, entries) = metadata_fragments(0, "owner");
@@ -750,7 +766,7 @@ fn fragment_ids_cannot_be_reused_by_another_file_in_a_different_model_table() {
     );
     assert!(
         store
-            .search_vector("fixture/other", &[1.0, 0.0, 0.0], 10, None)
+            .search_vector(CollectionKind::Image, &[1.0, 0.0, 0.0], 10, None)
             .expect("no foreign fragments")
             .is_empty()
     );
@@ -800,7 +816,7 @@ fn interrupted_replacements_remain_readable_and_retry_removes_stale_fragments() 
             .expect("partial data remains readable")
             .entities[entities[0].id()]
         .entity,
-        entities[0],
+        entities[0].search_projection(),
     );
     let (_, mut replacement, mut projections) = metadata_fragments(0, "new-owner");
     replacement[0] = Entity::new(
@@ -968,7 +984,7 @@ fn maximum_u32_directory_id_survives_reopen_and_filters_both_retrieval_collectio
                 "optimize directories",
             )?;
             native(
-                state.fragments.collection("fixture/fixture")?.optimize(),
+                state.fragments.collection(CollectionKind::Text)?.optimize(),
                 "optimize membership",
             )
         })
@@ -994,7 +1010,7 @@ fn maximum_u32_directory_id_survives_reopen_and_filters_both_retrieval_collectio
     );
     assert_eq!(
         reader
-            .search_vector("fixture/fixture", &[1.0, 0.0, 0.0], 10, Some(&filter))
+            .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, Some(&filter))
             .expect("vector membership")
             .len(),
         2
