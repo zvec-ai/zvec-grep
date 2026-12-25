@@ -50,16 +50,11 @@ When requesting permission to send a query image, zg shows the workspace-relativ
 path or identifies inline data, along with the byte count.
 Image results report the path, format and byte count.
 
-Preview affects presentation only. Use the engine's `content_range` and match
-coordinates for source numbering and highlighting. Do not infer source ranges
-from rendered text. MCP includes freshness and diagnostics in its text response.
-The CLI writes diagnostics to stderr.
-
-Each distinct physical PDF page counts as one result toward `limit` per group.
-Hybrid search reranks the first 20 distinct PDF pages and keeps later pages in
-their original order. For PDF hits, `full` shows only the first matching indexed
-entity's text on the returned page. This can cover part of the page. For other
-text, `full` shows the complete stored entity.
+Preview changes presentation, not retrieval or ranking. Use the engine's
+`content_range` and match coordinates for source numbering and highlighting;
+do not infer source ranges from rendered text. Indexed full text previews contain
+the complete stored entity, not the whole file. Freshness and diagnostics are
+part of the MCP text response, whereas CLI diagnostics use stderr.
 
 Managed lexical commands are parsed as arguments and never executed by a shell.
 Schema, presentation and accepted legacy differences are covered by

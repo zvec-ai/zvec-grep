@@ -106,7 +106,7 @@ macro_rules! search_routing_rules {
         "- `query` creates one primary hybrid FTS-plus-vector group; `queries` creates one or more primary hybrid groups; `fts` and `vector` add supplemental lexical-only or semantic-only route groups. These are retrieval routes, not hard constraints. Without `fuse`, each query group keeps its ranked results; set `fuse: true` to collapse every group into one ranked search plan.\n",
         "- Use `queryImage` alone for visual similarity. Select `kinds` to restrict results to text (including code) or images. Each embedding model has its own ranking and `limit`.\n",
         "- For a fused mixed search, use arguments such as {\"root\":\"/absolute/workspace\",\"query\":\"how are results ranked and fused\",\"fts\":[\"RRF\",\"score\"],\"fuse\":true}.\n",
-        "- Search results include bounded source snippets by default. Set preview: \"full\" for the complete stored entity or, for PDFs, only the first matching entity's text on the returned page. Treat sufficient returned content as already-read evidence, and open only the cited file or range when a required detail falls outside it.\n",
+        "- Search results include bounded source snippets by default. Set preview: \"full\" for each complete stored entity; this does not expand to the entire file or change ranking. Treat sufficient returned content as already-read evidence, and open only the cited file or range when a required detail falls outside it.\n",
         "- If semantic retrieval remains irrelevant, fall back to ", $exact, ".\n",
         "- Stop searching once the available evidence is sufficient for the requested task. Continue only to resolve a material gap or ambiguity; do not repeat similar searches or broaden the investigation merely to reconfirm what is already established.\n",
         "- Do not launch a sub-agent solely to locate workspace material.\n",
@@ -550,7 +550,7 @@ impl ZvecGrepMcpServer {
 
     #[tool(
         name = "zvec_grep_search",
-        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets. PDF results show one hit per physical page. Set preview: \"full\" for the complete stored entity or, for PDFs, only the first matching entity's text on the returned page. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
+        description = "Search a workspace index for semantic, relational, cross-file, or multi-hop evidence such as architecture, call chains, dependencies, lifecycle, data or control flow, design rationale, and comparisons. Use text to find images by description, or pass queryImage to search by example. Set kinds to restrict the result types. Image hits include the path, format and size. Use it when exact lookup alone cannot answer a workspace-grounded question. Results start with freshness and any global index diagnostics, followed by CLI-formatted bounded source snippets; set preview: \"full\" to return each complete stored entity without changing retrieval or ranking. Treat sufficient returned content as already-read evidence without a status preflight. Use zvec_grep_find_definition to locate a known symbol's definition or inspect its signature. Use native Grep or rg instead for other exact-only lookups. A missing index can request user model selection and authorization; accepted setup starts a background build and returns indexing status. Retry after completion.",
         annotations(
             title = "Search with zvec-grep",
             read_only_hint = false,
@@ -1093,8 +1093,7 @@ pub struct SearchInput {
     /// Maximum hits per query group or fused plan, applied separately to each model.
     #[schemars(range(min = 1, max = 50), extend("type" = "integer"))]
     pub limit: Option<usize>,
-    /// Short previews show bounded snippets. Full previews show the stored entity,
-    /// limited for PDF hits to the first matching entity's text on the returned page.
+    /// CLI source display: short bounds snippets; full returns each complete stored entity without changing retrieval or ranking. Freshness precedes results.
     #[serde(default)]
     pub preview: SearchPreview,
     /// Ordered path glob rules; later matching rules take precedence.
