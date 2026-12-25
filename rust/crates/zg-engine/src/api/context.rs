@@ -819,10 +819,10 @@ pub mod options {
 /// Values returned by [`crate::ZvecGrep::context`].
 pub mod result {
     pub use crate::domain::{
-        CodeMetadata, EntityMetadata, LocalPageLocation, MarkdownMetadata, MediaLocation,
-        MediaRenderStatus, PageLocateAggregate, WordAttachedMedia, WordDocumentPaginationStatus,
-        WordFieldOrigin, WordLocationPart, WordMediaKind, WordMetadata, WordPageCompleteness,
-        WordPageLocatorMethod, WordPageUnavailableReason, WordUnitKind,
+        CodeMetadata, EntityMetadata, LocalPageLocation, MarkdownMetadata, MediaKind,
+        MediaLocation, MediaRenderStatus, PageLocateAggregate, WordAttachedMedia,
+        WordDocumentPaginationStatus, WordFieldOrigin, WordLocationPart, WordMetadata,
+        WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason, WordUnitKind,
     };
 
     use std::path::PathBuf;
@@ -1112,7 +1112,7 @@ pub mod result {
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     pub struct ContextMediaItem {
         pub occurrence_id: String,
-        pub kind: WordMediaKind,
+        pub kind: MediaKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub handle: Option<String>,
         /// Canonical root of the workspace that owns and signed this media handle (S05).

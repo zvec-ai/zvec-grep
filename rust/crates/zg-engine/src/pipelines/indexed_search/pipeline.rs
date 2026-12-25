@@ -3542,9 +3542,9 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn t23_adaptive_recall_expands_past_single_file_formula_spam_to_reach_other_docs() {
         use crate::domain::{
-            EntityMetadata, LocalPageLocation, MediaEntityRef, MediaOccurrence, MediaRenderStatus,
-            PageLocateAggregate, WordAttachedMedia, WordFieldOrigin, WordMediaKind, WordMetadata,
-            WordPageUnavailableReason, WordRange, WordUnitKind,
+            EntityMetadata, LocalPageLocation, MediaEntityRef, MediaKind, MediaOccurrence,
+            MediaRenderStatus, PageLocateAggregate, WordAttachedMedia, WordFieldOrigin,
+            WordMetadata, WordPageUnavailableReason, WordRange, WordUnitKind,
         };
 
         // D22 / T23 / Review §4.2: Four strict deterministic contract cases + D27 zero-load check!
@@ -3558,7 +3558,7 @@ mod tests {
         for i in 0..210u32 {
             spam_occs.push(MediaOccurrence {
                 occurrence_id: format!("img_shared:{i}"),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: Some(format!("{i:064x}")),
                 mime: Some("image/png".to_owned()),
                 width: Some(128),
@@ -3588,7 +3588,7 @@ mod tests {
         for i in 0..210u32 {
             let mref = MediaEntityRef {
                 occurrence_id: format!("img_shared:{i}"),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: format!("{i:064x}"),
                 mime: "image/png".to_owned(),
                 width: 128,
@@ -3611,7 +3611,7 @@ mod tests {
                 unit_kind: WordUnitKind::Media,
                 attached_media: vec![WordAttachedMedia {
                     occurrence_id: format!("img_shared:{i}"),
-                    kind: WordMediaKind::Image,
+                    kind: MediaKind::Image,
                     blob_sha256: Some(format!("{i:064x}")),
                     mime: Some("image/png".to_owned()),
                     width: Some(128),
@@ -3709,7 +3709,7 @@ mod tests {
             let linear = format!("formula_rate_{i} = alpha + {i}");
             formula_occs.push(MediaOccurrence {
                 occurrence_id: format!("f_lin:{i}"),
-                kind: WordMediaKind::Formula,
+                kind: MediaKind::Formula,
                 blob_sha256: None,
                 mime: None,
                 width: None,
@@ -3751,7 +3751,7 @@ mod tests {
                 retrieval_only: true,
                 attached_media: vec![WordAttachedMedia {
                     occurrence_id: format!("f_lin:{i}"),
-                    kind: WordMediaKind::Formula,
+                    kind: MediaKind::Formula,
                     blob_sha256: None,
                     mime: None,
                     width: None,
@@ -3815,7 +3815,7 @@ mod tests {
         for i in 0..3u32 {
             let mref = MediaEntityRef {
                 occurrence_id: format!("f_png:{i}"),
-                kind: WordMediaKind::Formula,
+                kind: MediaKind::Formula,
                 blob_sha256: format!("{:064x}", 1000 + i),
                 mime: "image/png".to_owned(),
                 width: 240,
@@ -3879,7 +3879,7 @@ mod tests {
         for i in 0..2u32 {
             hybrid_occs.push(MediaOccurrence {
                 occurrence_id: format!("hyb_img:{i}"),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: Some(format!("{:064x}", 2000 + i)),
                 mime: Some("image/png".to_owned()),
                 width: Some(256),
@@ -3901,7 +3901,7 @@ mod tests {
             });
             let mref = MediaEntityRef {
                 occurrence_id: format!("hyb_img:{i}"),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: format!("{:064x}", 2000 + i),
                 mime: "image/png".to_owned(),
                 width: 256,
@@ -3923,7 +3923,7 @@ mod tests {
                 unit_kind: WordUnitKind::Media,
                 attached_media: vec![WordAttachedMedia {
                     occurrence_id: format!("hyb_img:{i}"),
-                    kind: WordMediaKind::Image,
+                    kind: MediaKind::Image,
                     blob_sha256: Some(format!("{:064x}", 2000 + i)),
                     mime: Some("image/png".to_owned()),
                     width: Some(256),
@@ -4049,10 +4049,10 @@ mod tests {
     async fn d22_t23_r3_analyzer_aware_folding_ecole_counterexample_and_real_docx_lossless_context_item()
      {
         use crate::domain::{
-            ContentKind, EntityMetadata, FtsConfig, LocalPageLocation, MediaEntityRef,
+            ContentKind, EntityMetadata, FtsConfig, LocalPageLocation, MediaEntityRef, MediaKind,
             MediaLocation, MediaOccurrence, MediaRenderStatus, PageLocateAggregate,
-            WordAttachedMedia, WordMediaKind, WordMetadata, WordPageUnavailableReason, WordRange,
-            WordUnitKind, WorkspaceLayout,
+            WordAttachedMedia, WordMetadata, WordPageUnavailableReason, WordRange, WordUnitKind,
+            WorkspaceLayout,
             model::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo},
         };
         use crate::extraction::{
@@ -4081,7 +4081,7 @@ mod tests {
         for i in 0..2u32 {
             ecole_occs.push(MediaOccurrence {
                 occurrence_id: format!("ecole_img:{i}"),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: Some(format!("{i:064x}")),
                 mime: Some("image/png".to_owned()),
                 width: Some(64),
@@ -4107,7 +4107,7 @@ mod tests {
         for i in 0..2u32 {
             let content = Content::MediaRef(MediaEntityRef {
                 occurrence_id: format!("ecole_img:{i}"),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: format!("{i:064x}"),
                 mime: "image/png".to_owned(),
                 width: 64,
@@ -4127,7 +4127,7 @@ mod tests {
                 unit_kind: WordUnitKind::Media,
                 attached_media: vec![WordAttachedMedia {
                     occurrence_id: format!("ecole_img:{i}"),
-                    kind: WordMediaKind::Image,
+                    kind: MediaKind::Image,
                     blob_sha256: Some(format!("{i:064x}")),
                     mime: Some("image/png".to_owned()),
                     width: Some(64),

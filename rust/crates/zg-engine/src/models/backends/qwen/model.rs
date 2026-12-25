@@ -95,8 +95,7 @@ impl QwenEmbeddingModel {
             return Err(provider_error(self.entry, &response, &body));
         }
         let data = body.get("data").and_then(Value::as_array).ok_or_else(|| {
-            ModelError::new(
-                crate::EngineError::INTERNAL,
+            invalid_response(
                 format!("{} response did not include data", model_name(self.entry)),
                 Some(format!("model={}", self.entry.reference)),
             )
@@ -105,19 +104,18 @@ impl QwenEmbeddingModel {
         for item in data {
             let object = item
                 .as_object()
-                .ok_or_else(|| invalid_text_index(self.entry, "unknown"))?;
+                .ok_or_else(|| invalid_response_index(self.entry, "unknown"))?;
             let index = object
                 .get("index")
                 .and_then(json_integer)
-                .ok_or_else(|| invalid_text_index(self.entry, "unknown"))?;
+                .ok_or_else(|| invalid_response_index(self.entry, "unknown"))?;
             let index = usize::try_from(index)
                 .map_err(|_| index_out_of_range(self.entry, index, inputs.len()))?;
             if index >= inputs.len() {
                 return Err(index_out_of_range(self.entry, index, inputs.len()));
             }
             if vectors[index].is_some() {
-                return Err(ModelError::new(
-                    crate::EngineError::INTERNAL,
+                return Err(invalid_response(
                     format!(
                         "{} response included duplicate embedding index {index}",
                         model_name(self.entry)
@@ -201,8 +199,7 @@ impl QwenEmbeddingModel {
                 .and_then(|output| output.get("embeddings"))
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    ModelError::new(
-                        crate::EngineError::INTERNAL,
+                    invalid_response(
                         "Qwen3 VL embedding response did not include embeddings",
                         Some(format!("model={}", self.entry.reference)),
                     )
@@ -210,8 +207,7 @@ impl QwenEmbeddingModel {
             let mut vectors = vec![None; batch_len];
             for (fallback_index, item) in items.iter().enumerate() {
                 let object = item.as_object().ok_or_else(|| {
-                    ModelError::new(
-                        crate::EngineError::INTERNAL,
+                    invalid_response(
                         "Qwen3 VL embedding response included an invalid embedding item",
                         Some(format!(
                             "model={} index={fallback_index}",
@@ -219,19 +215,18 @@ impl QwenEmbeddingModel {
                         )),
                     )
                 })?;
-                let raw_index = object
-                    .get("index")
-                    .and_then(json_integer)
-                    .or_else(|| object.get("text_index").and_then(json_integer))
-                    .unwrap_or_else(|| i64::try_from(fallback_index).unwrap_or(i64::MAX));
+                let raw_index = match object.get("index").or_else(|| object.get("text_index")) {
+                    Some(value) => json_integer(value)
+                        .ok_or_else(|| invalid_response_index(self.entry, "unknown"))?,
+                    None => i64::try_from(fallback_index).unwrap_or(i64::MAX),
+                };
                 let index = usize::try_from(raw_index)
                     .map_err(|_| multimodal_index_out_of_range(self.entry, raw_index, batch_len))?;
                 if index >= batch_len {
                     return Err(multimodal_index_out_of_range(self.entry, index, batch_len));
                 }
                 if vectors[index].is_some() {
-                    return Err(ModelError::new(
-                        crate::EngineError::INTERNAL,
+                    return Err(invalid_response(
                         format!(
                             "Qwen3 VL embedding response included duplicate embedding index {index}"
                         ),
@@ -305,7 +300,7 @@ impl EmbeddingModel for QwenEmbeddingModel {
         } else {
             self.embed_text(inputs, signal, trace_headers).await?
         };
-        validate_result(&self.info, inputs.len(), &result)?;
+        validate_result(&self.info, inputs.len(), &result).map_err(ModelError::shared)?;
         Ok(result)
     }
 }
@@ -459,7 +454,7 @@ fn parse_response_body(
         );
         let failure = ModelError::new(code, message, Some(context));
         let failure = if response.success() {
-            failure.with_cause(error)
+            failure.with_cause(error).shared()
         } else {
             failure
         };
@@ -692,14 +687,20 @@ fn retry_after_millis(value: &str) -> Option<u128> {
     )
 }
 
+// A malformed success response invalidates the provider's input-to-vector mapping.
+// Retrying individual inputs or dropping media would hide a protocol failure.
+#[track_caller]
+fn invalid_response(message: impl Into<String>, context: Option<String>) -> ModelError {
+    ModelError::new(crate::EngineError::INTERNAL, message, context).shared()
+}
+
 fn parse_vector(
     value: Option<&Value>,
     entry: QwenConfig,
     index: usize,
 ) -> Result<Vec<f32>, ModelError> {
     let values = value.and_then(Value::as_array).ok_or_else(|| {
-        ModelError::new(
-            crate::EngineError::INTERNAL,
+        invalid_response(
             format!(
                 "{} response included an invalid embedding",
                 model_name(entry)
@@ -727,9 +728,8 @@ fn collect_vectors(
         .enumerate()
         .map(|(index, vector)| {
             vector.ok_or_else(|| {
-                ModelError::new(
-                    crate::EngineError::INTERNAL,
-                    "Embedding model returned a non-array vector",
+                invalid_response(
+                    "Embedding response omitted an input vector",
                     Some(format!("model={} vectorIndex={index}", entry.reference)),
                 )
             })
@@ -747,9 +747,8 @@ fn json_integer(value: &Value) -> Option<i64> {
     })
 }
 
-fn invalid_text_index(entry: QwenConfig, index: &str) -> ModelError {
-    ModelError::new(
-        crate::EngineError::INTERNAL,
+fn invalid_response_index(entry: QwenConfig, index: &str) -> ModelError {
+    invalid_response(
         format!("{} response included an invalid index", model_name(entry)),
         Some(format!("model={} index={index}", entry.reference)),
     )
@@ -760,8 +759,7 @@ fn index_out_of_range(
     index: impl std::fmt::Display,
     count: usize,
 ) -> ModelError {
-    ModelError::new(
-        crate::EngineError::INTERNAL,
+    invalid_response(
         format!("{} response index was out of range", model_name(entry)),
         Some(format!(
             "model={} index={index} inputCount={count}",
@@ -775,8 +773,7 @@ fn multimodal_index_out_of_range(
     index: impl std::fmt::Display,
     count: usize,
 ) -> ModelError {
-    ModelError::new(
-        crate::EngineError::INTERNAL,
+    invalid_response(
         "Qwen3 VL embedding response index was out of range",
         Some(format!(
             "model={} index={index} inputCount={count}",

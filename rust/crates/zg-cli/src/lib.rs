@@ -1468,6 +1468,7 @@ fn query_option_without_value(value: &str) -> bool {
             | "--check-workspace"
             | "--prefer-symbol"
             | "--allow-remote"
+            | "--allow-remote-media"
             | "--hidden"
             | "--no-ignore"
             | "--nested-git"
@@ -1513,37 +1514,14 @@ fn query_option_with_value(value: &str) -> bool {
 }
 
 fn query_attached_option(value: &str) -> bool {
-    value.starts_with("--mode=")
-        || value.starts_with("--preview=")
-        || value.starts_with("--color=")
-        || value.starts_with("--limit=")
-        || value.starts_with("--hybrid=")
-        || value.starts_with("--input=")
-        || value.starts_with("--fts=")
-        || value.starts_with("--vector=")
-        || value.starts_with("--refresh=")
-        || value.starts_with("--symbol-type=")
-        || value.starts_with("--modified-after=")
-        || value.starts_with("--modified-before=")
-        || value.starts_with("--home=")
-        || value.starts_with("--api-key=")
-        || value.starts_with("--model-cache=")
-        || value.starts_with("--device=")
-        || value.starts_with("--glob=")
-        || value.starts_with("--iglob=")
-        || value.starts_with("--type=")
-        || value.starts_with("--type-not=")
-        || value.starts_with("--kind=")
-        || value.starts_with("--category=")
-        || value.starts_with("--category-not=")
-        || value.starts_with("--hidden=")
-        || value.starts_with("--no-ignore=")
-        || value.starts_with("--nested-git=")
-        || value.starts_with("--follow=")
-        || value.starts_with("--ignore-file=")
-        || value.starts_with("--max-depth=")
-        || value.starts_with("--max-filesize=")
-        || (value.starts_with("-g") && value.len() > 2)
+    value.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with("--")
+            && (query_option_with_value(name)
+                || matches!(
+                    name,
+                    "--hidden" | "--no-ignore" | "--nested-git" | "--follow"
+                ))
+    }) || (value.starts_with("-g") && value.len() > 2)
         || (value.starts_with("-t") && value.len() > 2)
         || (value.starts_with("-T") && value.len() > 2)
 }
@@ -4163,6 +4141,48 @@ mod tests {
             1_700_000_000_000
         );
         assert!(parse_modified_time("2026-13-40").is_err());
+    }
+
+    #[test]
+    fn query_media_options_survive_argument_reordering() {
+        let CliPlan::Query { request, .. } = plan(&[
+            "zg",
+            "needle",
+            "--refresh",
+            "wait",
+            "--allow-remote",
+            "--allow-remote-media",
+            "--mode",
+            "direct",
+        ]) else {
+            panic!("expected query")
+        };
+        assert!(request.allow_remote && request.allow_remote_media);
+        assert_eq!(request.queries, ["needle"]);
+        for args in [
+            &[
+                "zg",
+                "--fts",
+                "needle",
+                "--export-media=out",
+                "--mode",
+                "direct",
+            ][..],
+            &[
+                "zg",
+                "--export-media",
+                "out",
+                "--fts",
+                "needle",
+                "--mode",
+                "direct",
+            ][..],
+        ] {
+            let CliPlan::Query { export_media, .. } = plan(args) else {
+                panic!("expected query")
+            };
+            assert_eq!(export_media, Some(std::env::temp_dir().join("out")));
+        }
     }
 
     #[test]

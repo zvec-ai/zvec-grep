@@ -387,7 +387,7 @@ async fn display_formula_renders_offline_png_and_supports_text_and_multimodal_mo
     let text_out = extract_word(&prepared, ChunkOptions::default(), false).expect("extract");
     assert_eq!(text_out.media_occurrences.len(), 1);
     let occ = &text_out.media_occurrences[0];
-    assert_eq!(occ.kind, WordMediaKind::Formula);
+    assert_eq!(occ.kind, MediaKind::Formula);
     assert_eq!(occ.render_status, MediaRenderStatus::Ready);
     assert!(occ.blob_sha256.is_some());
     assert!(!text_out.media_blobs.is_empty());
@@ -1219,7 +1219,7 @@ async fn d14_d15_d16_structured_tables_whole_row_chunking_and_focused_media_refs
     let img_attached = meta
         .attached_media
         .iter()
-        .find(|m| m.kind == WordMediaKind::Image)
+        .find(|m| m.kind == MediaKind::Image)
         .expect("image attached");
     let para_start = text.find("Lead text before image: ").expect("para");
     let expected_off = para_start + "Lead text before image: ".len();
@@ -1234,7 +1234,7 @@ async fn d14_d15_d16_structured_tables_whole_row_chunking_and_focused_media_refs
     let formula_occs: Vec<&MediaOccurrence> = out
         .media_occurrences
         .iter()
-        .filter(|o| o.kind == WordMediaKind::Formula)
+        .filter(|o| o.kind == MediaKind::Formula)
         .collect();
     assert_eq!(formula_occs.len(), 2);
     for occ in &formula_occs {
@@ -2619,7 +2619,7 @@ async fn word_extraction_populates_python_docx_coordinates_and_optional_approx_p
     };
 
     let s31 = find_meta("3.1 一般条款");
-    assert_eq!(s31.location_part, Some(WordLocationPart::Body));
+    assert_eq!(s31.location_part, WordLocationPart::Body);
     assert_eq!(s31.body_para_range, Some((2, 3)));
     assert_eq!(s31.approx_page, Some(1));
     assert_eq!(
@@ -2628,7 +2628,7 @@ async fn word_extraction_populates_python_docx_coordinates_and_optional_approx_p
     );
 
     let s32 = find_meta("3.2 赔偿上限");
-    assert_eq!(s32.location_part, Some(WordLocationPart::Table));
+    assert_eq!(s32.location_part, WordLocationPart::Table);
     assert_eq!(s32.body_table_index, Some(1));
     assert_eq!(s32.table_row_range, Some((1, 2)));
     assert_eq!(s32.approx_page, Some(2));
@@ -2639,7 +2639,7 @@ async fn word_extraction_populates_python_docx_coordinates_and_optional_approx_p
 
     // Empty `<w:p/>` at p#6 MUST keep p#7 aligned with `python-docx` `doc.paragraphs[6]`!
     let s33 = find_meta("3.3 免责条款");
-    assert_eq!(s33.location_part, Some(WordLocationPart::Body));
+    assert_eq!(s33.location_part, WordLocationPart::Body);
     assert_eq!(s33.body_para_range, Some((5, 7)));
     assert_eq!(s33.approx_page, Some(2));
     assert_eq!(

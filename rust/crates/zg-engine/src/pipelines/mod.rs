@@ -11,4 +11,5 @@ pub(crate) mod symbols;
 
 mod document;
 mod freshness;
+mod fts;
 pub(crate) mod read_access;

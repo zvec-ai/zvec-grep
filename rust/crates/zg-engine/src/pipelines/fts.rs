@@ -1,37 +1,52 @@
 //! A fragment boundary must not turn part of a word into an FTS token.
-//! Keep source ranges, previews and embeddings intact. Only override the FTS
-//! body of fragments whose edges fall inside a word in the original text.
+//! Keep source ranges, previews and embeddings intact. Override only the FTS
+//! body for split words and generated Word table separators.
 
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     EngineError, EngineResult,
-    domain::{Content, Entity, FragmentId, Range as SourceRange},
+    domain::{Content, Entity, FragmentId, Range as SourceRange, WordFieldOrigin},
     pipelines::document::{continuous_text, is_document},
 };
 
-pub(super) fn aligned_bodies<'a>(
-    mut entities: &'a [Entity],
+pub(super) struct AlignedBody {
+    pub start: usize,
+    pub content: Content,
+}
+
+pub(super) fn aligned_bodies<'a, I>(
+    mut entities: &'a [Entity<I>],
     tokenizer: &str,
-) -> EngineResult<HashMap<&'a FragmentId, Content>> {
+) -> EngineResult<HashMap<&'a FragmentId, AlignedBody>> {
     let mut aligned = HashMap::new();
-    // N-grams are local character sequences. Extending a fragment to a
-    // whole word would move suffix matches outside its source range.
-    if tokenizer == "ngram" {
-        return Ok(aligned);
-    }
     while let Some((first, rest)) = entities.split_first() {
         entities = rest;
         let Content::Text(body) = first.content() else {
             continue;
         };
-        if !is_document(first) {
+        let (text, spans) = if let Some(map) = first.word_source_map() {
+            // Notes have independent offsets. Never concatenate adjacent Word entities.
+            // Mask only generated separators, preserving UTF-8 byte coordinates for evidence.
+            let mut text = Cow::Borrowed(body.as_str());
+            for part in &map.parts {
+                if part.origin == WordFieldOrigin::SyntheticSeparator {
+                    text.to_mut()
+                        .replace_range(part.range.clone(), &" ".repeat(part.range.len()));
+                }
+            }
+            (text, Vec::new())
+        } else if tokenizer != "ngram" && is_document(first) {
+            continuous_text(first, body, rest)
+        } else {
             continue;
-        }
-        let (text, spans) = continuous_text(first, body, rest);
-        if spans.is_empty() && first.fragments().len() == 1 {
+        };
+        if spans.is_empty()
+            && matches!(text, Cow::Borrowed(_))
+            && (first.fragments().len() == 1 || tokenizer == "ngram")
+        {
             continue;
         }
         let (following, rest) = rest.split_at(spans.len());
@@ -68,12 +83,22 @@ pub(super) fn aligned_bodies<'a>(
                 (span.start, word)
             });
             align_words(words, &mut ranges);
-        } else {
+        } else if tokenizer != "ngram" {
+            // N-grams are local character sequences. Extending a fragment to a
+            // whole word would move suffix matches outside its source range.
             align_words(text.unicode_word_indices(), &mut ranges);
         }
         for ((id, original), range) in fragments.into_iter().zip(ranges) {
-            if original != range {
-                aligned.insert(id, Content::Text(text[range].to_owned()));
+            if original != range
+                || (first.word_source_map().is_some() && body[original] != text[range.clone()])
+            {
+                aligned.insert(
+                    id,
+                    AlignedBody {
+                        start: range.start,
+                        content: Content::Text(text[range].to_owned()),
+                    },
+                );
             }
         }
     }

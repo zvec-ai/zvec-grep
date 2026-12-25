@@ -195,6 +195,7 @@ struct TableFrame {
     cur_row_checkpoint: Option<RowCheckpoint>,
     in_tr_pr: bool,
     cur_cell: Option<RawTableCell>,
+    cell_depth: usize,
     in_tc_pr: bool,
     /// Deferred paragraph merge state scoped strictly to this table cell!
     pending_merge_para: Option<ParagraphState>,
@@ -738,6 +739,11 @@ impl<'a, 'b> StoryParser<'a, 'b> {
 
         if ns == OoxmlNs::Word && local == "txbxContent" {
             if !is_empty
+                && !self
+                    .cur_drawing
+                    .as_ref()
+                    .is_some_and(|d| d.hidden || d.is_ole)
+                && !is_in_field_instruction(&self.fields)
                 && !is_in_dynamic_toc(&self.fields, &self.sdts, self.simple_field_toc_depth)
             {
                 let is_floating = self
@@ -897,6 +903,7 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                     cur_row_checkpoint: None,
                     in_tr_pr: false,
                     cur_cell: None,
+                    cell_depth: 0,
                     in_tc_pr: false,
                     pending_merge_para: None,
                 });
@@ -981,6 +988,7 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                 }
                 self.story_ctx.charge_table_cells(1)?;
                 if let Some(t) = self.tables.last_mut() {
+                    t.cell_depth = cur_depth;
                     t.cur_cell = Some(RawTableCell {
                         grid_span: 1,
                         v_merge: None,
@@ -1020,8 +1028,12 @@ impl<'a, 'b> StoryParser<'a, 'b> {
                 Ok(true)
             }
             "cellDel" if self.tables.last().is_some_and(|t| t.in_tc_pr) => {
-                if !is_empty {
-                    self.skip_subtree_depth = Some(cur_depth);
+                // The revision marker is in tcPr. Skip the rest of the owning tc
+                // before any of its paragraphs, nested tables or media are parsed.
+                if let Some(t) = self.tables.last_mut() {
+                    self.skip_subtree_depth = Some(t.cell_depth);
+                    t.in_tc_pr = false;
+                    t.cur_cell = None;
                 }
                 Ok(true)
             }

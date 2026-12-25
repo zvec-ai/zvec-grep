@@ -270,7 +270,7 @@ fn rebuilding_a_v2_index_requires_fresh_consent_even_for_the_same_destination() 
     );
     let rebuilt: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("JSON");
-    assert_eq!(rebuilt["indexVersion"], 4);
+    assert_eq!(rebuilt["indexVersion"], 3);
     assert!(
         fixture
             .success(&["--auth", "status"])

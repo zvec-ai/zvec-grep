@@ -293,6 +293,8 @@ pub fn parse_docx<'a>(bytes: &'a [u8], limits: &OoxmlLimits) -> Result<DocxParse
     )?;
 
     // 6. Parse footnotes and endnotes with their OWN per-part `.rels` (never sharing main `rId`!).
+    let mut cited = HashSet::new();
+    notes::collect_citations(&blocks, &mut cited);
     let footnotes = if let Some(fn_path) = main_rels.resolve_first_internal(&RelKind::Footnotes)? {
         if let Some(fn_decoded) = package.read_xml_part(&fn_path)? {
             let fn_rels = package.read_part_relationships(&fn_path, &mut xml_budget)?;
@@ -301,6 +303,7 @@ pub fn parse_docx<'a>(bytes: &'a [u8], limits: &OoxmlLimits) -> Result<DocxParse
                 &fn_path,
                 &fn_rels,
                 false,
+                &cited,
                 &mut xml_budget,
                 &mut story_ctx,
             )?
@@ -319,6 +322,7 @@ pub fn parse_docx<'a>(bytes: &'a [u8], limits: &OoxmlLimits) -> Result<DocxParse
                 &en_path,
                 &en_rels,
                 true,
+                &cited,
                 &mut xml_budget,
                 &mut story_ctx,
             )?

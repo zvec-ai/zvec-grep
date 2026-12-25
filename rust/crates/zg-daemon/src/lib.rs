@@ -28,8 +28,8 @@ use std::{
 };
 
 pub use controller::{
-    DaemonStatus, ExternalDaemon, InstallationDaemon, server_status, server_status_for_protocol,
-    start_server, stop_server_with_token,
+    DaemonStatus, ExternalDaemon, InstallationDaemon, server_status, start_server,
+    stop_server_with_token,
 };
 pub use stdio::run_stdio_bridge;
 use thiserror::Error;

@@ -7,7 +7,7 @@ use std::{
 
 use zg_engine::api::context::{
     ContextResult,
-    result::{ContextItem, ContextMediaItem, MediaRenderStatus, WordMediaKind},
+    result::{ContextItem, ContextMediaItem, MediaKind, MediaRenderStatus},
 };
 
 use crate::theme::StatusTheme;
@@ -187,8 +187,8 @@ fn write_media_line(
     theme: StatusTheme,
 ) -> io::Result<()> {
     let kind = match media.kind {
-        WordMediaKind::Image => "image",
-        WordMediaKind::Formula => "formula",
+        MediaKind::Image => "image",
+        MediaKind::Formula => "formula",
     };
     let desc = media
         .caption

@@ -826,7 +826,7 @@ async fn d04_rg_excludes_synthetic_table_pipes_before_matching_and_limits() {
 async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
     use crate::api::media::{MediaRendition, ReadMediaOptions, read_media_sync};
     use crate::domain::{
-        MediaLocation, MediaOccurrence, MediaRenderStatus, WordAttachedMedia, WordMediaKind,
+        MediaKind, MediaLocation, MediaOccurrence, MediaRenderStatus, WordAttachedMedia,
     };
     use crate::storage::{blobs::BlobStore, media_handle::load_or_create_media_key};
 
@@ -917,7 +917,7 @@ async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
                     unit_kind: WordUnitKind::Section,
                     attached_media: vec![WordAttachedMedia {
                         occurrence_id: occ_id.clone(),
-                        kind: WordMediaKind::Image,
+                        kind: MediaKind::Image,
                         blob_sha256: Some(sha.clone()),
                         mime: Some("image/png".to_owned()),
                         width: Some(8),
@@ -962,7 +962,7 @@ async fn s05_cross_workspace_rg_signs_each_workspace_independently() {
             .expect("file");
             file.set_media_occurrences(vec![MediaOccurrence {
                 occurrence_id: occ_id,
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: Some(sha.clone()),
                 mime: Some("image/png".to_owned()),
                 width: Some(8),

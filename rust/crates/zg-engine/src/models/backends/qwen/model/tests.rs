@@ -258,6 +258,74 @@ async fn image_heavy_batches_keep_input_order_and_provider_limits() {
 }
 
 #[tokio::test]
+async fn malformed_success_responses_stop_indexing_without_item_fallback() {
+    let first = json!({"index": 0, "embedding": [1.0, 0.0]});
+    for (kind, model_name, response) in [
+        ("text", "text-embedding-v4", json!({"data": [first]})),
+        ("text", "text-embedding-v4", json!({"data": [first, first]})),
+        (
+            "multimodal",
+            "qwen3-vl-embedding",
+            json!({"output": {"embeddings": [first]}}),
+        ),
+        (
+            "multimodal",
+            "qwen3-vl-embedding",
+            json!({"output": {"embeddings": [
+                first, {"index": 2, "embedding": [0.0, 1.0]}
+            ]}}),
+        ),
+        (
+            "multimodal",
+            "qwen3-vl-embedding",
+            json!({"output": {"embeddings": [
+                first, {"index": "invalid", "embedding": [0.0, 1.0]}
+            ]}}),
+        ),
+    ] {
+        let http = Arc::new(MockHttp {
+            response: Mutex::new(Some(QwenHttpResponse {
+                status: 200,
+                retry_after: None,
+                body: serde_json::to_vec(&response).expect("fixture"),
+            })),
+            requests: Mutex::new(Vec::new()),
+        });
+        let model =
+            QwenEmbeddingModel::with_http(config(kind, model_name, 2), options(), http.clone())
+                .expect("model");
+        let second = if kind == "multimodal" {
+            Content::Image(ImageContent::new(vec![1], FileFormat::Png).expect("image"))
+        } else {
+            Content::Text("second".into())
+        };
+        let inputs = [vec![Content::Text("first".into())], vec![second]];
+        let signal = CancellationToken::new();
+        signal.cancel();
+        let cancelled = model
+            .embed(
+                &inputs,
+                EmbeddingOptions {
+                    signal: Some(signal),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("cancelled before dispatch");
+        assert_eq!(cancelled.code(), crate::EngineError::CANCELLED);
+        assert!(http.requests.lock().expect("requests").is_empty());
+        let err = model
+            .embed(&inputs, EmbeddingOptions::default())
+            .await
+            .expect_err("malformed response");
+        assert_eq!(err.code(), crate::EngineError::INTERNAL);
+        assert!(err.should_fail_fast());
+        assert!(!err.is_retryable());
+        assert_eq!(http.requests.lock().expect("requests").len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn invalid_json_and_provider_errors_match_main() {
     let invalid_json = Arc::new(MockHttp {
         response: Mutex::new(Some(QwenHttpResponse {
@@ -457,6 +525,7 @@ fn non_json_http_errors_report_status_without_echoing_the_response_body() {
     assert_eq!(error.code(), crate::EngineError::INTERNAL);
     assert!(error.to_string().contains("response was not valid JSON"));
     assert!(error.cause().is_some());
+    assert!(error.should_fail_fast());
 }
 
 #[tokio::test]
@@ -714,4 +783,6 @@ async fn t09_multimodal_splits_batches_by_image_count_and_serialized_byte_budget
         .await
         .expect_err("D19: duplicate multimodal response index must error");
     assert_eq!(dup_err.code(), crate::EngineError::INTERNAL);
+    assert!(dup_err.should_fail_fast());
+    assert!(!dup_err.is_retryable());
 }

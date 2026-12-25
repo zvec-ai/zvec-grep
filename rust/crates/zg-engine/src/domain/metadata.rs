@@ -3,8 +3,8 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    LocalPageLocation, MediaProjectionStatus, MediaRenderStatus, WordDocumentPaginationStatus,
-    WordMediaKind,
+    LocalPageLocation, MediaKind, MediaProjectionStatus, MediaRenderStatus,
+    WordDocumentPaginationStatus,
 };
 
 // Keep variants in alphabetical order.
@@ -333,7 +333,7 @@ impl WordLocationPart {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WordAttachedMedia {
     pub occurrence_id: String,
-    pub kind: WordMediaKind,
+    pub kind: MediaKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,8 +461,7 @@ pub struct WordMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pagination_status: Option<WordDocumentPaginationStatus>,
     /// Canonical Word container part (`body | table | header | footer | footnote | comment | textbox`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location_part: Option<WordLocationPart>,
+    pub location_part: WordLocationPart,
     /// Inclusive one-based `<w:body>/<w:p>` paragraph range aligned with `python-docx`
     /// (`doc.paragraphs[start - 1 .. end]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -476,7 +475,7 @@ pub struct WordMetadata {
     /// One-based cached page derived strictly from `<w:lastRenderedPageBreak/>`, omitted when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approx_page: Option<u32>,
-    /// Comment author when `location_part == Some(WordLocationPart::Comment)`.
+    /// Comment author when `location_part == WordLocationPart::Comment`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
 }
@@ -527,27 +526,10 @@ impl WordMetadata {
         (!segments.is_empty()).then(|| segments.join(" > "))
     }
 
-    /// Effective Word container part, inferring cleanly from `unit_kind` for legacy persisted records.
-    #[must_use]
-    pub fn effective_part(&self) -> WordLocationPart {
-        if let Some(part) = self.location_part {
-            return part;
-        }
-        match self.unit_kind {
-            WordUnitKind::Table => WordLocationPart::Table,
-            WordUnitKind::Footnote | WordUnitKind::Endnote => WordLocationPart::Footnote,
-            WordUnitKind::Section
-            | WordUnitKind::Body
-            | WordUnitKind::Formula
-            | WordUnitKind::MediaProxy
-            | WordUnitKind::Media => WordLocationPart::Body,
-        }
-    }
-
     /// Compact `python-docx`-aligned structural index (e.g. `p#42-45`, `table#2 r1-6`, `fn#1`).
     #[must_use]
     pub fn location_index(&self) -> Option<String> {
-        match self.effective_part() {
+        match self.location_part {
             WordLocationPart::Body => self.body_para_range.map(|(start, end)| {
                 if start == end {
                     format!("p#{start}")
@@ -556,9 +538,6 @@ impl WordMetadata {
                 }
             }),
             WordLocationPart::Table => {
-                let table_num = self
-                    .body_table_index
-                    .or_else(|| self.table_id.map(|id| id.saturating_add(1)));
                 let rows = self.table_row_range.map(|(start, end)| {
                     if start == end {
                         format!("r{start}")
@@ -566,7 +545,7 @@ impl WordMetadata {
                         format!("r{start}-{end}")
                     }
                 });
-                match (table_num, rows) {
+                match (self.body_table_index, rows) {
                     (Some(t), Some(r)) => Some(format!("table#{t} {r}")),
                     (Some(t), None) => Some(format!("table#{t}")),
                     (None, Some(r)) => Some(r),
@@ -593,7 +572,7 @@ impl WordMetadata {
     /// - `3. 违约责任 > 3.2.1 赔偿上限 | comment by Legal`
     #[must_use]
     pub fn location_label(&self) -> String {
-        let part = self.effective_part();
+        let part = self.location_part;
         let index = self.location_index();
         let part_segment = match part {
             WordLocationPart::Body => match index {

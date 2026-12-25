@@ -12,7 +12,7 @@ pub mod theme;
 
 use clap::ValueEnum;
 
-pub use authorization::use_fts_only;
+pub use authorization::{setup_authorization_data, use_fts_only};
 pub use managed_rg::{
     ManagedRgArgumentError, ParsedRgArgs, files_options, parse_byte_size, parse_managed_rg_args,
     parse_rg_args, takes_separate_value as managed_rg_takes_separate_value,

@@ -98,7 +98,7 @@ impl McpLocation {
                     Some(w) => Self::Docx {
                         label: w.location_label(),
                         section_path: w.section_path_segments(),
-                        part: w.effective_part().into(),
+                        part: w.location_part.into(),
                         index: w.location_index(),
                         author: w.author.clone(),
                         approx_page: w.approx_page,

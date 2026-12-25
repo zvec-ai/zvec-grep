@@ -545,7 +545,7 @@ async fn public_tool_preview_matches_cli_without_changing_retrieval() {
 #[test]
 fn t30_freshness_stays_fresh_when_word_extraction_warnings_exist() {
     use zg_engine::api::context::result::{
-        ContentRange, ContextMediaItem, LocalPageLocation, MediaRenderStatus, WordMediaKind,
+        ContentRange, ContextMediaItem, LocalPageLocation, MediaKind, MediaRenderStatus,
         WordPageCompleteness, WordPageUnavailableReason,
     };
 
@@ -569,7 +569,7 @@ fn t30_freshness_stays_fresh_when_word_extraction_warnings_exist() {
     item.excerpt_range = None;
     item.media.push(ContextMediaItem {
         occurrence_id: "occ-broken-eq".into(),
-        kind: WordMediaKind::Formula,
+        kind: MediaKind::Formula,
         blob_sha256: None,
         mime: None,
         width: None,
@@ -649,7 +649,7 @@ fn mcp_docx_location_object_matches_schema_and_silences_disabled_pagination() {
             WordMetadata {
                 heading: Some("3.2.1 赔偿上限".into()),
                 scope: Some("3. 违约责任".into()),
-                location_part: Some(WordLocationPart::Body),
+                location_part: WordLocationPart::Body,
                 body_para_range: Some((42, 45)),
                 approx_page: Some(8),
                 ..WordMetadata::default()
@@ -660,7 +660,7 @@ fn mcp_docx_location_object_matches_schema_and_silences_disabled_pagination() {
             WordMetadata {
                 heading: Some("3.2.1 赔偿上限".into()),
                 scope: Some("3. 违约责任".into()),
-                location_part: Some(WordLocationPart::Table),
+                location_part: WordLocationPart::Table,
                 body_table_index: Some(2),
                 table_row_range: Some((1, 6)),
                 ..WordMetadata::default()
@@ -671,7 +671,7 @@ fn mcp_docx_location_object_matches_schema_and_silences_disabled_pagination() {
             WordMetadata {
                 heading: Some("3.2.1 赔偿上限".into()),
                 scope: Some("3. 违约责任".into()),
-                location_part: Some(WordLocationPart::Comment),
+                location_part: WordLocationPart::Comment,
                 author: Some("Legal".into()),
                 ..WordMetadata::default()
             },

@@ -3376,8 +3376,8 @@ fn format_media_location(
 
 fn media_result_to_tool_result(media: &ReadMediaResult) -> CallToolResult {
     let kind = match media.kind {
-        zg_engine::api::context::result::WordMediaKind::Image => "image",
-        zg_engine::api::context::result::WordMediaKind::Formula => "formula",
+        zg_engine::api::context::result::MediaKind::Image => "image",
+        zg_engine::api::context::result::MediaKind::Formula => "formula",
     };
     let rendition = match media.rendition {
         MediaRendition::Preview => "preview",
@@ -6298,7 +6298,7 @@ mod tests {
             result::{
                 ContentRange, ContextCoverage, ContextDiagnostics, ContextItem, ContextItemKind,
                 ContextItemStatus, ContextMediaItem, ContextResult, ContextSource,
-                LocalPageLocation, MatchedBy, MediaLocation, MediaRenderStatus, WordMediaKind,
+                LocalPageLocation, MatchedBy, MediaKind, MediaLocation, MediaRenderStatus,
                 WordPageLocatorMethod,
             },
             stage_trace::StageTrace,
@@ -6335,7 +6335,7 @@ mod tests {
             source_page_spans: Vec::new(),
             media: vec![ContextMediaItem {
                 occurrence_id: "occ:0".to_owned(),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 handle: Some("zgmv1.dummy.handle".to_owned()),
                 workspace_root: Some(PathBuf::from("/ws")),
                 blob_sha256: Some("a".repeat(64)),
@@ -6459,7 +6459,7 @@ mod tests {
         use zg_engine::api::context::result::{
             ContentRange, ContextCoverage, ContextDiagnostics, ContextItem, ContextItemKind,
             ContextItemStatus, ContextMediaItem, ContextPageSpan, ContextResult, ContextSource,
-            LocalPageLocation, MatchedBy, MediaLocation, MediaRenderStatus, WordMediaKind,
+            LocalPageLocation, MatchedBy, MediaKind, MediaLocation, MediaRenderStatus,
             WordPageCompleteness, WordPageLocatorMethod,
         };
 
@@ -6889,7 +6889,7 @@ mod tests {
         let mk_media =
             |occ: &str, caption: &str, handle: &str, sha_char: char, page: u32| ContextMediaItem {
                 occurrence_id: occ.to_owned(),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 handle: Some(handle.to_owned()),
                 workspace_root: Some(PathBuf::from("/ws")),
                 blob_sha256: Some(sha_char.to_string().repeat(64)),

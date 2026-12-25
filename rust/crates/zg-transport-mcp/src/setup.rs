@@ -615,20 +615,11 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
         }
         Phase::Authorization { target, .. } => (
             format!(
-                "Allow remote embedding for {}? {} at {} may receive selected workspace {}. API charges may apply. Allow once covers this background build only. {} Cancel to exit.",
+                "Allow remote embedding for {}? {} at {} may receive {}. API charges may apply. Allow once covers this background build only. {} Cancel to exit.",
                 zg_app::output_path(&target.root).display(),
                 target.model,
                 target.endpoint,
-                if target
-                    .data_scopes
-                    .contains(&authorization::AuthorizationDataScope::DocumentMedia)
-                {
-                    "text, embedded document images and rendered formulas (document_media)"
-                } else if target.images {
-                    "text and images"
-                } else {
-                    "text"
-                },
+                zg_app::setup_authorization_data(target, false),
                 consent::WORKSPACE_SCOPE,
             ),
             json!({"type": "object", "properties": {"decision": choice_property("Remote embedding authorization", &[

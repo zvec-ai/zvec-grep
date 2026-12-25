@@ -33,10 +33,6 @@ pub enum AuthorizationDataScope {
     DocumentMedia,
 }
 
-fn default_legacy_data_scopes() -> Vec<AuthorizationDataScope> {
-    vec![AuthorizationDataScope::TextCode]
-}
-
 /// Required data scopes for indexing/refreshing workspace content with `model` when
 /// document media (embedded images / rendered formulas / standalone images) are present.
 #[must_use]
@@ -196,7 +192,6 @@ pub struct IndexAuthorization {
     pub model: String,
     pub endpoint: String,
     pub endpoint_host: String,
-    #[serde(default = "default_legacy_data_scopes")]
     pub data_scopes: Vec<AuthorizationDataScope>,
 }
 
@@ -442,7 +437,7 @@ fn authorization_for_model(
     let workspace_roots = vec![root.clone()];
     Ok(Some(IndexAuthorization {
         images,
-        data_scopes: default_legacy_data_scopes(),
+        data_scopes: vec![AuthorizationDataScope::TextCode],
         index_dir: options.index_dir.clone(),
         root,
         workspace_roots,
@@ -936,7 +931,6 @@ struct ScopedGrant {
     scope: String,
     model: String,
     endpoint: String,
-    #[serde(default = "default_legacy_data_scopes")]
     data_scopes: Vec<AuthorizationDataScope>,
 }
 
@@ -1022,7 +1016,7 @@ pub fn grant_with_scopes(
         }),
     )?;
     let mut scopes = if data_scopes.is_empty() {
-        default_legacy_data_scopes()
+        vec![AuthorizationDataScope::TextCode]
     } else {
         data_scopes.to_vec()
     };
@@ -2592,13 +2586,9 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn t24_legacy_text_grant_and_onetime_text_grant_require_document_media_consent_for_multimodal()
-    {
+    fn t24_text_grants_require_separate_document_media_consent() {
         let dir = tempfile::tempdir().expect("ws");
         let root = fs::canonicalize(dir.path()).expect("canon");
-        let layout = WorkspaceLayout::new(&root).expect("layout");
-        ensure_directory(layout.storage_dir()).expect("dir");
-        let username = authorization_username().expect("user");
         let endpoint = "https://example.test/multimodal";
         let model = "qwen/qwen3-vl-embedding";
 
@@ -2632,50 +2622,10 @@ mod tests {
         let required = required_data_scopes_for_workspace(&root, model);
         assert!(required.contains(&AuthorizationDataScope::DocumentMedia));
 
-        // 3. Write a legacy v1 authorization.json WITHOUT `data_scopes` (must deserialize as [TextCode] only!).
-        let legacy_json = serde_json::json!([{
-            "version": 1,
-            "root": root,
-            "username": username,
-            "capability": "embedding",
-            "scope": "workspace",
-            "model": model,
-            "endpoint": endpoint,
-        }]);
-        fs::write(
-            layout.authorization_path(),
-            serde_json::to_vec_pretty(&legacy_json).expect("json"),
-        )
-        .expect("write legacy");
-
-        let legacy: Vec<ScopedGrant> = serde_json::from_value(legacy_json).expect("decode");
-        assert!(read_grants(&root).expect("read").is_empty());
-        assert_eq!(
-            legacy[0].data_scopes,
-            vec![AuthorizationDataScope::TextCode]
-        );
-
-        // Neither text nor document media can be uploaded until consent is renewed.
-        require_with_targets_and_scopes(
-            &root,
-            model,
-            endpoint,
-            false,
-            false,
-            &[],
-            &[AuthorizationDataScope::TextCode],
-        )
-        .expect_err("legacy grants require fresh consent");
-        let err =
-            require_with_targets_and_scopes(&root, model, endpoint, false, false, &[], &required)
-                .expect_err("legacy text grant must not cover document_media");
-        assert_eq!(err.code(), EngineError::PERMISSION_DENIED);
-        assert!(err.message().contains("document_media"));
-
-        // 4. Legacy boolean `--allow-remote` (`allow_remote_text = true`) MUST NOT authorize DocumentMedia (S02)!
+        // 3. Text consent via `--allow-remote` must not authorize document media (S02).
         let err =
             require_with_targets_and_scopes(&root, model, endpoint, true, false, &[], &required)
-                .expect_err("legacy --allow-remote must NOT bypass document_media");
+                .expect_err("--allow-remote must NOT bypass document_media");
         assert_eq!(err.code(), EngineError::PERMISSION_DENIED);
         assert!(err.message().contains("document_media"));
 
@@ -2700,12 +2650,12 @@ mod tests {
                 .contains(&AuthorizationDataScope::DocumentMedia)
         );
 
-        // 5. Default `grant()` grants TextCode only and MUST NOT authorize DocumentMedia (S02)!
+        // 4. A persisted text grant must not authorize document media (S02).
         grant_with_scopes(
             &root,
             Some(model),
             Some(endpoint),
-            &default_legacy_data_scopes(),
+            &[AuthorizationDataScope::TextCode],
         )
         .expect("default grant");
         assert!(
@@ -2713,7 +2663,7 @@ mod tests {
                 .is_err()
         );
 
-        // 6. One-time target with only TextCode also MUST NOT authorize DocumentMedia (C4)!
+        // 5. One-time target with only TextCode also MUST NOT authorize DocumentMedia (C4)!
         let text_only_target = IndexAuthorization {
             images: false,
             index_dir: None,
@@ -2737,7 +2687,7 @@ mod tests {
             .is_err()
         );
 
-        // 7. Explicit one-time `allow_remote_media` or scoped `media_target` passes, and `grant_with_scopes` persists!
+        // 6. Explicit one-time `allow_remote_media` or scoped `media_target` passes, and `grant_with_scopes` persists!
         require_with_targets_and_scopes(&root, model, endpoint, false, true, &[], &required)
             .expect("explicit allow_remote_media passes");
         let media_target = IndexAuthorization {

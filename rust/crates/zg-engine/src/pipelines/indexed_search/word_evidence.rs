@@ -16,6 +16,7 @@ use crate::{
 };
 
 use super::pipeline::{SearchEvidence, SearchHit};
+use crate::pipelines::fts::{AlignedBody, aligned_bodies};
 
 /// Computed Word evidence, aggregated excerpt range, and deduplicated match ranges for one hit.
 pub(super) struct WordHitEvidenceSummary {
@@ -50,13 +51,30 @@ pub(super) fn build_word_hit_evidence(
         .word_source_map()
         .map_or(0usize, |m| m.document_start);
 
+    let aligned = if hit
+        .evidence
+        .iter()
+        .any(|ev| ev.path == ContextRouteMode::Fts)
+    {
+        aligned_bodies(
+            std::slice::from_ref(&hit.entity),
+            fts_config.map_or("standard", |cfg| cfg.tokenizer.as_str()),
+        )?
+    } else {
+        std::collections::HashMap::new()
+    };
     for ev in &hit.evidence {
         let original_query_group_id = ev
             .original_group_id
             .clone()
             .unwrap_or_else(|| fallback_group_id.to_owned());
-        let (entry, ev_agg, span_bounds) =
-            evaluate_single_evidence(hit, ev, original_query_group_id, fts_config)?;
+        let (entry, ev_agg, span_bounds) = evaluate_single_evidence(
+            hit,
+            ev,
+            original_query_group_id,
+            fts_config,
+            aligned.get(&ev.fragment.id),
+        )?;
         for mr in &entry.match_ranges {
             all_match_ranges.push(mr.clone());
         }
@@ -110,6 +128,7 @@ fn evaluate_single_evidence(
     ev: &SearchEvidence,
     original_query_group_id: String,
     fts_config: Option<&FtsConfig>,
+    aligned: Option<&AlignedBody>,
 ) -> EngineResult<EvaluatedEvidence> {
     let entity = &hit.entity;
     let field_origin = ev.fragment.field_origin;
@@ -229,9 +248,18 @@ fn evaluate_single_evidence(
     }
 
     // 4. FTS route on verbatim Word text: analyzer-aligned exact UTF-8 re-verification (D03 / D04).
-    let frag_slice = crate::utils::slice_text(text, frag_start, frag_end)?;
+    let (frag_slice, fts_start) = match aligned {
+        Some(AlignedBody {
+            start,
+            content: Content::Text(body),
+        }) => (body.as_str(), *start),
+        _ => (
+            crate::utils::slice_text(text, frag_start, frag_end)?,
+            frag_start,
+        ),
+    };
     if let Some(verified_spans) =
-        locate_verified_fts_spans(frag_slice, frag_start, &ev.query, fts_config)
+        locate_verified_fts_spans(frag_slice, fts_start, &ev.query, fts_config)
     {
         let mut agg: Option<PageLocateAggregate> = None;
         let mut match_ranges = Vec::with_capacity(verified_spans.len());
@@ -315,7 +343,7 @@ fn evaluate_single_evidence(
         entity,
         map,
         text,
-        frag_start..frag_end,
+        (fts_start, frag_slice),
         field_origin,
         &ev.query,
         fts_config,
@@ -345,7 +373,7 @@ fn resolve_fallback_fts_field_origin(
     entity: &crate::domain::IndexedEntity,
     map: &WordSourceMap,
     text: &str,
-    frag_range: ByteSpan<usize>,
+    (fts_start, frag_slice): (usize, &str),
     explicit_origin: Option<WordFieldOrigin>,
     query: &str,
     fts_config: Option<&FtsConfig>,
@@ -368,7 +396,6 @@ fn resolve_fallback_fts_field_origin(
     };
 
     if let Some(ref prefix) = injected_prefix {
-        let frag_slice = text.get(frag_range.clone()).unwrap_or("");
         let body_match = query_may_match_text_under_fts(frag_slice, query, fts_config);
         let heading_match = query_may_match_text_under_fts(prefix, query, fts_config);
         if body_match == QueryTextMatch::ProvenNone && heading_match == QueryTextMatch::VerifiedFull
@@ -381,7 +408,9 @@ fn resolve_fallback_fts_field_origin(
         }
     }
 
-    explicit_origin.or_else(|| resolve_unique_origin_in_span(map, text, frag_range))
+    explicit_origin.or_else(|| {
+        resolve_unique_origin_in_span(map, text, fts_start..fts_start + frag_slice.len())
+    })
 }
 
 fn span_overlaps_synthetic(map: &WordSourceMap, span: &ByteSpan<usize>) -> bool {
@@ -1002,9 +1031,9 @@ mod tests {
         api::context::result::MatchedBy,
         domain::{
             ByteRange, Entity, EntityFragment, EntityId, FileId, FileIndexStatus, FileRecord,
-            FileSnapshot, FragmentId, LocalPageLocation, MediaEntityRef, SourcePath,
-            WordDocumentPaginationStatus, WordFieldOrigin, WordMediaKind, WordMetadata,
-            WordPageLocatorMethod, WordRange, WordSourceMap, WordSourcePart, WordUnitKind,
+            FileSnapshot, FragmentId, LocalPageLocation, MediaEntityRef, MediaKind, SourcePath,
+            WordDocumentPaginationStatus, WordFieldOrigin, WordMetadata, WordPageLocatorMethod,
+            WordRange, WordSourceMap, WordSourcePart, WordUnitKind,
         },
     };
 
@@ -1077,6 +1106,85 @@ mod tests {
         LocalPageLocation::VerifiedSpan {
             pages: vec![page],
             method: WordPageLocatorMethod::DirectLayout,
+        }
+    }
+
+    #[test]
+    fn word_fts_uses_whole_tokens_and_only_literal_pipes_for_index_and_evidence() {
+        let text = "| unemployment tail | |";
+        let part = |range, origin| WordSourcePart {
+            range,
+            block_id: u32::from(origin == WordFieldOrigin::TableCell),
+            origin,
+            location: verified(4),
+        };
+        let parts = vec![
+            part(0..2, WordFieldOrigin::SyntheticSeparator),
+            part(2..21, WordFieldOrigin::TableCell),
+            part(21..23, WordFieldOrigin::SyntheticSeparator),
+        ];
+        let byte = |s, e| (Range::Byte(ByteRange::new(s, e).expect("range")), None);
+        let (entity, fragments) = make_word_entity(
+            text,
+            parts,
+            WordMetadata::default(),
+            vec![byte(0, 4), byte(4, 23)],
+        );
+        for tokenizer in ["whitespace", "standard", "ngram"] {
+            let aligned = aligned_bodies(std::slice::from_ref(&entity), tokenizer).expect("bodies");
+            let body = |index: usize| {
+                let Content::Text(value) = &aligned[&fragments[index].id].content else {
+                    panic!("expected text")
+                };
+                value.as_str()
+            };
+            if tokenizer == "ngram" {
+                assert_eq!(body(0).trim(), "un");
+                assert_eq!(body(1).trim(), "employment tail |");
+                continue;
+            }
+            assert_eq!(body(0).trim(), "unemployment");
+            assert_eq!(body(1).trim(), "tail |");
+            let config = FtsConfig {
+                tokenizer: tokenizer.into(),
+                ..FtsConfig::default()
+            };
+            let evidence = |index: usize, query: &str| {
+                let hit = SearchHit {
+                    entity: entity.search_projection(),
+                    file: dummy_file("split.docx"),
+                    evidence: vec![SearchEvidence {
+                        fragment: fragments[index].clone(),
+                        path: ContextRouteMode::Fts,
+                        route_id: "fts".into(),
+                        query: query.into(),
+                        original_group_id: None,
+                    }],
+                    nested_excerpt: None,
+                    covered_hits: Vec::new(),
+                    rank: 1,
+                    score: 1.0,
+                    matched_by: MatchedBy::Fts,
+                    trace: None,
+                };
+                build_word_hit_evidence(&hit, "q", Some(&config)).expect("evidence")
+            };
+            let offsets = |result: WordHitEvidenceSummary| {
+                let [
+                    ContentRange::Word {
+                        start_byte_offset,
+                        end_byte_offset,
+                        ..
+                    },
+                ] = result.match_ranges.as_slice()
+                else {
+                    panic!("expected one Word match")
+                };
+                (*start_byte_offset, *end_byte_offset)
+            };
+            assert_eq!(offsets(evidence(0, "unemployment")), (2, 14));
+            assert!(evidence(1, "employment").match_ranges.is_empty());
+            assert_eq!(offsets(evidence(1, "tail")), (15, 19));
         }
     }
 
@@ -1290,7 +1398,7 @@ mod tests {
         }));
         let media_content = Content::MediaRef(MediaEntityRef {
             occurrence_id: "doc_occ:0".to_owned(),
-            kind: WordMediaKind::Formula,
+            kind: MediaKind::Formula,
             blob_sha256: crate::utils::sha256_hex(b"formula-png"),
             mime: "image/png".to_owned(),
             width: 200,
@@ -1372,7 +1480,7 @@ mod tests {
             logical_header_rows: None,
             attached_media: vec![crate::domain::WordAttachedMedia {
                 occurrence_id: "doc_occ:0".to_owned(),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: Some("deadbeef".to_owned()),
                 mime: Some("image/png".to_owned()),
                 width: Some(100),

@@ -1,16 +1,16 @@
 //! Footnote (`word/footnotes.xml`) and endnote (`word/endnotes.xml`) extraction.
 //!
-//! Filters notes strictly by `w:type` (skipping ONLY `separator`, `continuationSeparator`,
+//! Filters cited notes by `w:type` (skipping `separator`, `continuationSeparator`,
 //! and `continuationNotice`). Never filters by `id <= 0` so valid `type="normal"` footnotes
 //! with `id="0"` or negative IDs are preserved with their own per-part `.rels` resolution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use quick_xml::events::Event;
 
-use crate::docx::WordNote;
 use crate::docx::body::{StoryContext, parse_story_blocks_with_mc};
+use crate::docx::{WordBlock, WordNote};
 use crate::error::Result;
 use crate::opc::rels::PartRelationships;
 use crate::xml::{
@@ -26,12 +26,32 @@ struct ActiveNote {
     mc_snapshot: McSnapshot,
 }
 
+/// Collect references after revision resolution, before note media can be registered.
+pub(super) fn collect_citations(blocks: &[WordBlock], cited: &mut HashSet<(bool, i64)>) {
+    for block in blocks {
+        match block {
+            WordBlock::Paragraph(p) => {
+                cited.extend(p.footnote_refs.iter().map(|r| (false, r.id)));
+                cited.extend(p.endnote_refs.iter().map(|r| (true, r.id)));
+            }
+            WordBlock::TextBox { blocks, .. } => collect_citations(blocks, cited),
+            WordBlock::Table(table) => {
+                for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                    collect_citations(&cell.blocks, cited);
+                }
+            }
+            WordBlock::Formula(_) => {}
+        }
+    }
+}
+
 /// Parse `word/footnotes.xml` or `word/endnotes.xml` using its own part-level relationships.
 pub fn parse_notes_part(
     xml: &str,
     part: &str,
     part_rels: &PartRelationships,
     is_endnote: bool,
+    cited: &HashSet<(bool, i64), impl std::hash::BuildHasher>,
     budget: &mut XmlBudget,
     story_ctx: &mut StoryContext<'_>,
 ) -> Result<Vec<WordNote>> {
@@ -73,6 +93,7 @@ pub fn parse_notes_part(
                     if !is_separator
                         && let Some(id) = attr_val(&attrs, OoxmlNs::Word, "id", true)
                             .and_then(|s| s.trim().parse::<i64>().ok())
+                        && cited.contains(&(is_endnote, id))
                     {
                         cur_note = Some(ActiveNote {
                             id,

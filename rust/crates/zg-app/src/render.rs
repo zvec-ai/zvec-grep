@@ -1243,7 +1243,7 @@ mod output_tests {
     #[allow(clippy::too_many_lines)]
     fn t06_t17_word_short_preview_marks_top_truncation_media_and_rg_windows() {
         use zg_engine::api::context::result::{
-            ContextMediaItem, LocalPageLocation, MediaRenderStatus, WordMediaKind, WordMetadata,
+            ContextMediaItem, LocalPageLocation, MediaKind, MediaRenderStatus, WordMetadata,
             WordPageCompleteness, WordPageLocatorMethod, WordPageUnavailableReason, WordUnitKind,
         };
 
@@ -1286,7 +1286,7 @@ mod output_tests {
         item.embedding_truncated = true;
         item.media = vec![ContextMediaItem {
             occurrence_id: "occ-formula-1".into(),
-            kind: WordMediaKind::Formula,
+            kind: MediaKind::Formula,
             blob_sha256: Some("b".repeat(64)),
             mime: Some("image/png".into()),
             width: Some(240),
@@ -1539,7 +1539,7 @@ mod output_tests {
             WordMetadata {
                 heading: Some("3.2.1 赔偿上限".into()),
                 scope: Some("3. 违约责任".into()),
-                location_part: Some(WordLocationPart::Body),
+                location_part: WordLocationPart::Body,
                 body_para_range: Some((42, 45)),
                 approx_page: Some(8),
                 ..WordMetadata::default()
@@ -1551,7 +1551,7 @@ mod output_tests {
             WordMetadata {
                 heading: Some("3.2.1 赔偿上限".into()),
                 scope: Some("3. 违约责任".into()),
-                location_part: Some(WordLocationPart::Table),
+                location_part: WordLocationPart::Table,
                 body_table_index: Some(2),
                 table_row_range: Some((1, 6)),
                 ..WordMetadata::default()
@@ -1563,7 +1563,7 @@ mod output_tests {
             WordMetadata {
                 heading: Some("3.2.1 赔偿上限".into()),
                 scope: Some("3. 违约责任".into()),
-                location_part: Some(WordLocationPart::Comment),
+                location_part: WordLocationPart::Comment,
                 author: Some("Legal".into()),
                 ..WordMetadata::default()
             },
@@ -1615,7 +1615,7 @@ mod output_tests {
     #[allow(clippy::too_many_lines)]
     fn indexed_word_result_with_media() -> ContextResult {
         use zg_engine::api::context::result::{
-            ContextMediaItem, ContextPageSpan, LocalPageLocation, MediaRenderStatus, WordMediaKind,
+            ContextMediaItem, ContextPageSpan, LocalPageLocation, MediaKind, MediaRenderStatus,
             WordMetadata, WordPageCompleteness, WordPageLocatorMethod,
         };
 
@@ -1640,7 +1640,7 @@ mod output_tests {
 
         let make_media = |occ: &str, sha: &str, handle: &str| ContextMediaItem {
             occurrence_id: occ.to_owned(),
-            kind: WordMediaKind::Image,
+            kind: MediaKind::Image,
             handle: Some(handle.to_owned()),
             workspace_root: None,
             blob_sha256: Some(sha.to_owned()),

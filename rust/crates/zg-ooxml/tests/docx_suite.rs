@@ -481,6 +481,78 @@ fn f04_f21_drawings_hidden_ole_exclusion_and_textbox() {
 }
 
 #[test]
+fn effective_view_excludes_hidden_boxes_deleted_cells_and_uncited_note_media() {
+    let image =
+        r#"<w:r><w:drawing><wp:inline><a:blip r:embed="rImg"/></wp:inline></w:drawing></w:r>"#;
+    let body = format!(
+        r#"<w:p>
+          <w:r><w:drawing><wp:anchor><wp:docPr hidden="1"/>
+            <w:txbxContent><w:p><w:r><w:t>HiddenBox</w:t></w:r>{image}</w:p></w:txbxContent>
+          </wp:anchor></w:drawing></w:r>
+          <w:del><w:r><w:footnoteReference w:id="1"/></w:r></w:del>
+          <w:r><w:rPr><w:vanish/></w:rPr><w:endnoteReference w:id="2"/></w:r>
+        </w:p>
+        <w:tbl><w:tr>
+          <w:tc><w:tcPr><w:cellDel/></w:tcPr><w:p><w:r><w:t>DeletedCell</w:t>
+            <w:footnoteReference w:id="1"/></w:r>{image}</w:p></w:tc>
+          <w:tc><w:tcPr><w:tcPrChange><w:tcPr><w:cellDel/></w:tcPr></w:tcPrChange></w:tcPr>
+            <w:p><w:r><w:t>Visible</w:t><w:footnoteReference w:id="2"/>
+            <w:endnoteReference w:id="1"/></w:r></w:p></w:tc>
+        </w:tr></w:tbl>"#
+    );
+    let footnotes = format!(
+        r#"<w:footnotes xmlns:w="{W_NS}" xmlns:r="{R_NS}" xmlns:a="{A_NS}" xmlns:wp="{WP_NS}">
+          <w:footnote w:id="1"><w:p><w:r><w:t>DeletedNote</w:t></w:r>{image}</w:p></w:footnote>
+          <w:footnote w:id="2"><w:p><w:r><w:t>VisibleFootnote</w:t></w:r></w:p></w:footnote>
+        </w:footnotes>"#
+    );
+    let endnotes = format!(
+        r#"<w:endnotes xmlns:w="{W_NS}">
+          <w:endnote w:id="1"><w:p><w:r><w:t>VisibleEndnote</w:t></w:r></w:p></w:endnote>
+          <w:endnote w:id="2"><w:p><w:r><w:t>HiddenNote</w:t></w:r></w:p></w:endnote>
+        </w:endnotes>"#
+    );
+    let img_rel =
+        format!(r#"<Relationship Id="rImg" Type="{R_NS}/image" Target="media/img.png"/>"#);
+    let main_rels = format!(
+        r#"{img_rel}<Relationship Id="rEnd" Type="{R_NS}/endnotes" Target="endnotes.xml"/>"#
+    );
+    let note_rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{img_rel}</Relationships>"#
+    );
+    let bytes = make_docx(
+        &body,
+        None,
+        None,
+        Some(&footnotes),
+        &main_rels,
+        &[
+            ("word/endnotes.xml", endnotes.as_bytes()),
+            ("word/_rels/footnotes.xml.rels", note_rels.as_bytes()),
+            ("word/media/img.png", &tiny_png(4, 4)),
+        ],
+    );
+    let doc = parse_docx(&bytes, &OoxmlLimits::default())
+        .expect("docx")
+        .document;
+    assert!(doc.referenced_media_parts.is_empty());
+    assert!(
+        !doc.blocks
+            .iter()
+            .any(|b| matches!(b, WordBlock::TextBox { .. }))
+    );
+    let Some(WordBlock::Table(table)) = doc.blocks.last() else {
+        panic!("table missing")
+    };
+    assert_eq!(table.rows[0].cells.len(), 1);
+    assert!(
+        matches!(&table.rows[0].cells[0].blocks[..], [WordBlock::Paragraph(p)] if p.text == "Visible")
+    );
+    assert_eq!(doc.footnotes.iter().map(|n| n.id).collect::<Vec<_>>(), [2]);
+    assert_eq!(doc.endnotes.iter().map(|n| n.id).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
 fn f05_f19_f25_footnotes_rid_collision_negative_id_and_multi_equation_omml_png() {
     let footnotes = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>

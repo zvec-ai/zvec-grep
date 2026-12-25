@@ -70,7 +70,7 @@ fn span((first, last): (u32, u32)) -> String {
 }
 
 fn write_part(writer: &mut impl Write, word: &WordMetadata) -> io::Result<()> {
-    let part = word.effective_part();
+    let part = word.location_part;
     if part == WordLocationPart::Footnote && word.unit_kind == WordUnitKind::Endnote {
         write!(writer, "endnote")?;
     } else {
@@ -83,10 +83,7 @@ fn write_part(writer: &mut impl Write, word: &WordMetadata) -> io::Result<()> {
             }
         }
         WordLocationPart::Table => {
-            if let Some(index) = word
-                .body_table_index
-                .or_else(|| word.table_id.map(|id| id.saturating_add(1)))
-            {
+            if let Some(index) = word.body_table_index {
                 write!(writer, " index={index}")?;
             }
             if let Some(rows) = word.table_row_range {
@@ -143,4 +140,23 @@ pub(crate) fn write_fields(
         None => {}
     }
     writeln!(writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_table_without_a_body_ordinal_does_not_expose_its_internal_id() {
+        let word = WordMetadata {
+            location_part: WordLocationPart::Table,
+            table_id: Some(0),
+            table_row_range: Some((1, 2)),
+            ..WordMetadata::default()
+        };
+        let mut output = Vec::new();
+        write_part(&mut output, &word).expect("table location");
+        assert_eq!(output, b"table rows=1-2");
+        assert_eq!(word.location_index().as_deref(), Some("r1-2"));
+    }
 }

@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn t18_read_media_command_and_reply_round_trip() {
         use zg_engine::api::{
-            context::result::{LocalPageLocation, WordMediaKind, WordPageLocatorMethod},
+            context::result::{LocalPageLocation, MediaKind, WordPageLocatorMethod},
             media::{MediaRendition, ReadMediaOptions, ReadMediaResult},
         };
 
@@ -562,7 +562,7 @@ mod tests {
         let reply = super::DaemonReply::ReadMedia(Box::new(ReadMediaResult {
             relative_path: "spec.docx".into(),
             occurrence_id: "occ-1".into(),
-            kind: WordMediaKind::Formula,
+            kind: MediaKind::Formula,
             blob_sha256: "a".repeat(64),
             mime: "image/png".into(),
             width: 320,

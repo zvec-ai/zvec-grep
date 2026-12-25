@@ -24,9 +24,9 @@ use zg_ooxml::{WordBlock, WordFormulaBlock, WordMediaAnchor, WordParagraph};
 
 use crate::EngineError;
 use crate::domain::{
-    Content, EntityMetadata, EntitySourceMap, LocalPageLocation, MediaEntityRef, MediaOccurrence,
-    MediaRenderStatus, Range, WordAttachedMedia, WordEntityHyperlink, WordFieldOrigin,
-    WordLocationPart, WordMediaKind, WordMetadata, WordNoteCitation, WordRange, WordSourceMap,
+    Content, EntityMetadata, EntitySourceMap, LocalPageLocation, MediaEntityRef, MediaKind,
+    MediaOccurrence, MediaRenderStatus, Range, WordAttachedMedia, WordEntityHyperlink,
+    WordFieldOrigin, WordLocationPart, WordMetadata, WordNoteCitation, WordRange, WordSourceMap,
     WordSourcePart, WordTableCellMeta, WordTableMeta, WordUnitKind,
 };
 use crate::extraction::chunking::text_fragments;
@@ -351,7 +351,7 @@ fn extract_document(
                 note_citations: section_note_citations,
                 note_id: None,
                 pagination_status: Some(source.pagination.document_status.clone()),
-                location_part: Some(location_part),
+                location_part,
                 body_para_range,
                 body_table_index,
                 table_row_range,
@@ -459,7 +459,7 @@ fn extract_document(
             note_citations: Vec::new(),
             note_id: Some(note.note_id),
             pagination_status: Some(source.pagination.document_status.clone()),
-            location_part: Some(WordLocationPart::Footnote),
+            location_part: WordLocationPart::Footnote,
             body_para_range: None,
             body_table_index: None,
             table_row_range: None,
@@ -529,8 +529,8 @@ fn extract_document(
                 unit_ordinal = unit_ordinal.saturating_add(1);
 
                 let unit_kind = match occ.kind {
-                    WordMediaKind::Image => WordUnitKind::Media,
-                    WordMediaKind::Formula => WordUnitKind::Formula,
+                    MediaKind::Image => WordUnitKind::Media,
+                    MediaKind::Formula => WordUnitKind::Formula,
                 };
                 entities.push(ExtractedEntity {
                     source_range: range,
@@ -601,8 +601,8 @@ fn emit_text_media_proxy(
         return;
     }
     let origin = match occ.kind {
-        WordMediaKind::Formula => WordFieldOrigin::FormulaLinear,
-        WordMediaKind::Image => WordFieldOrigin::AltText,
+        MediaKind::Formula => WordFieldOrigin::FormulaLinear,
+        MediaKind::Image => WordFieldOrigin::AltText,
     };
     let word_loc = occ
         .location
@@ -656,7 +656,7 @@ fn emit_text_media_proxy(
 fn build_media_proxy_text(occ: &MediaOccurrence) -> Option<String> {
     let mut parts = Vec::new();
     match occ.kind {
-        WordMediaKind::Formula => {
+        MediaKind::Formula => {
             if let Some(ref lin) = occ.formula_linear
                 && !lin.trim().is_empty()
             {
@@ -668,7 +668,7 @@ fn build_media_proxy_text(occ: &MediaOccurrence) -> Option<String> {
                 parts.push(lbl.trim().to_owned());
             }
         }
-        WordMediaKind::Image => {
+        MediaKind::Image => {
             if let Some(ref title) = occ.title
                 && !title.trim().is_empty()
             {
@@ -1778,7 +1778,7 @@ fn register_image_anchor(
     ctx.occurrences.push(PositionedOccurrence {
         occurrence: MediaOccurrence {
             occurrence_id: anchor.occurrence_id.clone(),
-            kind: WordMediaKind::Image,
+            kind: MediaKind::Image,
             blob_sha256,
             mime,
             width,
@@ -1848,7 +1848,7 @@ fn register_formula_occurrence(
     ctx.occurrences.push(PositionedOccurrence {
         occurrence: MediaOccurrence {
             occurrence_id: formula.occurrence_id.clone(),
-            kind: WordMediaKind::Formula,
+            kind: MediaKind::Formula,
             blob_sha256,
             mime,
             width,

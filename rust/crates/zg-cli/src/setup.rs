@@ -645,17 +645,7 @@ pub fn prompt_setup_authorization(
             format!("  Endpoint   {}", target.endpoint),
             format!(
                 "  May send   {}",
-                match (target.images, query_after) {
-                    (_, _)
-                        if target.data_scopes.contains(
-                            &zg_engine::authorization::AuthorizationDataScope::DocumentMedia
-                        ) =>
-                        "selected workspace text, embedded images and rendered formula PNGs (document_media)",
-                    (true, true) => "workspace text, images and query text",
-                    (true, false) => "workspace text and images",
-                    (false, true) => "selected workspace text and query text",
-                    (false, false) => "selected workspace text",
-                }
+                zg_app::setup_authorization_data(target, query_after)
             ),
             "  ! API charges may apply.".into(),
             String::new(),

@@ -517,7 +517,7 @@ fn version_mismatch_rebuild_uses_current_fts_defaults_in_direct_and_server_modes
         assert!(String::from_utf8_lossy(&refresh.stderr).contains("--rebuild"));
         fixture.success(&["--index", "--rebuild", "--mode", mode]);
         let rebuilt = read_manifest();
-        assert_eq!(rebuilt["indexVersion"], 4);
+        assert_eq!(rebuilt["indexVersion"], 3);
         assert_ne!(rebuilt["storageGeneration"], previous["storageGeneration"]);
         assert_eq!(
             rebuilt["index"]["descriptor"]["fts"],

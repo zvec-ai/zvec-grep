@@ -385,8 +385,8 @@ pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {
 mod tests {
     use super::*;
     use crate::domain::{
-        FileId, FileIndexStatus, FileSnapshot, LocalPageLocation, MediaOccurrence,
-        MediaRenderStatus, SourcePath, WordMediaKind, WordPageUnavailableReason,
+        FileId, FileIndexStatus, FileSnapshot, LocalPageLocation, MediaKind, MediaOccurrence,
+        MediaRenderStatus, SourcePath, WordPageUnavailableReason,
     };
     use crate::utils::sha256_hex;
 
@@ -407,7 +407,7 @@ mod tests {
         .expect("file");
         record.set_media_occurrences(vec![MediaOccurrence {
             occurrence_id: "doc_occ:0".to_owned(),
-            kind: WordMediaKind::Image,
+            kind: MediaKind::Image,
             blob_sha256: Some(sha.to_owned()),
             mime: Some("image/png".to_owned()),
             width: Some(16),

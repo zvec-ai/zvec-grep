@@ -1587,7 +1587,7 @@ fn prepare_fragments(
     max_chars: Option<usize>,
     tokenizer: &str,
 ) -> Result<Vec<PreparedFragment>, EngineError> {
-    let aligned = super::fts::aligned_bodies(entities, tokenizer)?;
+    let aligned = crate::pipelines::fts::aligned_bodies(entities, tokenizer)?;
     entities
         .iter()
         .flat_map(|entity| {
@@ -1618,7 +1618,7 @@ fn prepare_fragments(
                     entity_id: entity.id().clone(),
                     fragment_id: fragment.id.clone(),
                     fts_text: lexical_text_with_path(
-                        aligned.get(&fragment.id).unwrap_or(&content),
+                        aligned.get(&fragment.id).map_or(&*content, |body| &body.content),
                         entity.metadata(),
                         code_path,
                     ),
@@ -2043,8 +2043,8 @@ fn degrade_entity_to_text_proxy(entity: &Entity, proxy_text: &str) -> Result<Ent
         return Ok(entity.clone());
     };
     let origin = match media_ref.kind {
-        crate::domain::WordMediaKind::Formula => crate::domain::WordFieldOrigin::FormulaLinear,
-        crate::domain::WordMediaKind::Image => crate::domain::WordFieldOrigin::AltText,
+        crate::domain::MediaKind::Formula => crate::domain::WordFieldOrigin::FormulaLinear,
+        crate::domain::MediaKind::Image => crate::domain::WordFieldOrigin::AltText,
     };
     let mut word_meta = match entity.metadata() {
         Some(crate::domain::EntityMetadata::Word(w)) => w.clone(),
@@ -7456,7 +7456,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn t11_single_media_embedding_failure_rebuilds_aligned_projections_without_shifting() {
         use crate::domain::{
-            MediaEntityRef, WordMediaKind, WordPageCompleteness, WordRange,
+            MediaEntityRef, MediaKind, WordPageCompleteness, WordRange,
             model::{EmbeddingMetric, ModelInfo},
         };
 
@@ -7567,7 +7567,7 @@ mod tests {
                 });
                 let mref = MediaEntityRef {
                     occurrence_id: format!("doc_occ:{i}"),
-                    kind: WordMediaKind::Image,
+                    kind: MediaKind::Image,
                     blob_sha256: sha,
                     mime: "image/png".to_owned(),
                     width: 16,
@@ -8342,8 +8342,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use crate::domain::{
-            EntityMetadata, LocalPageLocation, MediaEntityRef, WordDocumentPaginationStatus,
-            WordFieldOrigin, WordMediaKind, WordMetadata, WordPageCompleteness,
+            EntityMetadata, LocalPageLocation, MediaEntityRef, MediaKind,
+            WordDocumentPaginationStatus, WordFieldOrigin, WordMetadata, WordPageCompleteness,
             WordPageUnavailableReason, WordRange, WordSourceMap, WordSourcePart, WordUnitKind,
             model::{EmbeddingMetric, ModelInfo},
         };
@@ -8455,7 +8455,7 @@ mod tests {
         for i in 0..40u32 {
             let mref = MediaEntityRef {
                 occurrence_id: format!("occ:{i}"),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: blob_sha.clone(),
                 mime: "image/png".to_owned(),
                 width: 64,
@@ -8581,7 +8581,7 @@ mod tests {
         );
         let fallback_mref = MediaEntityRef {
             occurrence_id: "occ:fallback".to_owned(),
-            kind: WordMediaKind::Image,
+            kind: MediaKind::Image,
             blob_sha256: blob_sha.clone(),
             mime: "image/png".to_owned(),
             width: 64,
@@ -8692,8 +8692,8 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn d18_empty_vector_integrity_error_and_per_occurrence_diagnostics() {
         use crate::domain::{
-            FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaLocation, MediaOccurrence,
-            MediaRenderStatus, WordDocumentPaginationStatus, WordFieldOrigin, WordMediaKind,
+            FileDerivedStatus, LocalPageLocation, MediaEntityRef, MediaKind, MediaLocation,
+            MediaOccurrence, MediaRenderStatus, WordDocumentPaginationStatus, WordFieldOrigin,
             WordMetadata, WordPageUnavailableReason, WordRange, WordSourceMap, WordSourcePart,
             WordUnitKind, model::ModelInfo,
         };
@@ -8918,7 +8918,7 @@ mod tests {
         let make_media_ent = |fid: FileId, ord: u32, occ_id: &str, proxy: Option<&str>| {
             let mref = MediaEntityRef {
                 occurrence_id: occ_id.to_owned(),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: sha.clone(),
                 mime: "image/png".to_owned(),
                 width: 16,
@@ -8952,7 +8952,7 @@ mod tests {
 
         let make_occ = |occ_id: &str| MediaOccurrence {
             occurrence_id: occ_id.to_owned(),
-            kind: WordMediaKind::Image,
+            kind: MediaKind::Image,
             blob_sha256: Some(sha.clone()),
             mime: Some("image/png".to_owned()),
             width: Some(16),
@@ -8996,7 +8996,7 @@ mod tests {
             };
             wm.attached_media.push(crate::domain::WordAttachedMedia {
                 occurrence_id: "occ:fb".to_owned(),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 blob_sha256: Some(sha.clone()),
                 mime: Some("image/png".to_owned()),
                 width: Some(16),
@@ -9778,7 +9778,7 @@ mod tests {
     async fn d19_qwen_cross_file_mixed_text_and_image_batch_preserves_exact_fragment_mapping() {
         use base64::Engine as _;
 
-        use crate::domain::{MediaEntityRef, WordMediaKind, model::ModelConfig};
+        use crate::domain::{MediaEntityRef, MediaKind, model::ModelConfig};
         use crate::extraction::ExtractedBlob;
         use crate::models::{
             EmbeddingModel, QwenConfig, QwenEmbeddingModel, QwenHttpClient, QwenHttpRequest,
@@ -9910,7 +9910,7 @@ mod tests {
         // images > MAX_MULTIMODAL_IMAGES = 10), forcing multi-sub-batch HTTP execution across files!
         let make_file = |file_num: u32,
                          name: &str,
-                         specs: &[Result<u16, (u8, WordMediaKind)>]|
+                         specs: &[Result<u16, (u8, MediaKind)>]|
          -> (PreparedFile, Vec<Vec<f32>>) {
             let file_id = FileId::new(file_num);
             let record = FileRecord::new(
@@ -10013,33 +10013,33 @@ mod tests {
             "alpha.docx",
             &[
                 Ok(101),
-                Err((11, WordMediaKind::Image)),
-                Err((12, WordMediaKind::Image)),
-                Err((13, WordMediaKind::Formula)),
-                Err((14, WordMediaKind::Image)),
-                Err((15, WordMediaKind::Image)),
-                Err((16, WordMediaKind::Formula)),
+                Err((11, MediaKind::Image)),
+                Err((12, MediaKind::Image)),
+                Err((13, MediaKind::Formula)),
+                Err((14, MediaKind::Image)),
+                Err((15, MediaKind::Image)),
+                Err((16, MediaKind::Formula)),
             ],
         );
         let (file_b, exp_b) = make_file(
             2,
             "beta.docx",
             &[
-                Err((21, WordMediaKind::Image)),
+                Err((21, MediaKind::Image)),
                 Ok(202),
-                Err((22, WordMediaKind::Image)),
-                Err((23, WordMediaKind::Formula)),
-                Err((24, WordMediaKind::Image)),
-                Err((25, WordMediaKind::Image)),
+                Err((22, MediaKind::Image)),
+                Err((23, MediaKind::Formula)),
+                Err((24, MediaKind::Image)),
+                Err((25, MediaKind::Image)),
             ],
         );
         let (file_c, exp_c) = make_file(
             3,
             "gamma.docx",
             &[
-                Err((31, WordMediaKind::Formula)),
-                Err((32, WordMediaKind::Formula)),
-                Err((33, WordMediaKind::Image)),
+                Err((31, MediaKind::Formula)),
+                Err((32, MediaKind::Formula)),
+                Err((33, MediaKind::Image)),
                 Ok(303),
             ],
         );

@@ -2194,8 +2194,7 @@ mod query_authorization_tests {
             context::result::{
                 ContentRange, ContextCoverage, ContextDiagnostics, ContextItem, ContextItemKind,
                 ContextItemStatus, ContextMediaItem, ContextResult, ContextSource,
-                LocalPageLocation, MatchedBy, MediaRenderStatus, WordMediaKind,
-                WordPageLocatorMethod,
+                LocalPageLocation, MatchedBy, MediaKind, MediaRenderStatus, WordPageLocatorMethod,
             },
             media::{MediaRendition, ReadMediaResult},
         };
@@ -2204,7 +2203,7 @@ mod query_authorization_tests {
         let make_media =
             |occ: &str, sha: &str, handle: &str, ws_root: Option<&str>| ContextMediaItem {
                 occurrence_id: occ.to_owned(),
-                kind: WordMediaKind::Image,
+                kind: MediaKind::Image,
                 handle: Some(handle.to_owned()),
                 workspace_root: ws_root.map(PathBuf::from),
                 blob_sha256: Some(sha.to_owned()),
@@ -2292,7 +2291,7 @@ mod query_authorization_tests {
                     Ok(ReadMediaResult {
                         relative_path: PathBuf::from("b.docx"),
                         occurrence_id: "occ-good".into(),
-                        kind: WordMediaKind::Image,
+                        kind: MediaKind::Image,
                         blob_sha256: "sha-2".into(),
                         mime: "image/png".into(),
                         width: 64,

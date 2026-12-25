@@ -519,9 +519,6 @@ impl WordSourceMap {
     }
 }
 
-/// Backward-compatible alias for the format-neutral [`super::media::MediaKind`] (D27).
-pub type WordMediaKind = super::media::MediaKind;
-
 fn validate_page_list(pages: &[u32]) -> EngineResult<()> {
     if pages.is_empty() {
         return Err(EngineError::invalid_argument(
