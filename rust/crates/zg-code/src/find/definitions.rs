@@ -20,8 +20,12 @@ use super::{
 };
 use crate::{
     EngineError, EngineResult,
-    domain::{CodeMetadata, Content, EntityMetadata, FileFormat, Language, SymbolType, formats_for_path},
-    extraction::{ChunkOptions, TextSource, extract, rust_file_modules, supports_symbol_extraction},
+    domain::{
+        CodeMetadata, Content, EntityMetadata, FileFormat, Language, SymbolType, formats_for_path,
+    },
+    extraction::{
+        ChunkOptions, TextSource, extract, rust_file_modules, supports_symbol_extraction,
+    },
     utils::decode_text,
 };
 

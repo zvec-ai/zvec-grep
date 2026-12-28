@@ -13,10 +13,7 @@ const DEFAULT_TEXT_CHUNK_OVERLAP_CHARS: usize = 540;
 ///
 /// # Errors
 /// Returns an invalid-argument error when the chunk options are invalid.
-pub fn extract(
-    text: &str,
-    options: ChunkOptions,
-) -> Result<Vec<ExtractedEntity>, EngineError> {
+pub fn extract(text: &str, options: ChunkOptions) -> Result<Vec<ExtractedEntity>, EngineError> {
     let (max_chars, overlap_chars) = resolve_options(options)?;
     Ok(extract_plain_text_entities(text, max_chars, overlap_chars))
 }

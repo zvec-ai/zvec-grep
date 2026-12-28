@@ -2,9 +2,14 @@
 
 mod content;
 mod entity;
+mod fts;
 mod glob;
 mod graph;
+mod index;
+mod layout;
 mod metadata;
+pub mod model;
+pub mod resolution;
 mod source;
 
 // Content.
@@ -49,6 +54,19 @@ pub use graph::PendingRefStatus;
 pub use graph::PreprocessorDirective;
 pub use graph::PreprocessorKind;
 
+// Full-text search configuration shared by extraction and persistence.
+pub use fts::{FtsConfig, FtsConfigUpdate};
+
+// Published index kinds and layouts shared by extraction and persistence.
+pub use index::{CollectionKind, ContentIndex, ImageIndexing, IndexDescriptor, IndexState};
+pub use layout::IndexLayout;
+
+// Embedding model metadata shared by pipelines and persistence.
+pub use model::{
+    Device, EmbeddingMetric, EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult, ModelInfo,
+    ModelProgress,
+};
+
 // Sources.
 pub use source::ByteRange;
 pub use source::DirectoryId;
@@ -63,6 +81,6 @@ pub use source::PdfRect;
 pub use source::Range;
 pub use source::SourcePath;
 pub use source::TextRange;
-pub use source::{PdfBlock, PdfRange, PdfPageLocation, PdfSourceMap, PdfSourcePart};
+pub use source::{PdfBlock, PdfPageLocation, PdfRange, PdfSourceMap, PdfSourcePart};
 // Consumed by the cross-file reference resolver.
 pub use source::{formats_for_path, reference_compatible_with};

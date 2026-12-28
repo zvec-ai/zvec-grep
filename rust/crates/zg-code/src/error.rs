@@ -278,11 +278,7 @@ impl EngineError {
     }
 
     #[must_use]
-    pub fn new_at(
-        code: &'static str,
-        message: impl Into<String>,
-        origin: ErrorSite,
-    ) -> Self {
+    pub fn new_at(code: &'static str, message: impl Into<String>, origin: ErrorSite) -> Self {
         Self {
             report: Box::new(ErrorReport::new_at(code, message, origin)),
         }

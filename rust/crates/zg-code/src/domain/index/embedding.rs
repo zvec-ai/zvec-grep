@@ -90,7 +90,7 @@ impl IndexDescriptor {
                         "HTTP model endpoint is missing from index metadata",
                     )
                 })?;
-                crate::authorization::canonical_remote_endpoint(&reference, endpoint)?;
+                crate::domain::model::canonical_http_endpoint(&reference, endpoint)?;
             } else if self
                 .embedding_config(&reference)
                 .is_some_and(|config| config.http.is_some())
@@ -156,7 +156,7 @@ impl IndexDescriptor {
                 .expect("validated HTTP descriptor")
                 .ensure_index_compatible(requested_http, &reference)?;
             let canonical = |config: &ModelConfig<EncryptedApiKey>| {
-                crate::authorization::canonical_remote_endpoint(
+                crate::domain::model::canonical_http_endpoint(
                     &reference,
                     config.endpoint.as_deref().unwrap_or_default(),
                 )

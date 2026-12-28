@@ -10,7 +10,7 @@ use crate::{EngineError, EngineResult};
 /// backend and are not exposed in model info.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ModelInfo {
+pub struct ModelInfo {
     provider: String,
     name: String,
     content_kinds: Vec<ContentKind>,
@@ -19,7 +19,8 @@ pub(crate) struct ModelInfo {
 
 impl ModelInfo {
     #[track_caller]
-    pub(crate) fn new(
+    /// # Errors
+    pub fn new(
         provider: impl Into<String>,
         name: impl Into<String>,
         content_kinds: impl IntoIterator<Item = ContentKind>,
@@ -55,27 +56,33 @@ impl ModelInfo {
         })
     }
 
-    pub(crate) fn provider(&self) -> &str {
+    #[must_use]
+    pub fn provider(&self) -> &str {
         &self.provider
     }
 
-    pub(crate) fn name(&self) -> &str {
+    #[must_use]
+    pub fn name(&self) -> &str {
         &self.name
     }
 
-    pub(crate) fn reference(&self) -> String {
+    #[must_use]
+    pub fn reference(&self) -> String {
         format!("{}/{}", self.provider, self.name)
     }
 
-    pub(crate) fn content_kinds(&self) -> &[ContentKind] {
+    #[must_use]
+    pub fn content_kinds(&self) -> &[ContentKind] {
         &self.content_kinds
     }
 
-    pub(crate) fn supports_content(&self, kind: ContentKind) -> bool {
+    #[must_use]
+    pub fn supports_content(&self, kind: ContentKind) -> bool {
         self.content_kinds().contains(&kind)
     }
 
-    pub(crate) fn max_batch_size(&self) -> usize {
+    #[must_use]
+    pub fn max_batch_size(&self) -> usize {
         self.max_batch_size
     }
 }

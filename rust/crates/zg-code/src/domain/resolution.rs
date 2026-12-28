@@ -14,7 +14,7 @@ use super::{
 /// include an unfinished file stays hidden rather than resolving against a
 /// partial snapshot.
 #[derive(Default)]
-pub(crate) struct ResolutionSnapshot {
+pub struct ResolutionSnapshot {
     names: HashMap<String, Vec<NameIndexEntry>>,
     /// Names with any hidden candidate. The workspace writer freezes file
     /// visibility for this snapshot; checking every candidate on every lookup
@@ -30,7 +30,8 @@ pub(crate) struct ResolutionSnapshot {
 }
 
 impl ResolutionSnapshot {
-    pub(crate) fn new(
+    #[must_use]
+    pub fn new(
         paths: PathIndex,
         symbols: SymbolIndex,
         resolved_imports: Vec<(u32, String)>,
@@ -59,11 +60,12 @@ impl ResolutionSnapshot {
 
     /// Replaces resolved import scopes from updated `resolved` import edges
     /// without rebuilding the symbol or path projections.
-    pub(crate) fn refresh_imports(&mut self, resolved_imports: Vec<(u32, String)>) {
+    pub fn refresh_imports(&mut self, resolved_imports: Vec<(u32, String)>) {
         self.imports = import_scopes(resolved_imports, &self.owners, &self.paths.indexed);
     }
 
-    pub(crate) fn is_conditional(&self, entity_id: &str) -> bool {
+    #[must_use]
+    pub fn is_conditional(&self, entity_id: &str) -> bool {
         self.conditional_entities.contains(entity_id)
     }
 
@@ -72,7 +74,8 @@ impl ResolutionSnapshot {
     /// uniqueness, so the resolver defers instead of resolving. Bodyless
     /// C/C++ declarations stay in the set: which candidate they name depends
     /// on the reference's language, which only the resolver knows.
-    pub(crate) fn lookup_candidates(&self, name: &str) -> Option<&[NameIndexEntry]> {
+    #[must_use]
+    pub fn lookup_candidates(&self, name: &str) -> Option<&[NameIndexEntry]> {
         let Some(candidates) = self.names.get(name) else {
             return Some(&[]);
         };
@@ -81,7 +84,7 @@ impl ResolutionSnapshot {
 
     /// Possible namespace declarations, including hidden candidates: namespace
     /// prefixes can block outer lookup but cannot by themselves prove a target.
-    pub(crate) fn namespace_candidates(&self) -> impl Iterator<Item = &NameIndexEntry> {
+    pub fn namespace_candidates(&self) -> impl Iterator<Item = &NameIndexEntry> {
         self.names
             .values()
             .flatten()
@@ -89,14 +92,16 @@ impl ResolutionSnapshot {
     }
 
     /// The name-index record of one entity, when it has a symbol name.
-    pub(crate) fn entity_record(&self, entity_id: &str) -> Option<&EntityRecord> {
+    #[must_use]
+    pub fn entity_record(&self, entity_id: &str) -> Option<&EntityRecord> {
         self.records.get(entity_id)
     }
 
     /// The workspace-relative path of one Indexed file, forward slashes on
     /// every platform. Hidden files have no path: their specifiers must not
     /// anchor imports.
-    pub(crate) fn file_path(&self, file_id: u32) -> Option<&str> {
+    #[must_use]
+    pub fn file_path(&self, file_id: u32) -> Option<&str> {
         self.paths
             .indexed_by_id
             .get(&file_id)
@@ -104,7 +109,8 @@ impl ResolutionSnapshot {
     }
 
     /// All formats the indexed file's name can represent (including shared headers).
-    pub(crate) fn file_formats(&self, file_id: u32) -> Option<&[FileFormat]> {
+    #[must_use]
+    pub fn file_formats(&self, file_id: u32) -> Option<&[FileFormat]> {
         self.paths
             .indexed_by_id
             .get(&file_id)
@@ -112,7 +118,7 @@ impl ResolutionSnapshot {
     }
 
     /// Every Indexed file's `(file_id, relative_path)` in this snapshot.
-    pub(crate) fn indexed_paths(&self) -> impl Iterator<Item = (u32, &str)> {
+    pub fn indexed_paths(&self) -> impl Iterator<Item = (u32, &str)> {
         self.paths
             .indexed_by_id
             .iter()
@@ -120,7 +126,8 @@ impl ResolutionSnapshot {
     }
 
     /// The Indexed file owning `relative_path`, or `None` when absent or hidden.
-    pub(crate) fn file_id_by_path(&self, path: &str) -> Option<u32> {
+    #[must_use]
+    pub fn file_id_by_path(&self, path: &str) -> Option<u32> {
         self.paths.indexed_by_path.get(path).copied()
     }
 
@@ -128,7 +135,8 @@ impl ResolutionSnapshot {
     /// a file matching one of the dot-prefixed `extensions`, or any path
     /// inside a directory named `name`. Files that are not yet Indexed count:
     /// an unfinished local module must not be classified as external.
-    pub(crate) fn path_has_module(&self, name: &str, extensions: &[&str]) -> bool {
+    #[must_use]
+    pub fn path_has_module(&self, name: &str, extensions: &[&str]) -> bool {
         if extensions
             .iter()
             .any(|extension| self.paths.known.contains(&format!("{name}{extension}")))
@@ -143,7 +151,7 @@ impl ResolutionSnapshot {
     }
 
     /// Files whose resolved imports one Indexed file points at, deduplicated.
-    pub(crate) fn imported_file_ids(&self, file_id: u32) -> &[u32] {
+    pub fn imported_file_ids(&self, file_id: u32) -> &[u32] {
         if !self.paths.indexed.contains(&file_id) {
             return &[];
         }
@@ -154,7 +162,8 @@ impl ResolutionSnapshot {
     /// absent or its file is hidden. File endpoints use only the canonical
     /// `f{file_id}` spelling, including files without entities, matching the
     /// zvec-backed visibility check this answers from the snapshot.
-    pub(crate) fn visible_file_id(&self, endpoint: &str) -> Option<u32> {
+    #[must_use]
+    pub fn visible_file_id(&self, endpoint: &str) -> Option<u32> {
         if let Some(file_id) = parse_file_endpoint(endpoint) {
             // Canonical spelling rejects leading zeros the parse would fold
             // away (`f01` is an entity ID, not file 1).
@@ -173,7 +182,8 @@ impl ResolutionSnapshot {
     /// `name.py` at any depth, or a package directory named `name`. A module
     /// root the path rules do not know (a `pyproject` extra path) still counts,
     /// so this answers "does the name exist at all", not "can it be imported".
-    pub(crate) fn has_python_module(&self, name: &str) -> bool {
+    #[must_use]
+    pub fn has_python_module(&self, name: &str) -> bool {
         let file = format!("/{name}.py");
         let package = format!("/{name}/");
         self.paths.known.iter().any(|path| {
@@ -186,7 +196,8 @@ impl ResolutionSnapshot {
 
     /// Whether any known workspace path sits at `base` or under it: the file
     /// itself with any extension, or a directory tree rooted there.
-    pub(crate) fn has_path_under(&self, base: &str) -> bool {
+    #[must_use]
+    pub fn has_path_under(&self, base: &str) -> bool {
         let directory = format!("{base}/");
         self.paths.known.iter().any(|path| {
             path == base
@@ -199,7 +210,7 @@ impl ResolutionSnapshot {
 
 /// Path spellings of every file snapshot, partitioned by publication state.
 #[derive(Default)]
-pub(crate) struct PathIndex {
+pub struct PathIndex {
     /// IDs of files that finished indexing.
     indexed: HashSet<u32>,
     /// Path of every Indexed file, by ID.
@@ -218,7 +229,8 @@ struct IndexedPath {
 }
 
 impl PathIndex {
-    pub(crate) fn from_files(files: Vec<FileRecord>) -> Self {
+    #[must_use]
+    pub fn from_files(files: Vec<FileRecord>) -> Self {
         let mut index = Self::default();
         for file in files {
             let path = file
@@ -251,7 +263,7 @@ impl PathIndex {
     reason = "each flag is a separate extracted fact read by a different rule"
 )]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct NameIndexEntry {
+pub struct NameIndexEntry {
     pub entity_id: String,
     pub file_id: u32,
     pub qualified_name: String,
@@ -311,7 +323,7 @@ pub(crate) struct NameIndexEntry {
 /// Name-index record for one entity. Entities without a symbol name are
 /// omitted; `name` shares the namespace with the pending-ref `name_tail`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct EntityRecord {
+pub struct EntityRecord {
     pub entity_id: String,
     pub name: String,
     pub qualified_name: String,
@@ -323,7 +335,7 @@ pub(crate) struct EntityRecord {
 /// The workspace name index: named entities by name, one record by ID, and
 /// every metadata-bearing entity's owning file.
 #[derive(Default)]
-pub(crate) struct SymbolIndex {
+pub struct SymbolIndex {
     names: HashMap<String, Vec<NameIndexEntry>>,
     records: HashMap<String, EntityRecord>,
     owners: HashMap<String, u32>,
@@ -331,7 +343,7 @@ pub(crate) struct SymbolIndex {
 }
 
 impl SymbolIndex {
-    pub(crate) fn from_projection(projection: Vec<(String, FileId, Option<CodeMetadata>)>) -> Self {
+    pub fn from_projection(projection: Vec<(String, FileId, Option<CodeMetadata>)>) -> Self {
         let mut index = Self::default();
         for (entity_id, file_id, metadata) in projection {
             index.owners.insert(entity_id.clone(), file_id.get());

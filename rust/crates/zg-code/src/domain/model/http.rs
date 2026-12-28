@@ -6,7 +6,7 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct HttpHeaders(HeaderMap);
+pub struct HttpHeaders(HeaderMap);
 
 /// Headers owned by the HTTP client or by a dedicated descriptor field.
 const RESERVED_HEADERS: &[&str] = &[
@@ -22,7 +22,7 @@ const RESERVED_HEADERS: &[&str] = &[
 ];
 
 impl HttpHeaders {
-    pub(crate) fn insert(&mut self, name: &str, value: &str) -> bool {
+    pub fn insert(&mut self, name: &str, value: &str) -> bool {
         let (Ok(name), Ok(mut value)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
@@ -37,21 +37,22 @@ impl HttpHeaders {
         true
     }
 
-    pub(crate) const fn header_map(&self) -> &HeaderMap {
+    #[must_use]
+    pub const fn header_map(&self) -> &HeaderMap {
         &self.0
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum HttpAuth {
+pub enum HttpAuth {
     None,
     Bearer,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct HttpEmbeddingConfig {
+pub struct HttpEmbeddingConfig {
     pub model: String,
     pub dimension: usize,
     #[serde(default = "default_metric")]
@@ -87,7 +88,11 @@ const fn default_timeout() -> u64 {
 }
 
 impl HttpEmbeddingConfig {
-    pub(crate) fn validate(&self) -> EngineResult<()> {
+    /// Validate transport settings and API-key wiring.
+    ///
+    /// # Errors
+    /// Returns an error naming the invalid HTTP embedding setting.
+    pub fn validate(&self) -> EngineResult<()> {
         if self.model.trim().is_empty() || self.model.chars().any(char::is_control) {
             return Err(EngineError::invalid_argument(
                 "HTTP embedding model must be non-empty and contain no control characters",
@@ -131,12 +136,17 @@ impl HttpEmbeddingConfig {
 
     /// Reserve one token per UTF-8 prefix byte before the existing chunk policy.
     /// The tokenizer is server-owned, so use the larger of both purpose prefixes.
-    pub(crate) fn input_token_limit(&self) -> usize {
+    #[must_use]
+    pub fn input_token_limit(&self) -> usize {
         self.max_input_tokens
             .saturating_sub(self.query_prefix.len().max(self.document_prefix.len()))
     }
 
-    pub(crate) fn model_info(&self, reference: &str) -> EngineResult<EmbeddingModelInfo> {
+    /// Build the `http/<alias>` model info from this transport config.
+    ///
+    /// # Errors
+    /// Returns an error when validation fails or the reference is not `http/<alias>`.
+    pub fn model_info(&self, reference: &str) -> EngineResult<EmbeddingModelInfo> {
         self.validate()?;
         let alias = reference
             .strip_prefix("http/")
@@ -163,11 +173,11 @@ impl HttpEmbeddingConfig {
         )
     }
 
-    pub(crate) fn ensure_index_compatible(
-        &self,
-        requested: &Self,
-        reference: &str,
-    ) -> EngineResult<()> {
+    /// Check that the index built from `requested` settings can be reused.
+    ///
+    /// # Errors
+    /// Returns an error naming the changed field for the model reference.
+    pub fn ensure_index_compatible(&self, requested: &Self, reference: &str) -> EngineResult<()> {
         let field = if self.model != requested.model {
             "model"
         } else if self.dimension != requested.dimension {
@@ -193,6 +203,48 @@ fn valid_env_name(name: &str) -> bool {
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Canonicalize an endpoint saved for an `http/<alias>` model reference.
+///
+/// The full engine's authorization layer resolves catalog-backed remote models
+/// as well; this shared form only accepts `http/<alias>` references, which need
+/// no catalog, so it behaves identically for every caller in the shared crates.
+///
+/// # Errors
+/// Returns an error for non-`http/` references or invalid endpoint URLs.
+pub fn canonical_http_endpoint(reference: &str, endpoint: &str) -> EngineResult<String> {
+    let alias = reference.strip_prefix("http/").filter(|alias| {
+        !alias.is_empty()
+            && alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    });
+    if alias.is_none() {
+        return Err(EngineError::invalid_argument(
+            "Authorization requires a supported remote embedding model",
+        ));
+    }
+    let mut url = url::Url::parse(endpoint.trim())
+        .map_err(|_| EngineError::invalid_argument("Invalid remote embedding endpoint"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.query().is_some()
+    {
+        return Err(EngineError::invalid_argument(
+            "Embedding endpoint must be an HTTP(S) URL without credentials or fragment",
+        ));
+    }
+    // SDK examples provide an API base URL. Resolve it before consent is
+    // checked so the approved destination and the actual request URL agree.
+    let path = url.path().trim_end_matches('/');
+    if path.ends_with("/v1") {
+        url.set_path(&format!("{path}/embeddings"));
+    }
+    Ok(url.to_string())
 }
 
 #[cfg(test)]

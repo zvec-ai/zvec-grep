@@ -11,10 +11,13 @@ publish.workspace = true
 encoding_rs = "0.8.35"
 base64 = "0.23.1"
 hex = "0.4.3"
+http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_with = { version = "3", default-features = false, features = ["alloc"] }
 sha2.workspace = true
 tempfile.workspace = true
+url.workspace = true
 zg-engine-macros = { path = "../zg-engine/macros" }
 tree-sitter.workspace = true
 tree-sitter-c.workspace = true

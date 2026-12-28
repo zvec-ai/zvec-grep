@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EmbeddingModelInfo {
+pub struct EmbeddingModelInfo {
     model: ModelInfo,
     dimension: usize,
     metric: EmbeddingMetric,
@@ -13,7 +13,8 @@ pub(crate) struct EmbeddingModelInfo {
 }
 
 impl EmbeddingModelInfo {
-    pub(crate) fn new(
+    /// # Errors
+    pub fn new(
         model: ModelInfo,
         dimension: usize,
         metric: EmbeddingMetric,
@@ -41,28 +42,34 @@ impl EmbeddingModelInfo {
         })
     }
 
-    pub(crate) fn model(&self) -> &ModelInfo {
+    #[must_use]
+    pub fn model(&self) -> &ModelInfo {
         &self.model
     }
 
-    pub(crate) fn dimension(&self) -> usize {
+    #[must_use]
+    pub fn dimension(&self) -> usize {
         self.dimension
     }
 
-    pub(crate) fn metric(&self) -> EmbeddingMetric {
+    #[must_use]
+    pub fn metric(&self) -> EmbeddingMetric {
         self.metric
     }
 
-    pub(crate) fn max_input_tokens(&self) -> Option<usize> {
+    #[must_use]
+    pub fn max_input_tokens(&self) -> Option<usize> {
         self.max_input_tokens
     }
 
-    pub(crate) fn max_image_bytes(&self) -> Option<usize> {
+    #[must_use]
+    pub fn max_image_bytes(&self) -> Option<usize> {
         self.max_image_bytes
     }
 
     /// Check whether two embedding models use compatible embedding spaces.
-    pub(crate) fn ensure_index_compatible(&self, requested: &Self) -> EngineResult<()> {
+    /// # Errors
+    pub fn ensure_index_compatible(&self, requested: &Self) -> EngineResult<()> {
         let message = if self.model.provider() != requested.model.provider()
             || self.model.name() != requested.model.name()
         {
@@ -119,7 +126,7 @@ impl<'de> Deserialize<'de> for EmbeddingModelInfo {
 /// Distance or similarity measure for embedding vectors.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum EmbeddingMetric {
+pub enum EmbeddingMetric {
     Cosine,
     DotProduct,
     Euclidean,

@@ -1,79 +1,16 @@
-//! Persisted index state, configuration, and physical layout.
+//! Persisted index state and the descriptor used to build an enabled index.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, EngineResult};
-
-use super::{
-    ContentKind,
-    model::{EmbeddingModelInfo, EncryptedApiKey, ModelConfig},
+use crate::{
+    EngineError, EngineResult,
+    domain::{
+        CollectionKind, ContentIndex, ContentKind, FtsConfig, ImageIndexing,
+        model::{EmbeddingModelInfo, EncryptedApiKey, ModelConfig},
+    },
 };
-
-/// Retrieval collections are independent of the source entity's content type.
-/// Code and prose share a single corpus for both lexical and vector retrieval.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CollectionKind {
-    Text,
-    Image,
-}
-
-/// Controls whether workspace image files are indexed. Query images are independent.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageIndexing {
-    /// Create an image collection when the default or an explicit image model supports it.
-    #[default]
-    Auto,
-    /// Require a suitable model without choosing a second model implicitly.
-    Enabled,
-    /// Skip image files even when the default model accepts them.
-    Disabled,
-}
-
-impl CollectionKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Image => "image",
-        }
-    }
-}
-
-impl From<ContentKind> for CollectionKind {
-    fn from(kind: ContentKind) -> Self {
-        match kind {
-            ContentKind::Text | ContentKind::Code => Self::Text,
-            ContentKind::Image => Self::Image,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ContentIndex {
-    pub kind: CollectionKind,
-    pub embedding: EmbeddingModelInfo,
-}
-
-impl ContentIndex {
-    pub(crate) fn text(embedding: EmbeddingModelInfo) -> Self {
-        Self {
-            kind: CollectionKind::Text,
-            embedding,
-        }
-    }
-}
-
-mod embedding;
-mod fts;
-mod layout;
-
-pub use fts::{FtsConfig, FtsConfigUpdate};
-pub(crate) use layout::IndexLayout;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
@@ -82,21 +19,22 @@ pub(crate) use layout::IndexLayout;
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-pub(crate) enum IndexState {
+pub enum IndexState {
     Uninitialized,
     Disabled,
     Enabled(Box<IndexDescriptor>),
 }
 
 impl IndexState {
-    pub(crate) fn descriptor(&self) -> Option<&IndexDescriptor> {
+    #[must_use]
+    pub fn descriptor(&self) -> Option<&IndexDescriptor> {
         match self {
             Self::Enabled(index) => Some(index),
             Self::Uninitialized | Self::Disabled => None,
         }
     }
 
-    pub(crate) fn reset_runtime_settings(&mut self) {
+    pub fn reset_runtime_settings(&mut self) {
         if let Self::Enabled(index) = self {
             for config in index.embedding_configs.values_mut() {
                 config.device = None;
@@ -107,17 +45,21 @@ impl IndexState {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct IndexDescriptor {
-    fts: FtsConfig,
-    embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
-    embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
-    default_embedding_model: EmbeddingModelInfo,
-    graph: bool,
-    image_indexing: ImageIndexing,
+pub struct IndexDescriptor {
+    pub(super) fts: FtsConfig,
+    pub(super) embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
+    pub(super) embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
+    pub(super) default_embedding_model: EmbeddingModelInfo,
+    pub(super) graph: bool,
+    pub(super) image_indexing: ImageIndexing,
 }
 
 impl IndexDescriptor {
-    pub(crate) fn new(
+    /// Create an index descriptor, validating the stored settings.
+    ///
+    /// # Errors
+    /// Returns an error when the FTS or embedding settings are invalid.
+    pub fn new(
         fts: FtsConfig,
         embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
         embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
@@ -138,44 +80,50 @@ impl IndexDescriptor {
         Ok(descriptor)
     }
 
-    pub(crate) fn fts(&self) -> FtsConfig {
+    #[must_use]
+    pub fn fts(&self) -> FtsConfig {
         self.fts.clone()
     }
 
-    pub(crate) fn fts_tokenizer(&self) -> &str {
+    #[must_use]
+    pub fn fts_tokenizer(&self) -> &str {
         &self.fts.tokenizer
     }
 
-    pub(crate) fn embedding_configs(&self) -> &BTreeMap<String, ModelConfig<EncryptedApiKey>> {
+    #[must_use]
+    pub fn embedding_configs(&self) -> &BTreeMap<String, ModelConfig<EncryptedApiKey>> {
         &self.embedding_configs
     }
 
-    pub(crate) fn embedding_config(
-        &self,
-        model_ref: &str,
-    ) -> Option<&ModelConfig<EncryptedApiKey>> {
+    #[must_use]
+    pub fn embedding_config(&self, model_ref: &str) -> Option<&ModelConfig<EncryptedApiKey>> {
         self.embedding_configs.get(model_ref)
     }
 
-    pub(crate) fn default_embedding_model(&self) -> &EmbeddingModelInfo {
+    #[must_use]
+    pub fn default_embedding_model(&self) -> &EmbeddingModelInfo {
         &self.default_embedding_model
     }
 
-    pub(crate) fn embedding_routes(&self) -> &BTreeMap<ContentKind, EmbeddingModelInfo> {
+    #[must_use]
+    pub fn embedding_routes(&self) -> &BTreeMap<ContentKind, EmbeddingModelInfo> {
         &self.embedding_routes
     }
 
-    pub(crate) fn text_embedding_model(&self) -> &EmbeddingModelInfo {
+    #[must_use]
+    pub fn text_embedding_model(&self) -> &EmbeddingModelInfo {
         self.embedding_routes
             .get(&ContentKind::Text)
             .unwrap_or(&self.default_embedding_model)
     }
 
-    pub(crate) fn image_indexing(&self) -> ImageIndexing {
+    #[must_use]
+    pub fn image_indexing(&self) -> ImageIndexing {
         self.image_indexing
     }
 
-    pub(crate) fn embedding_model_for(&self, kind: ContentKind) -> Option<&EmbeddingModelInfo> {
+    #[must_use]
+    pub fn embedding_model_for(&self, kind: ContentKind) -> Option<&EmbeddingModelInfo> {
         let model = match kind {
             ContentKind::Text | ContentKind::Code => self.text_embedding_model(),
             ContentKind::Image if self.image_indexing == ImageIndexing::Disabled => return None,
@@ -187,7 +135,8 @@ impl IndexDescriptor {
         model.model().supports_content(kind).then_some(model)
     }
 
-    pub(crate) fn content_indexes(&self) -> Vec<ContentIndex> {
+    #[must_use]
+    pub fn content_indexes(&self) -> Vec<ContentIndex> {
         let mut indexes = vec![ContentIndex::text(self.text_embedding_model().clone())];
         if let Some(embedding) = self.embedding_model_for(ContentKind::Image) {
             indexes.push(ContentIndex {
@@ -198,7 +147,8 @@ impl IndexDescriptor {
         indexes
     }
 
-    pub(crate) fn embeddings(&self) -> Vec<&EmbeddingModelInfo> {
+    #[must_use]
+    pub fn embeddings(&self) -> Vec<&EmbeddingModelInfo> {
         let mut models = BTreeMap::new();
         for embedding in std::iter::once(self.text_embedding_model())
             .chain(self.embedding_model_for(ContentKind::Image))
@@ -210,16 +160,20 @@ impl IndexDescriptor {
         models.into_values().collect()
     }
 
-    pub(crate) fn graph(&self) -> bool {
+    #[must_use]
+    pub fn graph(&self) -> bool {
         self.graph
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_graph(&mut self, enabled: bool) {
+    pub fn set_graph(&mut self, enabled: bool) {
         self.graph = enabled;
     }
 
-    pub(crate) fn ensure_index_compatible(&self, requested: &Self) -> EngineResult<()> {
+    /// Check that the index built from `requested` settings can be reused.
+    ///
+    /// # Errors
+    /// Returns an error describing the first incompatible setting.
+    pub fn ensure_index_compatible(&self, requested: &Self) -> EngineResult<()> {
         self.fts.ensure_index_compatible(&requested.fts)?;
         self.ensure_embeddings_compatible(requested)?;
         if self.graph != requested.graph {

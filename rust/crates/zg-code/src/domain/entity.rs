@@ -167,11 +167,7 @@ impl EntityId {
     ///
     /// # Errors
     /// Returns an internal error when the source range cannot be serialized.
-    pub fn new(
-        file_id: FileId,
-        content: &Content,
-        source_range: &Range,
-    ) -> EngineResult<Self> {
+    pub fn new(file_id: FileId, content: &Content, source_range: &Range) -> EngineResult<Self> {
         let range = serde_json::to_vec(source_range).map_err(|error| {
             EngineError::internal(format!("serialize entity source range: {error}"))
         })?;

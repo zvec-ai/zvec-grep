@@ -23,16 +23,18 @@ impl Default for FtsConfig {
 }
 
 impl FtsConfig {
-    pub(crate) fn has_code_filter(&self) -> bool {
+    #[must_use]
+    pub fn has_code_filter(&self) -> bool {
         self.filters.iter().any(|filter| filter == "code")
     }
 
     /// Split identifiers before lowercase or stemming can erase case boundaries.
-    pub(crate) fn prepend_code_filter(&mut self) {
+    pub fn prepend_code_filter(&mut self) {
         self.filters.insert(0, "code".into());
     }
 
-    pub(crate) fn jieba_lowercase() -> Self {
+    #[must_use]
+    pub fn jieba_lowercase() -> Self {
         Self {
             tokenizer: "jieba".into(),
             filters: vec!["lowercase".into()],
@@ -59,14 +61,16 @@ impl FtsConfig {
         Ok(())
     }
 
-    pub(crate) fn from_defaults_json(bytes: &[u8]) -> serde_json::Result<Self> {
+    /// # Errors
+    pub fn from_defaults_json(bytes: &[u8]) -> serde_json::Result<Self> {
         let fields: FtsConfigFields = serde_json::from_slice(bytes)?;
         fields
             .apply(&Self::default())
             .map_err(serde::de::Error::custom)
     }
 
-    pub(crate) fn ensure_index_compatible(&self, requested: &Self) -> EngineResult<()> {
+    /// # Errors
+    pub fn ensure_index_compatible(&self, requested: &Self) -> EngineResult<()> {
         let message = if self.tokenizer != requested.tokenizer {
             format!(
                 "FTS tokenizer would change from {:?} to {:?}",
@@ -112,7 +116,8 @@ impl FtsConfigUpdate {
         }))
     }
 
-    pub(crate) fn specifies_filters(&self) -> bool {
+    #[must_use]
+    pub fn specifies_filters(&self) -> bool {
         self.0.filters.is_some()
     }
 
