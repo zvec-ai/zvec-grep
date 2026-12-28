@@ -22,7 +22,6 @@ pub(crate) type IndexedEntity = Entity<ImageSummary>;
 pub(crate) use zg_code::domain::EntityFragment;
 pub(crate) use zg_code::domain::EntityId;
 pub(crate) use zg_code::domain::FragmentId;
-pub(crate) use zg_code::domain::content_has_value;
 
 // Glob rules.
 pub use zg_code::domain::GlobRule;
@@ -53,12 +52,19 @@ pub use zg_code::domain::Visibility;
 // Direction moved with the relationship pipeline; kept for tests.
 #[allow(unused_imports)]
 pub use zg_code::domain::Direction;
+// Graph contracts moved with graph assembly into zg-store; kept for tests.
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::EdgeProvenance;
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::FileEdge;
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::FileGraphNode;
 pub(crate) use zg_code::domain::FileGraphResult;
+#[allow(unused_imports)]
 pub use zg_code::domain::GraphEdgeKind;
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::PendingRef;
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::PendingRefStatus;
 
 // Models.

@@ -32,14 +32,16 @@ pub(crate) use zg_code::extraction::chunking;
 #[cfg(test)]
 pub(crate) use zg_code::extraction::vector_content_for_fragment;
 pub(crate) use zg_code::extraction::{
-    chunk_options_for_metadata, normalized_code_path, vector_content_for_fragment_with_path,
+    chunk_options_for_metadata, vector_content_for_fragment_with_path,
 };
 
 // Code outlines.
 pub(crate) use zg_code::extraction::code_outline;
 
 // File-local graphs and name resolution.
-pub(crate) use zg_code::extraction::{FILE_SCOPE_INDEX, PartitionedGraph};
+// Graph assembly moved to zg-store; the partition graph stays for pipeline tests.
+#[cfg(test)]
+pub(crate) use zg_code::extraction::PartitionedGraph;
 
 // Test support.
 #[cfg(test)]
@@ -50,5 +52,3 @@ pub(crate) use extractors::pdf::{PdfExtractionError, PdfExtractionPort, PdfMarkd
 pub(crate) use tests::{extract_for_indexing, extract_without_graph};
 #[cfg(test)]
 pub(crate) use tests::{test_content, test_metadata, test_source};
-#[cfg(test)]
-pub(crate) use zg_code::extraction::{Constructs, PendingNameRef, ResolvedNameEdge};

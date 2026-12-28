@@ -11,6 +11,7 @@ pub mod files;
 pub mod fragments;
 pub mod fts_languages;
 mod fts_validation;
+pub mod indexing;
 pub mod path;
 pub mod query;
 pub mod record;

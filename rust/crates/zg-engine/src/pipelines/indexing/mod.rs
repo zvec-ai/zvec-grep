@@ -6,15 +6,16 @@ use crate::{
 };
 
 pub(crate) mod embedding_policy;
-mod fts;
-mod graph_assembly;
 pub(crate) mod graph_resolver;
 mod input_budget;
 mod model_progress;
 pub(crate) mod pipeline;
 pub(crate) mod service;
 pub(crate) mod setup;
-pub(crate) mod storage;
+
+// Shared write-path helpers (binding, graph assembly, FTS, storage seam)
+// live in zg-store::indexing and stay reachable under their engine paths.
+pub(crate) use zg_store::indexing::{bind, fts, graph_assembly, storage};
 
 #[cfg(test)]
 mod resolution_tests;

@@ -32,14 +32,14 @@ use crate::{
         info::result::IndexStats,
     },
     domain::{
-        CollectionKind, Content, ContentKind, Entity, EntityFragment, EntityId, EntityMetadata,
-        FileCategory, FileFormat, FileGraphResult, FileId, FileIndexStatus, FileRecord,
-        FileSnapshot, FragmentId, IndexDescriptor, Range, SourcePath, Workspace, content_has_value,
+        CollectionKind, Content, ContentKind, Entity, EntityId, EntityMetadata, FileCategory,
+        FileFormat, FileGraphResult, FileId, FileIndexStatus, FileRecord, FileSnapshot, FragmentId,
+        IndexDescriptor, Range, SourcePath, Workspace,
         model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult},
     },
     extraction::{
         ExtractedEntity, ExtractionOperation, ExtractionRequest, ExtractionService, Preparation,
-        normalized_code_path, vector_content_for_fragment_with_path,
+        vector_content_for_fragment_with_path,
     },
     file_selection::ScanPolicy,
     models::{
@@ -51,8 +51,17 @@ use crate::{
 };
 
 use super::{
-    graph_assembly, input_budget::index_chunk_options, model_progress, storage::IndexStorage,
+    bind::{bind_indexed_entities, graph_language, is_indexable_entity},
+    graph_assembly,
+    input_budget::index_chunk_options,
+    model_progress,
+    storage::IndexStorage,
 };
+
+#[cfg(test)]
+pub(super) use super::bind::bind_entities;
+#[cfg(test)]
+use crate::domain::EntityFragment;
 
 const MAX_SKIPPED_FILE_SAMPLES: usize = 20;
 // All default file-size limits are at least this large.
@@ -1299,28 +1308,6 @@ async fn prepare_candidate(
     })))
 }
 
-/// Picks the language that owns walk-time graph collection for a source path.
-fn graph_language(formats: &[FileFormat]) -> FileFormat {
-    formats
-        .iter()
-        .copied()
-        .find(|format| {
-            matches!(
-                format,
-                FileFormat::Rust
-                    | FileFormat::TypeScript
-                    | FileFormat::JavaScript
-                    | FileFormat::Python
-                    | FileFormat::Go
-                    | FileFormat::Java
-                    | FileFormat::Kotlin
-                    | FileFormat::C
-                    | FileFormat::Cpp
-            )
-        })
-        .unwrap_or(FileFormat::Unknown)
-}
-
 fn model_for_content<'a>(
     context: &'a IndexingContext<'_>,
     kind: ContentKind,
@@ -1396,142 +1383,7 @@ fn lexical_text(
     metadata: Option<&EntityMetadata>,
     code_path: Option<&Path>,
 ) -> String {
-    let (Content::Text(text) | Content::Code(text)) = content else {
-        return String::new();
-    };
-    let mut output = String::new();
-    if let Some(normalized) = code_path.and_then(normalized_code_path) {
-        output.push_str(&normalized);
-        output.push('\n');
-    }
-    if let Some(metadata) = metadata {
-        match metadata {
-            EntityMetadata::Code(code) => {
-                for value in [
-                    &code.symbol_name,
-                    &code.scope,
-                    &code.signature,
-                    &code.documentation,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    output.push_str(value);
-                    output.push('\n');
-                }
-            }
-            EntityMetadata::Markdown(markdown) => {
-                for value in [&markdown.heading, &markdown.scope].into_iter().flatten() {
-                    output.push_str(value);
-                    output.push('\n');
-                }
-            }
-        }
-    }
-    output.push_str(text);
-    output.push('\n');
-    output
-}
-
-/// Entities bound for one file, kept in extraction-ordinal space.
-///
-/// `ordinals[ordinal]` names the bound entity an extraction record produced.
-/// A record whose content names nothing indexable leaves `None` there, so the
-/// walk-time graph, which addresses entities by ordinal, still reaches its
-/// entity even after a neighbour left the file.
-pub(super) struct BoundEntities {
-    /// The entities the file carries, in extraction order minus empty records.
-    pub(super) entities: Vec<Entity>,
-    ordinals: Vec<Option<usize>>,
-}
-
-impl BoundEntities {
-    /// The entity an extraction ordinal bound, if binding kept it.
-    pub(super) fn get(&self, ordinal: usize) -> Option<&Entity> {
-        self.ordinals
-            .get(ordinal)?
-            .and_then(|index| self.entities.get(index))
-    }
-
-    /// Extraction records the file does not carry because they were empty.
-    fn dropped(&self) -> usize {
-        self.ordinals.iter().filter(|slot| slot.is_none()).count()
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_tests(entities: Vec<Entity>) -> Self {
-        let ordinals = (0..entities.len()).map(Some).collect();
-        Self { entities, ordinals }
-    }
-}
-
-fn bind_indexed_entities(
-    file: &FileRecord,
-    extracted: Vec<ExtractedEntity>,
-) -> Result<BoundEntities, EngineError> {
-    let bound = bind_entities(file.id(), extracted)?;
-    if bound.dropped() > 0 {
-        tracing::debug!(
-            path = %file.relative_path().display(),
-            dropped = bound.dropped(),
-            "entities without indexable content left the file"
-        );
-    }
-    Ok(bound)
-}
-
-fn is_indexable_entity(entity: &ExtractedEntity) -> bool {
-    content_has_value(&entity.content) && !entity.fragments.is_empty()
-}
-
-pub(super) fn bind_entities(
-    file_id: FileId,
-    extracted: Vec<ExtractedEntity>,
-) -> Result<BoundEntities, EngineError> {
-    let mut entities = Vec::with_capacity(extracted.len());
-    let mut ordinals = Vec::with_capacity(extracted.len());
-    for entity in extracted {
-        // Content with nothing to index cannot be an entity, and failing the
-        // whole file for it would hide every other entity. The hole keeps the
-        // ordinal of everything after it intact.
-        if !is_indexable_entity(&entity) {
-            ordinals.push(None);
-            continue;
-        }
-        let id = EntityId::new_with_source_map(
-            file_id,
-            &entity.content,
-            &entity.source_range,
-            entity.source_map.as_deref(),
-        )?;
-        let fragments = entity
-            .fragments
-            .into_iter()
-            .enumerate()
-            .map(|(ordinal, range)| {
-                let ordinal = u32::try_from(ordinal).map_err(|_| {
-                    EngineError::invalid_argument("fragment ordinal exceeds u32 limits")
-                })?;
-                Ok(EntityFragment {
-                    id: FragmentId::new(&id, ordinal),
-                    range,
-                })
-            })
-            .collect::<Result<Vec<_>, EngineError>>()?;
-        entities.push(
-            Entity::new(
-                id,
-                file_id,
-                entity.source_range,
-                entity.content,
-                entity.metadata,
-                fragments,
-            )?
-            .with_source_map(entity.source_map)?,
-        );
-        ordinals.push(Some(entities.len() - 1));
-    }
-    Ok(BoundEntities { entities, ordinals })
+    super::fts::lexical_text(content, metadata, code_path)
 }
 
 fn mark_file_failed(

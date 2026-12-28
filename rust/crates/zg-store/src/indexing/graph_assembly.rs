@@ -10,19 +10,20 @@
 
 use std::collections::BTreeMap;
 
-use crate::domain::{
+use zg_code::domain::{
     EdgeProvenance, Entity, EntityMetadata, FileEdge, FileFormat, FileGraphNode, FileGraphResult,
     GraphEdgeKind, Language, PendingRef, PendingRefStatus, Range, SymbolType,
 };
-use crate::extraction::{FILE_SCOPE_INDEX, PartitionedGraph};
+use zg_code::extraction::{FILE_SCOPE_INDEX, PartitionedGraph};
 
-use super::pipeline::BoundEntities;
+use super::bind::BoundEntities;
 
 /// File-node ID marking the file scope itself (import owner).
 ///
 /// Matches the implicit file endpoint the graph store writes (`f{file_id}`),
 /// so pending references owned by the file pass the store's ownership check.
-pub(super) fn file_node_id(file_id: &str) -> String {
+#[must_use]
+pub fn file_node_id(file_id: &str) -> String {
     format!("f{file_id}")
 }
 
@@ -32,7 +33,8 @@ pub(super) fn file_node_id(file_id: &str) -> String {
 /// that generated `graph`: their extraction ordinals are what the partition
 /// addresses. An ordinal binding left empty contributes no node, edge or
 /// reference, and never shifts the ordinals around it.
-pub(super) fn assemble_file_graph(
+#[must_use]
+pub fn assemble_file_graph(
     file_id: &str,
     language: FileFormat,
     graph: &PartitionedGraph,
@@ -323,11 +325,11 @@ fn insert_ref_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{
+    use zg_code::domain::{
         CodeMetadata, Content, Entity, EntityFragment, EntityId, EntityMetadata, FileId,
         FragmentId, Range, SymbolType,
     };
-    use crate::extraction::{Constructs, PendingNameRef, ResolvedNameEdge};
+    use zg_code::extraction::{Constructs, PendingNameRef, ResolvedNameEdge};
 
     fn code_entity(id: &str, name: &str, scope: Option<&str>) -> Entity {
         let file_id = FileId::new(7);

@@ -2,17 +2,26 @@
 //! Keep source ranges, previews and embeddings intact. Only override the FTS
 //! body of fragments whose edges fall inside a word in the original text.
 
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, path::Path};
 
 use unicode_segmentation::UnicodeSegmentation;
-
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
-    domain::{Content, Entity, FragmentId, Range as SourceRange},
-    pipelines::document::{continuous_text, is_document},
+    domain::{Content, Entity, EntityMetadata, FragmentId, Range as SourceRange},
+    extraction::normalized_code_path,
 };
 
-pub(super) fn aligned_bodies<'a>(
+use super::document::{continuous_text, is_document};
+
+/// Map each document fragment to the FTS body that keeps whole words intact.
+///
+/// # Errors
+/// Returns an invalid-argument or internal error for malformed fragment ranges.
+///
+/// # Panics
+/// Panics only when a whitespace-delimited word is not a slice of its source,
+/// which the caller guarantees by construction.
+pub fn aligned_bodies<'a>(
     mut entities: &'a [Entity],
     tokenizer: &str,
 ) -> EngineResult<HashMap<&'a FragmentId, Content>> {
@@ -112,6 +121,51 @@ fn align_words<'a>(words: impl Iterator<Item = (usize, &'a str)>, ranges: &mut [
             ranges[i].start = end.min(ranges[i].end);
         }
     }
+}
+
+/// Compose the lexical search text for a fragment: normalized code path,
+/// code or markdown metadata, then the body.
+#[must_use]
+pub fn lexical_text(
+    content: &Content,
+    metadata: Option<&EntityMetadata>,
+    code_path: Option<&Path>,
+) -> String {
+    let (Content::Text(text) | Content::Code(text)) = content else {
+        return String::new();
+    };
+    let mut output = String::new();
+    if let Some(normalized) = code_path.and_then(normalized_code_path) {
+        output.push_str(&normalized);
+        output.push('\n');
+    }
+    if let Some(metadata) = metadata {
+        match metadata {
+            EntityMetadata::Code(code) => {
+                for value in [
+                    &code.symbol_name,
+                    &code.scope,
+                    &code.signature,
+                    &code.documentation,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    output.push_str(value);
+                    output.push('\n');
+                }
+            }
+            EntityMetadata::Markdown(markdown) => {
+                for value in [&markdown.heading, &markdown.scope].into_iter().flatten() {
+                    output.push_str(value);
+                    output.push('\n');
+                }
+            }
+        }
+    }
+    output.push_str(text);
+    output.push('\n');
+    output
 }
 
 #[cfg(test)]
