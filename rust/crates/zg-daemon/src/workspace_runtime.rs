@@ -39,7 +39,7 @@ use crate::job_scheduler::{
     SchedulerConfig, SchedulerError, SchedulerSnapshot,
 };
 mod lifecycle;
-use lifecycle::{RuntimeActivity, RuntimeLifecycle};
+use lifecycle::{RuntimeActivity, RuntimeDropGuard, RuntimeLifecycle};
 use zg_transport_mcp::{
     IndexOperationError, IndexOperationProvider, IndexOperationResult, IndexOperationState,
     IndexRuntimeSnapshot,
@@ -1050,6 +1050,13 @@ impl WorkspaceRuntimeManager {
             zg_engine::workspace_location::resolve_drop_root(options.root.as_deref())?;
         options.root = Some(canonical_root.clone());
         let _activity = self.activity_for_root(&canonical_root)?;
+        // Block concurrent or queued watcher activations before releasing the
+        // watcher mutex so a pending activation cannot install a fresh watcher
+        // while `drop_index` drains canceled jobs.
+        let _dropping = lock(&self.inner.runtimes)
+            .get(&canonical_root)
+            .cloned()
+            .map(RuntimeDropGuard::enter);
         self.invalidate_status(&canonical_root);
         self.stop_watching(&canonical_root).await?;
         self.inner.scheduler.cancel_root(&canonical_root);
@@ -1374,6 +1381,7 @@ impl WorkspaceRuntimeManager {
             .await;
         if result.is_err()
             && !self.inner.closed.load(Ordering::Acquire)
+            && !runtime.is_dropping()
             && !runtime
                 .activation_retry_scheduled
                 .swap(true, Ordering::AcqRel)
@@ -1410,19 +1418,23 @@ impl WorkspaceRuntimeManager {
         Box::pin(self.configure_watcher(runtime, None))
     }
 
+    fn watcher_configuration_blocked(&self, runtime: &WorkspaceRuntime) -> bool {
+        runtime.is_retired() || runtime.is_dropping() || self.inner.closed.load(Ordering::Acquire)
+    }
+
     async fn configure_watcher(
         &self,
         runtime: Arc<WorkspaceRuntime>,
         completed: Option<uuid::Uuid>,
     ) -> Result<(), WorkspaceRuntimeError> {
-        if self.inner.closed.load(Ordering::Acquire) {
+        if self.watcher_configuration_blocked(&runtime) {
             return Ok(());
         }
         let Some(_activity) = RuntimeActivity::begin(&runtime, false) else {
             return Ok(());
         };
         let mut watcher = runtime.watcher.lock().await;
-        if runtime.is_retired() || self.inner.closed.load(Ordering::Acquire) {
+        if self.watcher_configuration_blocked(&runtime) {
             return Ok(());
         }
         if let Some(completed) = completed {
@@ -1448,7 +1460,7 @@ impl WorkspaceRuntimeManager {
             )
             .await?;
         let session = Arc::clone(&watch.session);
-        if runtime.is_retired() || self.inner.closed.load(Ordering::Acquire) {
+        if self.watcher_configuration_blocked(&runtime) {
             cancellation.cancel();
             session.close().await?;
             return Ok(());
@@ -1475,6 +1487,12 @@ impl WorkspaceRuntimeManager {
                 warn!(%close_error, "replacement watcher close failed");
             }
             return Err(error);
+        }
+        if replacing && self.watcher_configuration_blocked(&runtime) {
+            cancellation.cancel();
+            drop(batches);
+            session.close().await?;
+            return Ok(());
         }
         lock(&runtime.pending_watcher_configuration).take();
         runtime.install_watch(watch, watcher.as_ref());
@@ -5047,6 +5065,347 @@ mod tests {
         .await
         .expect("runtime activity released once replacement finishes");
         assert_eq!(runtime.active_count(), 0);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    #[derive(Default)]
+    struct DropRaceExecutor {
+        rescan_calls: AtomicUsize,
+        rescan_started: tokio::sync::Notify,
+        rescan_cancelled: tokio::sync::Notify,
+        release_cancelled_rescan: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl IndexExecutor for DropRaceExecutor {
+        async fn index(&self, options: IndexOptions) -> Result<IndexResult, EngineError> {
+            if options.changes.is_empty() {
+                return Ok(IndexResult::default());
+            }
+            let call = self.rescan_calls.fetch_add(1, Ordering::AcqRel);
+            if call == 0 {
+                self.rescan_started.notify_waiters();
+                if let Some(signal) = options.signal.as_ref() {
+                    signal.cancelled().await;
+                }
+                self.rescan_cancelled.notify_waiters();
+                self.release_cancelled_rescan.notified().await;
+                return Err(EngineError::cancelled("rescan cancelled during drop"));
+            }
+            Ok(IndexResult::default())
+        }
+
+        async fn drop_index(&self, _options: InfoOptions) -> Result<DropResult, EngineError> {
+            Ok(true.into())
+        }
+    }
+
+    #[derive(Default)]
+    struct DropRaceFlushGates {
+        entered: tokio::sync::Notify,
+        send_rescan: tokio::sync::Notify,
+        before_return: tokio::sync::Notify,
+        release_return: tokio::sync::Notify,
+    }
+
+    struct DropRaceWatchSession {
+        call_index: usize,
+        tx: mpsc::Sender<WorkspaceChangeBatch>,
+        rx: tokio::sync::Mutex<mpsc::Receiver<WorkspaceChangeBatch>>,
+        close: tokio_util::sync::CancellationToken,
+        gates: Arc<DropRaceFlushGates>,
+    }
+
+    #[async_trait]
+    impl WorkspaceWatchSessionPort for DropRaceWatchSession {
+        async fn flush(&self) -> Result<(), HostError> {
+            if self.call_index == 0 {
+                self.gates.entered.notify_waiters();
+                self.gates.send_rescan.notified().await;
+            }
+            let _ = self
+                .tx
+                .send(WorkspaceChangeBatch {
+                    changes: vec![WorkspaceChange::Rescan],
+                })
+                .await;
+            if self.call_index == 0 {
+                self.gates.before_return.notify_waiters();
+                self.gates.release_return.notified().await;
+            }
+            Ok(())
+        }
+
+        async fn next_changes(
+            &self,
+            control: &TaskControl,
+        ) -> Result<WorkspaceChangeBatch, HostError> {
+            let mut rx = self.rx.lock().await;
+            tokio::select! {
+                () = self.close.cancelled() => Err(HostError::resource_closed("closed")),
+                () = control.cancellation.cancelled() => Err(HostError::cancelled("cancelled")),
+                batch = rx.recv() => batch.ok_or_else(|| HostError::resource_closed("closed")),
+            }
+        }
+
+        async fn close(&self) -> Result<(), HostError> {
+            self.close.cancel();
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct DropRaceWatchFactory {
+        watch_calls: AtomicUsize,
+        gates: Arc<DropRaceFlushGates>,
+    }
+
+    #[async_trait]
+    impl super::RuntimeWatcherFactory for DropRaceWatchFactory {
+        async fn watch_root(
+            &self,
+            _root: &Path,
+            _control: &TaskControl,
+        ) -> Result<super::WorkspaceWatch, HostError> {
+            let call_index = self.watch_calls.fetch_add(1, Ordering::AcqRel);
+            let (tx, rx) = mpsc::channel(4);
+            let session = Arc::new(DropRaceWatchSession {
+                call_index,
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+                close: tokio_util::sync::CancellationToken::new(),
+                gates: Arc::clone(&self.gates),
+            });
+            Ok(super::WorkspaceWatch {
+                session: session as Arc<dyn WorkspaceWatchSessionPort>,
+                scan: ScanRules::default(),
+                images_enabled: false,
+            })
+        }
+    }
+
+    async fn wait_for_condition(mut ready: impl FnMut() -> bool, label: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(label);
+    }
+
+    fn root_index_options(root: &Path) -> IndexOptions {
+        IndexOptions {
+            root: Some(root.to_path_buf()),
+            ..IndexOptions::default()
+        }
+    }
+
+    fn root_drop_options(root: &Path) -> InfoOptions {
+        InfoOptions {
+            root: Some(root.to_path_buf()),
+            ..InfoOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_activation_does_not_restart_watcher_during_drop_index() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let executor = Arc::new(DropRaceExecutor::default());
+        let factory = Arc::new(DropRaceWatchFactory::default());
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::clone(&executor) as Arc<dyn IndexExecutor>,
+            Arc::clone(&factory) as Arc<dyn super::RuntimeWatcherFactory>,
+            SchedulerConfig::default(),
+        );
+
+        // Index #1 finishes and holds `runtime.watcher.lock()` inside initial flush.
+        manager
+            .submit_index(root_index_options(&root), false)
+            .await
+            .expect("first background index");
+        tokio::time::timeout(Duration::from_secs(2), factory.gates.entered.notified())
+            .await
+            .expect("initial watcher flush paused");
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+
+        // Index #2 completes while watcher #1 holds the mutex, queuing into `state.pending`.
+        let mut second = root_index_options(&root);
+        second.scan.include_hidden = Some(true);
+        manager
+            .submit_index(second, false)
+            .await
+            .expect("second background index");
+        wait_for_condition(
+            || super::lock(&runtime.activations).pending.is_some(),
+            "second activation queued in state.pending",
+        )
+        .await;
+
+        // Emit watcher #1's initial rescan into the executor while still holding `watcher.lock()`.
+        let rescan_started = executor.rescan_started.notified();
+        let flush_before_return = factory.gates.before_return.notified();
+        factory.gates.send_rescan.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), rescan_started)
+            .await
+            .expect("first rescan running in executor");
+        tokio::time::timeout(Duration::from_secs(2), flush_before_return)
+            .await
+            .expect("initial watcher flush paused before unlock");
+
+        // Start `drop_index`: it marks the runtime dropping and queues ahead of `state.pending`.
+        let drop_manager = manager.clone();
+        let drop_root = root.clone();
+        let drop_task =
+            tokio::spawn(
+                async move { drop_manager.drop_index(root_drop_options(&drop_root)).await },
+            );
+        wait_for_condition(
+            || runtime.is_dropping(),
+            "drop_index marked runtime as dropping",
+        )
+        .await;
+
+        // Release flush so `drop_index` closes watcher #1, cancels rescan #1, and waits
+        // in `wait_for_root_idle` while `run_activation_loop` drains `state.pending`.
+        let rescan_cancelled = executor.rescan_cancelled.notified();
+        factory.gates.release_return.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), rescan_cancelled)
+            .await
+            .expect("first rescan cancelled by drop_index");
+        wait_for_condition(
+            || {
+                let state = super::lock(&runtime.activations);
+                !state.runner_active && state.pending.is_none()
+            },
+            "activation loop drained pending activation",
+        )
+        .await;
+
+        assert_eq!(factory.watch_calls.load(Ordering::Acquire), 1);
+        assert_eq!(executor.rescan_calls.load(Ordering::Acquire), 1);
+
+        executor.release_cancelled_rescan.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), drop_task)
+            .await
+            .expect("drop_index finished")
+            .expect("drop task joined")
+            .expect("drop_index succeeded");
+        assert!(runtime.is_retired());
+        assert!(!runtime.is_dropping());
+        assert_eq!(factory.watch_calls.load(Ordering::Acquire), 1);
+        assert_eq!(executor.rescan_calls.load(Ordering::Acquire), 1);
+        manager.shutdown_all().await.expect("shutdown");
+    }
+
+    struct ControllableDropExecutor {
+        fail_drop: AtomicBool,
+        block_drop: AtomicBool,
+        drop_started: Arc<tokio::sync::Notify>,
+        drop_release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl IndexExecutor for ControllableDropExecutor {
+        async fn index(&self, _options: IndexOptions) -> Result<IndexResult, EngineError> {
+            Ok(IndexResult::default())
+        }
+
+        async fn drop_index(&self, _options: InfoOptions) -> Result<DropResult, EngineError> {
+            self.drop_started.notify_waiters();
+            if self.block_drop.load(Ordering::Acquire) {
+                self.drop_release.notified().await;
+            }
+            if self.fail_drop.load(Ordering::Acquire) {
+                return Err(EngineError::storage_failure("drop_index fixture failed"));
+            }
+            Ok(true.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_guard_clears_when_drop_index_fails_or_is_cancelled() {
+        let workspace = tempdir().expect("workspace");
+        let root = workspace.path().canonicalize().expect("root");
+        let drop_started = Arc::new(tokio::sync::Notify::new());
+        let drop_release = Arc::new(tokio::sync::Notify::new());
+        let executor = Arc::new(ControllableDropExecutor {
+            fail_drop: AtomicBool::new(true),
+            block_drop: AtomicBool::new(false),
+            drop_started: Arc::clone(&drop_started),
+            drop_release: Arc::clone(&drop_release),
+        });
+        let (_tx, rx) = mpsc::channel(4);
+        let factory = Arc::new(ManualWatcherFactory {
+            receiver: Arc::new(tokio::sync::Mutex::new(rx)),
+            watches: Mutex::new(Vec::new()),
+            closes: Arc::new(AtomicUsize::new(0)),
+        });
+        let manager = WorkspaceRuntimeManager::new(
+            Arc::clone(&executor) as Arc<dyn IndexExecutor>,
+            factory,
+            SchedulerConfig::default(),
+        );
+
+        let index_options = || IndexOptions {
+            root: Some(root.clone()),
+            ..IndexOptions::default()
+        };
+        let drop_options = || InfoOptions {
+            root: Some(root.clone()),
+            ..InfoOptions::default()
+        };
+
+        manager
+            .submit_index(index_options(), true)
+            .await
+            .expect("seed index");
+        assert!(manager.runtime_snapshot(&root).watcher_active);
+        let runtime = super::lock(&manager.inner.runtimes)
+            .get(&root)
+            .cloned()
+            .expect("runtime");
+
+        // 1. Failed drop_index clears the dropping guard so a later index reinstalls the watcher.
+        let err = manager
+            .drop_index(drop_options())
+            .await
+            .expect_err("drop_index fails");
+        assert!(err.to_string().contains("drop_index fixture failed"));
+        assert!(!runtime.is_dropping());
+        assert!(!runtime.is_retired());
+        assert!(!manager.runtime_snapshot(&root).watcher_active);
+
+        manager
+            .submit_index(index_options(), true)
+            .await
+            .expect("re-index after failed drop");
+        assert!(manager.runtime_snapshot(&root).watcher_active);
+
+        // 2. Cancelled (dropped) drop_index future also clears the dropping guard.
+        executor.fail_drop.store(false, Ordering::Release);
+        executor.block_drop.store(true, Ordering::Release);
+        let drop_started_wait = drop_started.notified();
+        {
+            let mut drop_fut = Box::pin(manager.drop_index(drop_options()));
+            tokio::select! {
+                _ = &mut drop_fut => panic!("blocked drop_index should not complete"),
+                () = drop_started_wait => {}
+            }
+            assert!(runtime.is_dropping());
+        }
+        assert!(!runtime.is_dropping());
+        assert!(!runtime.is_retired());
+
+        manager
+            .submit_index(index_options(), true)
+            .await
+            .expect("re-index after cancelled drop");
+        assert!(manager.runtime_snapshot(&root).watcher_active);
         manager.shutdown_all().await.expect("shutdown");
     }
 

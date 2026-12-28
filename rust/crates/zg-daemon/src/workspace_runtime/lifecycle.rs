@@ -12,6 +12,7 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_mins(1);
 pub(super) struct RuntimeLifecycle {
     last_used: Instant,
     active: usize,
+    dropping: usize,
     retired: bool,
 }
 
@@ -20,8 +21,30 @@ impl Default for RuntimeLifecycle {
         Self {
             last_used: Instant::now(),
             active: 0,
+            dropping: 0,
             retired: false,
         }
+    }
+}
+
+/// Marks a runtime as dropping so pending or retried watcher activations cannot
+/// install a new watcher while `drop_index` drains active work. Automatically
+/// clears when deletion returns an error or its future is cancelled.
+pub(super) struct RuntimeDropGuard {
+    runtime: Arc<WorkspaceRuntime>,
+}
+
+impl RuntimeDropGuard {
+    pub(super) fn enter(runtime: Arc<WorkspaceRuntime>) -> Self {
+        lock(&runtime.lifecycle).dropping += 1;
+        Self { runtime }
+    }
+}
+
+impl Drop for RuntimeDropGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.runtime.lifecycle);
+        state.dropping -= 1;
     }
 }
 
@@ -149,5 +172,9 @@ impl WorkspaceRuntime {
 
     pub(super) fn is_retired(&self) -> bool {
         lock(&self.lifecycle).retired
+    }
+
+    pub(super) fn is_dropping(&self) -> bool {
+        lock(&self.lifecycle).dropping > 0
     }
 }
