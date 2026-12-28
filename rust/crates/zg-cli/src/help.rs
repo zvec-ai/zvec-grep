@@ -286,6 +286,8 @@ unless a flag overrides them. Changing index types requires --rebuild.
 --graph updates only the graph setting. It conflicts with --index-types.
 Use --index-types graph for graph-only indexing and --index-types fts,vector
 to switch a graph-only workspace to search. An empty index list is invalid.
+Switching back to search uses the current defaults for embedding, FTS, and
+image indexing. Pass options again to restore custom settings.
 
 Dropping an index runs immediately without a confirmation prompt.
 
@@ -299,7 +301,7 @@ FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.
 Explicit fields override the selected preset and global defaults. Setting only
 filters or extra parameters inherits the global tokenizer, which defaults to standard.
-Rebuilds of compatible indexes start from the saved analysis.
+Rebuilds of compatible search indexes start from the saved analysis.
 Initial builds and rebuilds prepend code to the resolved filters in code-dominant
 workspaces unless code is already present or --no-auto-code-filter is set.
 Use --fts-filter '' --no-auto-code-filter to disable all filters. Refreshes reuse
@@ -414,7 +416,8 @@ CLI searches wait for the complete index, including in --mode server.
 Non-interactive searches never create an index; run zg --index first.
 Model changes require --rebuild. Failed files are recorded; successful files
 remain searchable after a rebuild. Rebuilding a compatible index keeps saved
-settings unless you override them. After an index version mismatch, run
+settings for indexes that stay enabled unless you override them.
+After an index version mismatch, run
 zg --index --rebuild with the options you want. It uses new-index defaults
 for omitted settings.
 

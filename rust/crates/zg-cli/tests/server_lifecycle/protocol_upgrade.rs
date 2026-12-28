@@ -19,7 +19,7 @@ fn write_record(home: &Path, record: &serde_json::Value) -> Result<(), Box<dyn E
 
 fn legacy_record(home: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
     let mut record = instance_record(home)?;
-    assert_eq!(record["daemonProtocolVersion"], 4);
+    assert_eq!(record["daemonProtocolVersion"], 5);
     let fields = record.as_object_mut().ok_or("instance record object")?;
     // Keep a real process and shutdown endpoint, but publish the Node.js record
     // shape. This exercises migration without requiring Node.js on the runner.
@@ -71,7 +71,7 @@ fn claude_reinstall_keeps_full_guidance_for_a_compatible_older_daemon() -> Resul
     let home = TempDir::new()?;
     let (mut guard, _) = start_server(&binary, &home, "full", None, |_| {})?;
     let mut older_record = instance_record(home.path())?;
-    assert_eq!(older_record["daemonProtocolVersion"], 4);
+    assert_eq!(older_record["daemonProtocolVersion"], 5);
     // Older Rust daemons have the same protocol version and no guidance capability.
     older_record
         .as_object_mut()
@@ -169,7 +169,7 @@ fn legacy_checks_fail_without_requests_or_direct_fallback_and_off_still_works()
     assert!(String::from_utf8_lossy(&stopped.stdout).contains("Server: stopped"));
     guard.active = true;
     assert_command_success(&cli(&guard, &["--server", "on", "--listen", &guard.listen]).output()?);
-    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 4);
+    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 5);
     assert_command_success(&guard.stop()?);
     Ok(())
 }
@@ -182,12 +182,13 @@ fn older_daemons_reject_indexing_until_replaced() -> Result<(), Box<dyn Error>> 
     let root = TempDir::new()?;
     let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
     let mut legacy = instance_record(home.path())?;
-    for version in [2, 3] {
+    for version in [2, 3, 4] {
         legacy["daemonProtocolVersion"] = json!(version);
         write_record(home.path(), &legacy)?;
         for mode in ["auto", "server"] {
             for options in [
                 vec![],
+                vec!["--index-types", "graph"],
                 vec!["--fts-lang", "zh"],
                 vec!["--embedding", "text=qwen/qwen3-vl-embedding"],
                 vec!["--embedding", "image=qwen/qwen3-vl-embedding"],
@@ -204,8 +205,28 @@ fn older_daemons_reject_indexing_until_replaced() -> Result<(), Box<dyn Error>> 
     assert_healthy(&guard.listen)?;
     assert_command_success(&cli(&guard, &["--server", "on", "--listen", &guard.listen]).output()?);
     let current = instance_record(home.path())?;
-    assert_eq!(current["daemonProtocolVersion"], 4);
+    assert_eq!(current["daemonProtocolVersion"], 5);
     assert_ne!(current["pid"], legacy["pid"]);
+    assert_command_success(
+        &cli(
+            &guard,
+            &["--index", "--index-types", "graph", "--mode", "server"],
+        )
+        .arg(root.path())
+        .output()?,
+    );
+    let status = cli(
+        &guard,
+        &["--status", "--mode", "server", "--color", "never"],
+    )
+    .arg(root.path())
+    .output()?;
+    assert_command_success(&status);
+    assert!(String::from_utf8_lossy(&status.stdout).lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("Index types")
+            .is_some_and(|types| types.trim() == "graph")
+    }));
     assert_command_success(&guard.stop()?);
     Ok(())
 }
@@ -227,7 +248,7 @@ fn concurrent_starts_replace_one_legacy_daemon_and_reuse_the_new_protocol()
             .env_remove("ZVEC_GREP_SERVER_TOKEN_FILE");
     })?;
     let mut legacy = instance_record(home.path())?;
-    legacy["daemonProtocolVersion"] = json!(3);
+    legacy["daemonProtocolVersion"] = json!(4);
     write_record(home.path(), &legacy)?;
     let mut children = Vec::new();
     for _ in 0..4 {
@@ -255,7 +276,7 @@ fn concurrent_starts_replace_one_legacy_daemon_and_reuse_the_new_protocol()
         .map(Child::wait_with_output)
         .collect::<Result<Vec<_>, _>>()?;
     let current = instance_record(home.path())?;
-    assert_eq!(current["daemonProtocolVersion"], 4);
+    assert_eq!(current["daemonProtocolVersion"], 5);
     assert_eq!(current["mcpToolset"], "agent");
     assert_ne!(current["pid"], legacy["pid"]);
     assert_ne!(current["instanceToken"], legacy["instanceToken"]);
@@ -319,7 +340,7 @@ fn stdio_bootstrap_replaces_a_legacy_daemon_before_mcp_connects() -> Result<(), 
         ]
     );
     let current = instance_record(home.path())?;
-    assert_eq!(current["daemonProtocolVersion"], 4);
+    assert_eq!(current["daemonProtocolVersion"], 5);
     assert_ne!(current["pid"], legacy["pid"]);
     assert_ne!(current["instanceToken"], legacy["instanceToken"]);
     bridge.close()?;
@@ -333,7 +354,7 @@ fn unsupported_protocol_is_rejected_without_replacing_the_daemon() -> Result<(),
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
     let home = TempDir::new()?;
     let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
-    for version in [0, 5] {
+    for version in [0, 6] {
         let mut record = instance_record(home.path())?;
         record["daemonProtocolVersion"] = json!(version);
         write_record(home.path(), &record)?;
@@ -388,7 +409,7 @@ fn rejected_legacy_shutdown_preserves_the_daemon_until_credentials_are_provided(
             .arg(&token_file)
             .output()?,
     );
-    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 4);
+    assert_eq!(instance_record(home.path())?["daemonProtocolVersion"], 5);
     assert_command_success(&guard.stop()?);
     Ok(())
 }
