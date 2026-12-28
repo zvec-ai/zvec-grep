@@ -455,7 +455,7 @@ fn nearest_crate(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 config_deps.record_missing(ConfigScope::Rust, &relative);
             }
-            Err(_) => config_deps.record_io_error(),
+            Err(_) => config_deps.record_io_error(ConfigScope::Rust),
         }
         if current.is_empty() {
             break None;

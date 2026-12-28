@@ -312,6 +312,10 @@ fn cross_file_resolution_is_idempotent_and_invalidation_requeues_refs() {
     .expect("caller");
     db.write_file_graph(5, None, &graph(&["remote"], vec![], vec![]), &[], false)
         .expect("target");
+    assert!(
+        !db.has_completed_references()
+            .expect("local and pending only")
+    );
     let resolution = proposal(&db, "remote");
     assert_eq!(
         db.apply_resolutions(std::slice::from_ref(&resolution))
@@ -329,6 +333,7 @@ fn cross_file_resolution_is_idempotent_and_invalidation_requeues_refs() {
             stale: 1
         }
     );
+    assert!(db.has_completed_references().expect("resolved reference"));
     let incoming = db
         .neighborhood("remote", Direction::In, Some(&[GraphEdgeKind::Calls]))
         .expect("cross edge");
@@ -2288,6 +2293,8 @@ fn requeue_languages_and_update_state_targets_selected_languages_atomically() {
     let pending = db.list_pending_refs(100, 0).expect("list pending").refs;
     assert_eq!(pending.len(), 4);
     let ref_id = |lang: &str| pending.iter().find(|r| r.language == lang).expect(lang).id;
+    db.apply_failures(&[ref_id("javascript")]).expect("fail js");
+    assert!(db.has_completed_references().expect("failed reference"));
     db.apply_resolutions(&[
         Resolution {
             ref_id: ref_id("typescript"),
@@ -2306,7 +2313,6 @@ fn requeue_languages_and_update_state_targets_selected_languages_atomically() {
         },
     ])
     .expect("resolve ts/go/py");
-    db.apply_failures(&[ref_id("javascript")]).expect("fail js");
     db.clear_stale_resolutions().expect("clear stale");
     db.mark_sweep_complete().expect("mark complete");
     assert!(db.has_completed_sweep().expect("marked complete"));

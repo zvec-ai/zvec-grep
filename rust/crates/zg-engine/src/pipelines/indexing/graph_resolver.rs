@@ -116,8 +116,8 @@ enum ConfigFingerprint {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ScopeConfigState {
-    /// Requeued after a config change or mid-sweep drift and awaiting a
-    /// converged sweep against the current on-disk configuration.
+    /// A config change, mid-sweep drift or read error requires requeuing
+    /// this scope before its next sweep.
     Dirty,
     /// External config paths consulted for this scope as of the last converged
     /// sweep.
@@ -138,7 +138,7 @@ struct ConfigSyncPlan {
 #[derive(Default)]
 pub(super) struct ConfigDependencies {
     entries: BTreeMap<ConfigScope, BTreeMap<String, ConfigFingerprint>>,
-    had_io_error: bool,
+    io_errors: BTreeSet<ConfigScope>,
 }
 
 impl ConfigDependencies {
@@ -165,8 +165,8 @@ impl ConfigDependencies {
             .insert(path.to_owned(), ConfigFingerprint::Content(digest));
     }
 
-    pub(super) fn record_io_error(&mut self) {
-        self.had_io_error = true;
+    pub(super) fn record_io_error(&mut self, scope: ConfigScope) {
+        self.io_errors.insert(scope);
     }
 }
 
@@ -189,6 +189,26 @@ fn config_fingerprint_changed(root: &Path, relative: &str, expected: &ConfigFing
     }
 }
 
+fn read_config_dependencies(
+    store: &IndexStore,
+) -> crate::EngineResult<Option<PersistedConfigDependencies>> {
+    Ok(store
+        .resolver_state(CONFIG_DEPENDENCIES_KEY)?
+        .and_then(|raw| serde_json::from_str(&raw).ok()))
+}
+
+fn serialize_config_dependencies(
+    dependencies: &PersistedConfigDependencies,
+) -> crate::EngineResult<String> {
+    // Persist even an empty map so a completed sweep with no config reads is
+    // distinguishable from an index that has never tracked dependencies.
+    serde_json::to_string(dependencies).map_err(|error| {
+        crate::EngineError::storage_failure(format!(
+            "failed to serialize config dependencies: {error}"
+        ))
+    })
+}
+
 fn config_dependencies_changed(
     store: &IndexStore,
     source_root: Option<&Path>,
@@ -197,10 +217,7 @@ fn config_dependencies_changed(
     let Some(root) = source_root else {
         return Ok(false);
     };
-    let Some(raw) = store.resolver_state(CONFIG_DEPENDENCIES_KEY)? else {
-        return Ok(false);
-    };
-    let Ok(recorded) = serde_json::from_str::<PersistedConfigDependencies>(&raw) else {
+    let Some(recorded) = read_config_dependencies(store)? else {
         return Ok(true);
     };
     for state in recorded.values() {
@@ -224,12 +241,13 @@ fn inspect_config_dependencies(
     root: &Path,
     signal: Option<&CancellationToken>,
 ) -> crate::EngineResult<ConfigSyncPlan> {
-    let Some(raw) = store.resolver_state(CONFIG_DEPENDENCIES_KEY)? else {
-        return Ok(ConfigSyncPlan::default());
-    };
-    let Ok(recorded) = serde_json::from_str::<PersistedConfigDependencies>(&raw) else {
-        // Malformed or unreadable persisted config state: requeue every
-        // config-dependent language scope safely so the sweep rebuilds it.
+    let Some(recorded) = read_config_dependencies(store)? else {
+        // Older indexes can have completed references with missing or malformed
+        // config state. Requeue them once to discover their dependencies, but
+        // avoid language-wide updates on a fresh build.
+        if !store.has_completed_references()? {
+            return Ok(ConfigSyncPlan::default());
+        }
         return Ok(ConfigSyncPlan {
             preserved: PersistedConfigDependencies::new(),
             changed_scopes: ConfigScope::ALL.into_iter().collect(),
@@ -276,11 +294,11 @@ fn sync_config_dependencies(
             languages.extend_from_slice(scope.edge_languages());
             plan.preserved.insert(scope, ScopeConfigState::Dirty);
         }
-        let dirty_json = serde_json::to_string(&plan.preserved).ok();
+        let dirty_json = serialize_config_dependencies(&plan.preserved)?;
         store.requeue_languages_and_update_state(
             &languages,
             CONFIG_DEPENDENCIES_KEY,
-            dirty_json.as_deref(),
+            Some(&dirty_json),
         )?;
     }
     Ok(Some(plan))
@@ -309,14 +327,13 @@ fn active_config_scopes(snapshot: &ResolutionSnapshot) -> BTreeSet<ConfigScope> 
 ///
 /// Unchanged active scopes keep their prior entries and absorb newly consulted
 /// paths from incremental file edits; requeued scopes replace their prior
-/// entries with only the fresh paths observed during this sweep. Returns
-/// `(serialized_json, mid_sweep_drift)` where `mid_sweep_drift` signals that an
-/// un-requeued scope's previously recorded config file changed on disk mid-sweep.
+/// entries with only the fresh paths observed during this sweep. A read error
+/// or a change to a preserved fingerprint leaves only that scope dirty.
 fn merge_config_dependencies(
     plan: &ConfigSyncPlan,
     observed: &ConfigDependencies,
     snapshot: &ResolutionSnapshot,
-) -> (Option<String>, bool) {
+) -> PersistedConfigDependencies {
     let active_scopes = active_config_scopes(snapshot);
     let mut merged = PersistedConfigDependencies::new();
     for (&scope, state) in &plan.preserved {
@@ -329,7 +346,6 @@ fn merge_config_dependencies(
             merged.insert(scope, ScopeConfigState::Tracked(entries.clone()));
         }
     }
-    let mut mid_sweep_drift = false;
     for (&scope, fresh_entries) in &observed.entries {
         if fresh_entries.is_empty() {
             continue;
@@ -357,7 +373,6 @@ fn merge_config_dependencies(
                     ScopeConfigState::Dirty => false,
                 };
                 if drifted {
-                    mid_sweep_drift = true;
                     existing.insert(ScopeConfigState::Dirty);
                 }
             }
@@ -366,10 +381,12 @@ fn merge_config_dependencies(
             }
         }
     }
-    let json = (!merged.is_empty())
-        .then(|| serde_json::to_string(&merged).ok())
-        .flatten();
-    (json, mid_sweep_drift)
+    // A failed lookup may already have committed a fallback target. Retry the
+    // entire affected scope even if none of its config reads succeeded.
+    for &scope in &observed.io_errors {
+        merged.insert(scope, ScopeConfigState::Dirty);
+    }
+    merged
 }
 
 /// Returns whether an incremental pass with no file mutations or requeued
@@ -485,23 +502,26 @@ pub(crate) fn resolve_pending(
             break;
         }
     }
-    if converged && !caches.config_deps.had_io_error {
+    if converged {
         match config_plan.as_ref() {
             Some(plan) => {
-                let (config_json, mid_sweep_drift) =
-                    merge_config_dependencies(plan, &caches.config_deps, &snapshot);
-                if mid_sweep_drift {
-                    // A config file for an un-requeued scope changed on disk
-                    // mid-sweep: persist the dirty scope marker and leave
-                    // `sweep_complete` cleared so the next pass requeues it.
+                let merged = merge_config_dependencies(plan, &caches.config_deps, &snapshot);
+                let config_json = serialize_config_dependencies(&merged)?;
+                if merged
+                    .values()
+                    .any(|state| matches!(state, ScopeConfigState::Dirty))
+                {
+                    // Keep successful scopes' fingerprints across a read error
+                    // or mid-sweep drift. Leave `sweep_complete` cleared so
+                    // the next pass requeues the dirty scopes.
                     store.requeue_languages_and_update_state(
                         &[],
                         CONFIG_DEPENDENCIES_KEY,
-                        config_json.as_deref(),
+                        Some(&config_json),
                     )?;
                 } else {
                     store.mark_sweep_complete_with_state(
-                        Some((CONFIG_DEPENDENCIES_KEY, config_json.as_deref())),
+                        Some((CONFIG_DEPENDENCIES_KEY, Some(&config_json))),
                         signal,
                     )?;
                 }

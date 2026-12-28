@@ -1761,7 +1761,7 @@ fn enclosing_go_module(
                     None
                 }
                 Err(_) => {
-                    caches.config_deps.record_io_error();
+                    caches.config_deps.record_io_error(ConfigScope::Go);
                     None
                 }
             };

@@ -69,7 +69,7 @@ pub(super) fn read(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<Val
             Ok(None)
         }
         Err(error) => {
-            caches.config_deps.record_io_error();
+            caches.config_deps.record_io_error(ConfigScope::JsTs);
             tracing::warn!(path, %error, "cannot read module configuration");
             Err(())
         }

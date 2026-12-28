@@ -214,6 +214,17 @@ impl SqliteGraphStorage {
         Ok(())
     }
 
+    /// Probe the partial `edges_name_tail` index. A fresh build has only
+    /// pending references and file-local edges, so there is nothing to requeue.
+    pub(crate) fn has_completed_references(&self) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM edges
+             WHERE reference_name IS NOT NULL AND status IN ('resolved', 'failed'))",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Returns whether a complete resolution sweep succeeded for the current
     /// graph edge and canonical file-store watermark (guarding against older
     /// binaries that mutate files or edges without clearing `sweep_complete`).

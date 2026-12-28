@@ -2985,38 +2985,143 @@ fn go_mod_change_requeues_previously_resolved_edges_and_matches_rebuild() {
     );
 }
 
+fn write_ts_alias(root: &std::path::Path, target: &str) {
+    std::fs::create_dir_all(root.join("app")).expect("app");
+    std::fs::write(
+        root.join("app/tsconfig.json"),
+        serde_json::json!({"compilerOptions":{"baseUrl":".","paths":{"@/*":[target]}}}).to_string(),
+    )
+    .expect("tsconfig");
+}
+
+fn index_ts_alias_call(store: &IndexStore) -> (String, FileId, FileId) {
+    let src_foo = index_source(store, "app/src/foo.ts", "export class Foo { run() {} }\n");
+    let other_foo = index_source(store, "app/other/foo.ts", "export class Foo { run() {} }\n");
+    let user = index_source(
+        store,
+        "app/src/u.ts",
+        "import { Foo } from '@/foo';\nexport function u(x: Foo) { x.run(); }\n",
+    );
+    (pending_call_owner(store, user, "run"), src_foo, other_foo)
+}
+
+#[test]
+fn missing_config_dependencies_initialize_existing_calls_once() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("ts workspace");
+    let source = Some(root.path());
+    write_ts_alias(root.path(), "src/*");
+    let store = open(&root.path().join("index"));
+    let (owner, src, other) = index_ts_alias_call(&store);
+    store
+        .clear_stale_resolutions()
+        .expect("clear build evidence");
+    resolve_pending(&store, source, None).expect("initial sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![src]);
+
+    // An older writer has already resolved the call but recorded neither
+    // config dependencies nor a completion marker. No file edits follow.
+    store
+        .requeue_languages_and_update_state(&[], "config_dependencies", None)
+        .expect("simulate older index");
+    assert!(needs_resolution_sweep(&store, source, None).expect("initialization needed"));
+    resolve_pending(&store, source, None).expect("initialize tracking");
+    assert!(!needs_resolution_sweep(&store, source, None).expect("initialized"));
+
+    write_ts_alias(root.path(), "other/*");
+    assert!(needs_resolution_sweep(&store, source, None).expect("alias change detected"));
+    resolve_pending(&store, source, None).expect("refresh");
+    assert_eq!(call_target_files(&store, &owner), vec![other]);
+    assert!(!needs_resolution_sweep(&store, source, None).expect("settled"));
+
+    let rebuilt = open(&root.path().join("rebuilt"));
+    let (rebuilt_owner, _, rebuilt_other) = index_ts_alias_call(&rebuilt);
+    resolve_pending(&rebuilt, source, None).expect("fresh rebuild");
+    assert_eq!(
+        call_target_files(&rebuilt, &rebuilt_owner),
+        vec![rebuilt_other]
+    );
+}
+
+#[test]
+fn empty_config_dependencies_remain_initialized_until_state_is_lost() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("workspace");
+    let store = open(&root.path().join("index"));
+    let source = Some(root.path());
+    index_source(&store, "a.py", "def run():\n    missing()\n");
+    resolve_pending(&store, source, None).expect("initial sweep");
+    assert!(!needs_resolution_sweep(&store, source, None).expect("no configs to check"));
+    store
+        .delete_resolver_state("config_dependencies")
+        .expect("drop tracking");
+    assert!(needs_resolution_sweep(&store, source, None).expect("missing state"));
+}
+
+#[test]
+fn config_io_error_retries_go_and_preserves_ts_alias_tracking() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("mixed workspace");
+    let source = Some(root.path());
+    write_ts_alias(root.path(), "src/*");
+    let store = open(&root.path().join("index"));
+    let (owner, src, other) = index_ts_alias_call(&store);
+    let go_mod = root.path().join("go.mod");
+    // Invalid UTF-8 reliably fails read_to_string even for privileged users.
+    std::fs::write(&go_mod, [0xff]).expect("unreadable go.mod");
+    let lib = index_source(&store, "lib/lib.go", "package lib\nfunc Work() {}\n");
+    index_source(&store, "other/lib.go", "package lib\nfunc Work() {}\n");
+    let main = index_source(
+        &store,
+        "cmd/main.go",
+        "package main\nimport \"example.com/app/lib\"\nfunc run() { lib.Work() }\n",
+    );
+    let go_owner = pending_call_owner(&store, main, "Work");
+    store
+        .clear_stale_resolutions()
+        .expect("clear build evidence");
+    resolve_pending(&store, source, None).expect("partial success");
+    assert_eq!(call_target_files(&store, &owner), vec![src]);
+    assert!(call_target_files(&store, &go_owner).is_empty());
+    assert!(needs_resolution_sweep(&store, source, None).expect("retry needed"));
+    let raw = store
+        .resolver_state("config_dependencies")
+        .expect("state")
+        .expect("tracked");
+    let state: serde_json::Value = serde_json::from_str(&raw).expect("config state");
+    assert_eq!(state["go"], "dirty");
+    assert!(state["js_ts"]["tracked"]["app/tsconfig.json"].is_object());
+    assert!(
+        store
+            .resolver_state("sweep_complete")
+            .expect("marker")
+            .is_none()
+    );
+
+    std::fs::write(&go_mod, "module example.com/app\n").expect("repair go.mod");
+    write_ts_alias(root.path(), "other/*");
+    resolve_pending(&store, source, None).expect("retry");
+    assert_eq!(call_target_files(&store, &owner), vec![other]);
+    assert_eq!(call_target_files(&store, &go_owner), vec![lib]);
+    assert!(!needs_resolution_sweep(&store, source, None).expect("settled"));
+}
+
 #[test]
 fn tsconfig_paths_change_requeues_previously_resolved_ts_edges_and_converges() {
     use super::graph_resolver::needs_resolution_sweep;
 
     let root = tempfile::tempdir().expect("ts workspace");
-    std::fs::create_dir_all(root.path().join("app/src")).expect("app/src");
-    std::fs::create_dir_all(root.path().join("app/other")).expect("app/other");
-    let tsconfig = root.path().join("app/tsconfig.json");
-    std::fs::write(
-        &tsconfig,
-        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
-    )
-    .expect("initial tsconfig");
-
+    write_ts_alias(root.path(), "src/*");
     let store = open(&root.path().join("index"));
-    let src_foo = index_source(&store, "app/src/foo.ts", "export class Foo { run() {} }\n");
-    let other_foo = index_source(
-        &store,
-        "app/other/foo.ts",
-        "export class Foo { run() {} }\n",
-    );
-    let user = index_source(
-        &store,
-        "app/src/u.ts",
-        "import { Foo } from '@/foo';\nexport function u(x: Foo) { x.run(); }\n",
-    );
+    let (owner, src_foo, other_foo) = index_ts_alias_call(&store);
     let tsx_user = index_source(
         &store,
         "app/src/view.tsx",
         "import { Foo } from '@/foo';\nexport function render(x: Foo) { x.run(); }\n",
     );
-    let owner = pending_call_owner(&store, user, "run");
     let tsx_owner = pending_call_owner(&store, tsx_user, "run");
 
     // 1. Initial sweep resolves both `.ts` and `.tsx` callers to `app/src/foo.ts`.
@@ -3026,11 +3131,7 @@ fn tsconfig_paths_change_requeues_previously_resolved_ts_edges_and_converges() {
     assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("ts settled 1"));
 
     // 2. Switching `@/*` alias to `other/*` rebinds previously resolved calls.
-    std::fs::write(
-        &tsconfig,
-        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["other/*"]}}}"#,
-    )
-    .expect("retarget tsconfig");
+    write_ts_alias(root.path(), "other/*");
     assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("ts changed 2"));
     resolve_pending(&store, Some(root.path()), None).expect("ts sweep 2");
     assert_eq!(call_target_files(&store, &owner), vec![other_foo]);
@@ -3038,7 +3139,11 @@ fn tsconfig_paths_change_requeues_previously_resolved_ts_edges_and_converges() {
     assert!(!needs_resolution_sweep(&store, Some(root.path()), None).expect("ts settled 2"));
 
     // 3. Removing the alias clears the stale resolved edges.
-    std::fs::write(&tsconfig, r#"{"compilerOptions":{}}"#).expect("remove alias");
+    std::fs::write(
+        root.path().join("app/tsconfig.json"),
+        r#"{"compilerOptions":{}}"#,
+    )
+    .expect("remove alias");
     assert!(needs_resolution_sweep(&store, Some(root.path()), None).expect("ts changed 3"));
     resolve_pending(&store, Some(root.path()), None).expect("ts sweep 3");
     assert!(call_target_files(&store, &owner).is_empty());

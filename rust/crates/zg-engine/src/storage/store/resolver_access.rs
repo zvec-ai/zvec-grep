@@ -246,6 +246,15 @@ impl IndexStore {
         self.read(|state| graph(state)?.resolver_state(key).map_err(graph_error))
     }
 
+    /// Whether any cross-file reference has already resolved or failed.
+    pub(crate) fn has_completed_references(&self) -> EngineResult<bool> {
+        self.read(|state| {
+            graph(state)?
+                .has_completed_references()
+                .map_err(graph_error)
+        })
+    }
+
     /// Returns whether a full resolution sweep has completed since the most
     /// recent graph mutation, canonical file-store change, or requeue.
     pub(crate) fn has_completed_sweep(
