@@ -16,7 +16,7 @@ use super::{
         u32_field, wildcard_string, write_docs,
     },
 };
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
     domain::{DirectoryId, FileId, FileIndexStatus, FileRecord, IndexLayout, SourcePath},
 };
@@ -27,18 +27,23 @@ use ids::FileIds;
 
 const PATH_LOOKUP_BATCH: usize = 256;
 
-pub(super) struct Files {
+pub struct Files {
     collection: Collection,
     ids: Option<FileIds>,
 }
 
 impl Files {
-    #[cfg(test)]
-    pub(super) fn collection(&self) -> &Collection {
+    /// Exposes the underlying collection for tests and maintenance commands.
+    #[must_use]
+    pub fn collection(&self) -> &Collection {
         &self.collection
     }
 
-    pub(super) fn open(layout: IndexLayout<'_>, read_only: bool) -> EngineResult<Self> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    /// # Panics
+    /// Panics when internal invariants are violated.
+    pub fn open(layout: IndexLayout<'_>, read_only: bool) -> EngineResult<Self> {
         let ids = if read_only {
             None
         } else {
@@ -59,7 +64,9 @@ impl Files {
         Ok(files)
     }
 
-    pub(super) fn list(&self) -> EngineResult<Vec<FileRecord>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn list(&self) -> EngineResult<Vec<FileRecord>> {
         let iterator = native(
             self.collection.iter_with_options(None, false),
             "iterate source files",
@@ -76,7 +83,9 @@ impl Files {
     }
 
     /// Enumerate complete native paths without loading file snapshots or status.
-    pub(super) fn list_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn list_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>> {
         let iterator = native(
             self.collection
                 .iter_with_options(Some(&["file_id", "path"]), false),
@@ -88,10 +97,11 @@ impl Files {
     }
 
     /// Look up existing native paths through the exact-path index, without allocating IDs.
-    pub(super) fn lookup_paths(
-        &self,
-        paths: &HashSet<PathBuf>,
-    ) -> EngineResult<Vec<(FileId, PathBuf)>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    /// # Panics
+    /// Panics when internal invariants are violated.
+    pub fn lookup_paths(&self, paths: &HashSet<PathBuf>) -> EngineResult<Vec<(FileId, PathBuf)>> {
         let requested = paths
             .iter()
             .map(|path| {
@@ -137,7 +147,9 @@ impl Files {
         Ok(found.into_iter().collect())
     }
 
-    pub(super) fn list_attributes(&self) -> EngineResult<Vec<StoredFileAttributes>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn list_attributes(&self) -> EngineResult<Vec<StoredFileAttributes>> {
         let iterator = native(
             self.collection
                 .iter_with_options(Some(&["file_id", "path", "modified_epoch_ms"]), false),
@@ -148,14 +160,18 @@ impl Files {
             .collect()
     }
 
-    pub(super) fn resolve_ids(&mut self, paths: &[PathBuf]) -> EngineResult<Vec<FileId>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn resolve_ids(&mut self, paths: &[PathBuf]) -> EngineResult<Vec<FileId>> {
         self.ids
             .as_mut()
             .ok_or_else(read_only_error)?
             .resolve(paths)
     }
 
-    pub(super) fn validate(&self, file: &FileRecord) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn validate(&self, file: &FileRecord) -> EngineResult<()> {
         self.ids
             .as_ref()
             .ok_or_else(read_only_error)?
@@ -163,7 +179,9 @@ impl Files {
     }
 
     /// Readers query the native index without loading the entire identity map.
-    pub(super) fn has_non_unicode_file_names(&self) -> EngineResult<bool> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn has_non_unicode_file_names(&self) -> EngineResult<bool> {
         if let Some(ids) = &self.ids {
             return Ok(ids.has_non_unicode_file_names());
         }
@@ -180,7 +198,9 @@ impl Files {
         Ok(!native(self.collection.query(&query), "query native file names")?.is_empty())
     }
 
-    pub(super) fn fetch(&self, ids: &[FileId]) -> EngineResult<HashMap<FileId, FileRecord>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn fetch(&self, ids: &[FileId]) -> EngineResult<HashMap<FileId, FileRecord>> {
         let keys = ids.iter().copied().map(file_key).collect::<Vec<_>>();
         fetch_map(&self.collection, &keys)?
             .into_values()
@@ -191,7 +211,9 @@ impl Files {
             .collect()
     }
 
-    pub(super) fn put(&self, file: &FileRecord, directories: &[DirectoryId]) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn put(&self, file: &FileRecord, directories: &[DirectoryId]) -> EngineResult<()> {
         self.validate(file)?;
         write_docs(
             &self.collection,
@@ -201,7 +223,9 @@ impl Files {
     }
 
     /// Preserve every query projection while recording a resumable deletion.
-    pub(super) fn mark_deleting(&self, id: FileId) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn mark_deleting(&self, id: FileId) -> EngineResult<()> {
         self.assert_writable()?;
         let key = file_key(id);
         if let Some(mut doc) = fetch_map(&self.collection, std::slice::from_ref(&key))?.remove(&key)
@@ -217,7 +241,11 @@ impl Files {
         Ok(())
     }
 
-    pub(super) fn delete(&mut self, id: FileId) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    /// # Panics
+    /// Panics when internal invariants are violated.
+    pub fn delete(&mut self, id: FileId) -> EngineResult<()> {
         self.assert_writable()?;
         native(
             self.collection
@@ -231,12 +259,16 @@ impl Files {
         Ok(())
     }
 
-    pub(super) fn flush(&self) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn flush(&self) -> EngineResult<()> {
         self.assert_writable()?;
         native(self.collection.flush(), "flush source files")
     }
 
-    pub(super) fn optimize(&self) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn optimize(&self) -> EngineResult<()> {
         self.assert_writable()?;
         native(self.collection.optimize(), "optimize source files")
     }

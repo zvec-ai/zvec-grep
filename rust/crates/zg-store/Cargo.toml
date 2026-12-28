@@ -1,0 +1,39 @@
+[package]
+name = "zg-store"
+description = "Persistent index collections and FTS language presets, shared by the engine and zg-lite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+chacha20poly1305 = { version = "0.10.1", features = ["std"] }
+getrandom = "0.4.3"
+hex = "0.4.3"
+jsonc-parser = { version = "0.34", features = ["serde"] }
+roxmltree = "0.20.0"
+rustix = { version = "1.1.4", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tree-sitter.workspace = true
+tree-sitter-cpp.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+uuid.workspace = true
+zvec-rust.workspace = true
+zg-code = { path = "../zg-code" }
+zg-graph = { path = "../zg-graph" }
+zg-pattern = { path = "../zg-engine/pattern" }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

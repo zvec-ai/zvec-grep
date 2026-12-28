@@ -43,7 +43,17 @@ fn fixture_records(
     (entities, entries)
 }
 
-impl IndexStore {
+// Trait extension keeps the fixture API available for `IndexStore`, which is
+// now defined in the `zg-store` crate.
+trait FixtureWriter {
+    fn replace_fixture_file(
+        &self,
+        file: &FileRecord,
+        fixtures: &[FixtureEntity],
+    ) -> EngineResult<()>;
+}
+
+impl FixtureWriter for IndexStore {
     fn replace_fixture_file(
         &self,
         file: &FileRecord,

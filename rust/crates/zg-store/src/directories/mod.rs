@@ -9,7 +9,7 @@ use super::{
         corrupt, doc_key, native, open_collection, scalar, string_field, u32_field, write_docs,
     },
 };
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
     domain::{DirectoryId, DirectoryRecord, IndexLayout, SourcePath},
 };
@@ -17,14 +17,16 @@ use crate::{
 mod ids;
 use ids::DirectoryIds;
 
-pub(super) struct Directories {
+pub struct Directories {
     collection: Collection,
     ids: Mutex<Option<DirectoryIds>>,
     read_only: bool,
 }
 
 impl Directories {
-    pub(super) fn open(layout: IndexLayout<'_>, read_only: bool) -> EngineResult<Self> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn open(layout: IndexLayout<'_>, read_only: bool) -> EngineResult<Self> {
         Ok(Self {
             collection: open_collection(
                 &layout.directories_dir(),
@@ -36,17 +38,23 @@ impl Directories {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn collection(&self) -> &Collection {
+    /// Exposes the underlying collection for tests and maintenance commands.
+    pub fn collection(&self) -> &Collection {
         &self.collection
     }
 
-    pub(super) fn load(&self) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn load(&self) -> EngineResult<()> {
         drop(self.loaded_ids()?);
         Ok(())
     }
 
-    pub(super) fn get(&self, path: &SourcePath) -> EngineResult<Option<DirectoryId>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    /// # Panics
+    /// Panics when internal invariants are violated.
+    pub fn get(&self, path: &SourcePath) -> EngineResult<Option<DirectoryId>> {
         Ok(self
             .loaded_ids()?
             .as_ref()
@@ -96,7 +104,11 @@ impl Directories {
         }
         Ok(ids)
     }
-    pub(super) fn ensure(&self, path: &SourcePath) -> EngineResult<Vec<DirectoryId>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    /// # Panics
+    /// Panics when internal invariants are violated.
+    pub fn ensure(&self, path: &SourcePath) -> EngineResult<Vec<DirectoryId>> {
         self.assert_writable()?;
         let mut guard = self.loaded_ids()?;
         let ids = guard.as_mut().expect("loaded directories");
@@ -129,12 +141,16 @@ impl Directories {
         result
     }
 
-    pub(super) fn flush(&self) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn flush(&self) -> EngineResult<()> {
         self.assert_writable()?;
         native(self.collection.flush(), "flush directories")
     }
 
-    pub(super) fn optimize(&self) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn optimize(&self) -> EngineResult<()> {
         self.assert_writable()?;
         native(self.collection.optimize(), "optimize directories")
     }

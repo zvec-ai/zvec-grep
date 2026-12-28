@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
 use zvec_rust::{Collection, CollectionSchema, DataType, Doc};
 
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
     domain::{CodeMetadata, Entity, EntityId, EntityMetadata, FileId, IndexLayout, IndexedEntity},
 };
@@ -16,17 +16,20 @@ use super::zvec::{
 
 mod codec;
 
-pub(super) struct Entities {
+pub struct Entities {
     collection: Collection,
 }
 
 impl Entities {
-    #[cfg(test)]
-    pub(super) fn collection(&self) -> &Collection {
+    /// Exposes the underlying collection for tests and maintenance commands.
+    #[must_use]
+    pub fn collection(&self) -> &Collection {
         &self.collection
     }
 
-    pub(super) fn open(layout: IndexLayout<'_>, read_only: bool) -> EngineResult<Self> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn open(layout: IndexLayout<'_>, read_only: bool) -> EngineResult<Self> {
         Ok(Self {
             collection: open_collection(&layout.entities_dir(), &schema()?, read_only)?,
         })
@@ -34,11 +37,15 @@ impl Entities {
 
     /// Encode the full replacement before any existing records are removed.
     /// The storage write entry point validates ownership.
-    pub(super) fn prepare(entities: &[Entity]) -> EngineResult<Vec<Doc>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn prepare(entities: &[Entity]) -> EngineResult<Vec<Doc>> {
         entities.iter().map(encode_doc).collect()
     }
 
-    pub(super) fn write(&self, docs: &[Doc]) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn write(&self, docs: &[Doc]) -> EngineResult<()> {
         write_docs(
             &self.collection,
             docs,
@@ -46,7 +53,9 @@ impl Entities {
         )
     }
 
-    pub(super) fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
         let keys = ids
             .iter()
             .map(|id| id.as_str().to_owned())
@@ -58,10 +67,9 @@ impl Entities {
     }
 
     /// Fetch endpoint identity and ownership without loading content or metadata.
-    pub(super) fn fetch_file_ids(
-        &self,
-        ids: &[EntityId],
-    ) -> EngineResult<HashMap<EntityId, FileId>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn fetch_file_ids(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, FileId>> {
         let mut owners = HashMap::with_capacity(ids.len());
         for batch in ids.chunks(WRITE_BATCH) {
             let keys: Vec<_> = batch.iter().map(EntityId::as_str).collect();
@@ -84,7 +92,9 @@ impl Entities {
     }
 
     /// Read code metadata and ownership without loading canonical bodies.
-    pub(super) fn fetch_code_metadata(
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn fetch_code_metadata(
         &self,
         ids: &[EntityId],
     ) -> EngineResult<HashMap<EntityId, (FileId, CodeMetadata)>> {
@@ -121,7 +131,9 @@ impl Entities {
     /// fragments stay unread. The scan is long on a large workspace, so
     /// `signal` interrupts it between documents: the caller discards the
     /// partial projection instead of scanning past a cancelled pass.
-    pub(super) fn list_symbol_projection(
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn list_symbol_projection(
         &self,
         signal: Option<&CancellationToken>,
     ) -> EngineResult<Vec<(String, FileId, Option<CodeMetadata>)>> {
@@ -153,7 +165,9 @@ impl Entities {
     /// The caller must hold the store lock throughout this read and the update.
     /// Full query batches are split into disjoint indexed ranges so a retrieval
     /// limit cannot silently omit IDs needed to invalidate incoming graph edges.
-    pub(super) fn list_ids_for_file(&self, file_id: FileId) -> EngineResult<Vec<String>> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn list_ids_for_file(&self, file_id: FileId) -> EngineResult<Vec<String>> {
         collect_entity_ids(
             &self.collection,
             &format!("file_id = {}", file_id.get()),
@@ -169,11 +183,9 @@ impl Entities {
         )
     }
 
-    pub(super) fn validate_ownership(
-        &self,
-        entities: &[Entity],
-        file_id: FileId,
-    ) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn validate_ownership(&self, entities: &[Entity], file_id: FileId) -> EngineResult<()> {
         let ids = entities
             .iter()
             .map(|entity| entity.id().clone())
@@ -188,7 +200,9 @@ impl Entities {
         Ok(())
     }
 
-    pub(super) fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
         native(
             self.collection
                 .delete_by_filter(&format!("file_id = {}", file_id.get())),
@@ -196,11 +210,15 @@ impl Entities {
         )
     }
 
-    pub(super) fn flush(&self) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn flush(&self) -> EngineResult<()> {
         native(self.collection.flush(), "flush entities")
     }
 
-    pub(super) fn optimize(&self) -> EngineResult<()> {
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    pub fn optimize(&self) -> EngineResult<()> {
         native(self.collection.optimize(), "optimize entities")
     }
 }

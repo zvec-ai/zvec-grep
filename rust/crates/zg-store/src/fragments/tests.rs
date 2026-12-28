@@ -1,15 +1,15 @@
 use super::*;
-use crate::domain::EmbeddingModelInfo;
-use crate::domain::{
+use std::path::{Path, PathBuf};
+use zg_code::domain::EmbeddingModelInfo;
+use zg_code::domain::{
     ByteRange, Content, FileIndexStatus, FileSnapshot, MarkdownMetadata, Range, SymbolType,
     TextRange,
 };
-use std::path::{Path, PathBuf};
 
 fn file(id: u32, path: impl Into<PathBuf>) -> FileRecord {
     FileRecord::new(
         FileId::new(id),
-        crate::domain::SourcePath::new(path).expect("source path"),
+        zg_code::domain::SourcePath::new(path).expect("source path"),
         FileSnapshot {
             size_bytes: 100,
             modified_epoch_ms: None,
@@ -25,13 +25,13 @@ fn file(id: u32, path: impl Into<PathBuf>) -> FileRecord {
 
 fn model() -> EmbeddingModelInfo {
     EmbeddingModelInfo::new(
-        crate::domain::model::ModelInfo::new(
+        zg_code::domain::model::ModelInfo::new(
             "fixture",
             "fixture",
             [
-                crate::domain::ContentKind::Text,
-                crate::domain::ContentKind::Code,
-                crate::domain::ContentKind::Image,
+                zg_code::domain::ContentKind::Text,
+                zg_code::domain::ContentKind::Code,
+                zg_code::domain::ContentKind::Image,
             ],
             32,
         )
@@ -58,7 +58,7 @@ fn metadata_store(path: &Path) -> Fragments {
 #[test]
 fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_default() {
     super::super::zvec::initialize().expect("initialize zvec");
-    for preset in crate::config::fts_languages::builtins().into_values() {
+    for preset in crate::fts_languages::builtins().into_values() {
         let root = tempfile::tempdir().expect("storage");
         let layout = IndexLayout::new(root.path());
         let store = Fragments::open(

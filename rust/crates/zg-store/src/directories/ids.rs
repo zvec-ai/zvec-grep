@@ -2,12 +2,12 @@
 //! Native directory records restore this lookup when it is first needed.
 use std::collections::HashMap;
 
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
     domain::{DirectoryId, DirectoryRecord, SourcePath},
 };
 
-pub(super) struct DirectoryIds {
+pub struct DirectoryIds {
     by_path: HashMap<SourcePath, DirectoryId>,
     by_id: HashMap<DirectoryId, SourcePath>,
     next: Option<u32>,
@@ -24,7 +24,7 @@ impl Default for DirectoryIds {
 }
 
 impl DirectoryIds {
-    pub(super) fn claim(&mut self, directory: DirectoryRecord) -> EngineResult<()> {
+    pub fn claim(&mut self, directory: DirectoryRecord) -> EngineResult<()> {
         let DirectoryRecord {
             id,
             relative_path: path,
@@ -45,7 +45,7 @@ impl DirectoryIds {
     }
 
     #[cfg(test)]
-    pub(super) fn add_source(&mut self, file: &SourcePath, ids: &[u32]) -> EngineResult<()> {
+    pub fn add_source(&mut self, file: &SourcePath, ids: &[u32]) -> EngineResult<()> {
         let ancestors = ancestors(file)?;
         if ancestors.len() != ids.len() {
             return Err(invalid(
@@ -61,7 +61,7 @@ impl DirectoryIds {
         Ok(())
     }
 
-    pub(super) fn resolve(&mut self, file: &SourcePath) -> EngineResult<Vec<DirectoryId>> {
+    pub fn resolve(&mut self, file: &SourcePath) -> EngineResult<Vec<DirectoryId>> {
         let ancestors = ancestors(file)?;
         let missing = ancestors
             .iter()
@@ -94,7 +94,7 @@ impl DirectoryIds {
             .collect()
     }
 
-    pub(super) fn get(&self, path: &SourcePath) -> Option<DirectoryId> {
+    pub fn get(&self, path: &SourcePath) -> Option<DirectoryId> {
         self.by_path.get(path).copied()
     }
 }

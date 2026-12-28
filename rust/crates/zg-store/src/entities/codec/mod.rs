@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use super::super::record::{decode, encode, invalid_record};
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
     domain::{
         ByteRange, Content, Entity, EntityFragment, EntityId, EntityMetadata, FileFormat, FileId,
@@ -13,14 +13,11 @@ use crate::{
 };
 
 /// File records own paths. An image entity adds only format and encoded length.
-pub(super) fn encode_entity(entity: &Entity) -> EngineResult<String> {
+pub fn encode_entity(entity: &Entity) -> EngineResult<String> {
     encode(EntityRecord::from(entity), "entity")
 }
 
-pub(super) fn decode_entity(
-    json: &str,
-    metadata: Option<&EntityMetadata>,
-) -> EngineResult<IndexedEntity> {
+pub fn decode_entity(json: &str, metadata: Option<&EntityMetadata>) -> EngineResult<IndexedEntity> {
     let record: EntityRecord<'static> = decode(json, "entity")?;
     record
         .into_entity(metadata)
@@ -79,7 +76,7 @@ impl EntityRecord<'_> {
                     if byte_len == 0
                         || !format
                             .categories()
-                            .contains(&crate::domain::FileCategory::Image)
+                            .contains(&zg_code::domain::FileCategory::Image)
                     {
                         return Err(EngineError::invalid_argument("invalid image metadata"));
                     }

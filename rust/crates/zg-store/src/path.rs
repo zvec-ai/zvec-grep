@@ -2,31 +2,38 @@
 
 use std::path::Path;
 
-use crate::{EngineError, EngineResult, domain::SourcePath};
+use zg_code::{EngineError, EngineResult, domain::SourcePath};
 
 use super::zvec::{native, scalar, wildcard_string};
-use crate::domain::{DirectoryId, FileRecord};
+use zg_code::domain::{DirectoryId, FileRecord};
 use zvec_rust::{CollectionSchema, DataType, Doc};
 
-pub(super) fn encode_path(path: &SourcePath) -> EngineResult<String> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn encode_path(path: &SourcePath) -> EngineResult<String> {
     serde_json::to_string(path).map_err(|error| {
         EngineError::storage_failure(format!("cannot encode identity path: {error}"))
     })
 }
 
-pub(super) fn decode_path(value: &str) -> EngineResult<SourcePath> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn decode_path(value: &str) -> EngineResult<SourcePath> {
     serde_json::from_str(value).map_err(|error| {
         EngineError::storage_failure(format!("cannot decode identity path: {error}"))
     })
 }
 
 /// Hex preserves the portable identity representation and needs no SQL escaping.
-pub(super) fn path_key(path: &SourcePath) -> EngineResult<String> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn path_key(path: &SourcePath) -> EngineResult<String> {
     Ok(hex::encode(encode_path(path)?.as_bytes()))
 }
 
 /// This projection accelerates path matching; it never establishes identity.
-pub(super) fn query_path(path: &Path) -> Option<String> {
+#[must_use]
+pub fn query_path(path: &Path) -> Option<String> {
     let value = path.to_str()?;
     #[cfg(windows)]
     return Some(value.replace('\\', "/"));
@@ -34,7 +41,9 @@ pub(super) fn query_path(path: &Path) -> Option<String> {
     Some(value.to_owned())
 }
 
-pub(super) fn file_membership_schema(schema: &mut CollectionSchema) -> EngineResult<()> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn file_membership_schema(schema: &mut CollectionSchema) -> EngineResult<()> {
     scalar(
         schema,
         "ancestor_directory_ids",
@@ -45,7 +54,9 @@ pub(super) fn file_membership_schema(schema: &mut CollectionSchema) -> EngineRes
     wildcard_string(schema, "file_name", false)
 }
 
-pub(super) fn file_membership_doc(
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn file_membership_doc(
     doc: &mut Doc,
     file: &FileRecord,
     directories: &[DirectoryId],

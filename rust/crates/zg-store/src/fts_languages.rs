@@ -12,9 +12,9 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
-    api::index::{FtsConfig, FtsConfigUpdate},
+    domain::{FtsConfig, FtsConfigUpdate},
 };
 
 /// An effective language preset and its optional user-file source.
@@ -54,7 +54,7 @@ pub fn resolve(
 }
 
 fn mapping_path() -> EngineResult<PathBuf> {
-    Ok(super::global_config_path()?.with_file_name("fts-languages.json"))
+    Ok(crate::global_config_path()?.with_file_name("fts-languages.json"))
 }
 
 fn resolve_at(
@@ -85,7 +85,8 @@ fn resolve_at(
     )
 }
 
-pub(crate) fn builtins() -> BTreeMap<String, LanguagePreset> {
+#[must_use]
+pub fn builtins() -> BTreeMap<String, LanguagePreset> {
     let mut presets = BTreeMap::new();
     // Use canonical Snowball algorithms, with ISO 639-1 names for preset selection.
     for (name, language) in [

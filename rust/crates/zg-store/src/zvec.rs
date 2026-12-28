@@ -10,13 +10,16 @@ use zvec_rust::{
     SearchQuery,
 };
 
-use crate::{EngineError, EngineResult, utils::directory_exists};
+use crate::utils::directory_exists;
+use zg_code::{EngineError, EngineResult};
 
-pub(super) const WRITE_BATCH: usize = 1024;
-pub(super) const WAL_RECOVERY_REQUIRED: &str = "ZG.ENGINE.WAL_RECOVERY_REQUIRED";
+pub const WRITE_BATCH: usize = 1024;
+pub const WAL_RECOVERY_REQUIRED: &str = "ZG.ENGINE.WAL_RECOVERY_REQUIRED";
 static INITIALIZED: OnceLock<Result<(), String>> = OnceLock::new();
 
-pub(super) fn initialize() -> EngineResult<()> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn initialize() -> EngineResult<()> {
     match INITIALIZED.get_or_init(|| zvec_rust::initialize(None).map_err(|error| error.to_string()))
     {
         Ok(()) => Ok(()),
@@ -26,7 +29,9 @@ pub(super) fn initialize() -> EngineResult<()> {
     }
 }
 
-pub(super) fn fts_params(fts: &crate::domain::FtsConfig) -> EngineResult<IndexParams> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn fts_params(fts: &zg_code::domain::FtsConfig) -> EngineResult<IndexParams> {
     fts.validate()?;
     let filters: Vec<_> = fts.filters.iter().map(String::as_str).collect();
     let extra = serde_json::to_string(&fts.extra_params)
@@ -36,7 +41,9 @@ pub(super) fn fts_params(fts: &crate::domain::FtsConfig) -> EngineResult<IndexPa
     })
 }
 
-pub(crate) fn validate_fts(fts: &crate::domain::FtsConfig) -> EngineResult<()> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn validate_fts(fts: &zg_code::domain::FtsConfig) -> EngineResult<()> {
     if fts.tokenizer == "jieba" {
         if let Some(dir) = fts
             .extra_params
@@ -71,7 +78,9 @@ fn require_absolute_dictionary_path(parameter: &str, path: &str) -> EngineResult
     Ok(())
 }
 
-pub(super) fn open_collection(
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn open_collection(
     path: &Path,
     schema: &CollectionSchema,
     read_only: bool,
@@ -113,7 +122,9 @@ pub(super) fn open_collection(
 
 /// The caller holds the exclusive storage lock and has closed every reader.
 /// Open existing collections only: recovery must never create replacement data.
-pub(super) fn recover_collection(path: &Path) -> EngineResult<()> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn recover_collection(path: &Path) -> EngineResult<()> {
     if !directory_exists(path)? {
         return Err(corrupt(format!(
             "index collection {} is missing",
@@ -142,7 +153,9 @@ fn native_path(path: &Path) -> EngineResult<&str> {
     })
 }
 
-pub(super) fn scalar(
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn scalar(
     schema: &mut CollectionSchema,
     name: &str,
     data_type: DataType,
@@ -165,7 +178,9 @@ pub(super) fn scalar(
     native(schema.add_field(&field), "add scalar field")
 }
 
-pub(super) fn wildcard_string(
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn wildcard_string(
     schema: &mut CollectionSchema,
     name: &str,
     nullable: bool,
@@ -184,10 +199,9 @@ pub(super) fn wildcard_string(
     native(schema.add_field(&field), "add indexed path string")
 }
 
-pub(super) fn fetch_map(
-    collection: &Collection,
-    keys: &[String],
-) -> EngineResult<HashMap<String, Doc>> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn fetch_map(collection: &Collection, keys: &[String]) -> EngineResult<HashMap<String, Doc>> {
     let mut result = HashMap::with_capacity(keys.len());
     for batch in keys.chunks(WRITE_BATCH) {
         let refs = batch.iter().map(String::as_str).collect::<Vec<_>>();
@@ -201,11 +215,9 @@ pub(super) fn fetch_map(
     Ok(result)
 }
 
-pub(super) fn write_docs(
-    collection: &Collection,
-    docs: &[Doc],
-    operation: &str,
-) -> EngineResult<()> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn write_docs(collection: &Collection, docs: &[Doc], operation: &str) -> EngineResult<()> {
     for batch in docs.chunks(WRITE_BATCH) {
         let refs = batch.iter().collect::<Vec<_>>();
         let result = native(collection.upsert(&refs), operation)?;
@@ -230,32 +242,44 @@ pub(super) fn write_docs(
     Ok(())
 }
 
-pub(super) fn u32_field(doc: &Doc, name: &str) -> EngineResult<u32> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn u32_field(doc: &Doc, name: &str) -> EngineResult<u32> {
     native(doc.get_u32(name), "read numeric field")?.ok_or_else(|| corrupt("missing numeric field"))
 }
 
-pub(super) fn doc_key(doc: &Doc) -> EngineResult<&str> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn doc_key(doc: &Doc) -> EngineResult<&str> {
     doc.get_pk()
         .ok_or_else(|| corrupt("stored record has no primary key"))
 }
 
-pub(super) fn string_field(doc: &Doc, field: &str) -> EngineResult<String> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn string_field(doc: &Doc, field: &str) -> EngineResult<String> {
     native(doc.get_string(field), "read stored field")?
         .ok_or_else(|| corrupt(format!("stored field {field} is missing")))
 }
 
-pub(super) fn corrupt(message: impl std::fmt::Display) -> EngineError {
+pub fn corrupt(message: impl std::fmt::Display) -> EngineError {
     EngineError::storage_failure(message.to_string())
 }
 #[track_caller]
-pub(super) fn native<T>(result: zvec_rust::Result<T>, operation: &str) -> EngineResult<T> {
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn native<T>(result: zvec_rust::Result<T>, operation: &str) -> EngineResult<T> {
     result.map_err(|error| EngineError::storage_failure(format!("zvec {operation}: {error}")))
 }
 
 /// Read every distinct entity ID matching a scalar filter without a result cap.
 /// Full batches split into open ranges around an already-collected pivot. This
 /// also progresses when one entity has enough fragment rows to fill a batch.
-pub(super) fn collect_entity_ids(
+/// # Errors
+/// Returns storage access or encoding failures.
+/// # Panics
+/// Panics when internal invariants are violated.
+pub fn collect_entity_ids(
     collection: &Collection,
     filter: &str,
     validate: impl Fn(&Doc) -> EngineResult<()>,
@@ -310,6 +334,7 @@ pub(super) fn collect_entity_ids(
     Ok(ids.into_iter().collect())
 }
 
-pub(super) fn quote(value: &str) -> String {
+#[must_use]
+pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "\\'"))
 }

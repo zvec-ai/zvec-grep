@@ -2,12 +2,12 @@ use std::path::Path;
 
 use super::super::zvec::{WRITE_BATCH, initialize};
 use super::*;
-use crate::domain::FileSnapshot;
+use zg_code::domain::FileSnapshot;
 
 fn file(id: u32, path: impl Into<PathBuf>) -> FileRecord {
     FileRecord::new(
         FileId::new(id),
-        crate::domain::SourcePath::new(path).expect("source path"),
+        zg_code::domain::SourcePath::new(path).expect("source path"),
         FileSnapshot {
             size_bytes: 0,
             modified_epoch_ms: None,
@@ -280,7 +280,7 @@ fn full_file_decode_rejects_a_path_projection_from_another_file() {
     let mut doc = encode_file_doc(&source, &[]).expect("encode source");
     doc.add_string(
         "path",
-        &encode_path(&crate::domain::SourcePath::new("second.rs").expect("source path"))
+        &encode_path(&zg_code::domain::SourcePath::new("second.rs").expect("source path"))
             .expect("path"),
     )
     .expect("replace path projection");

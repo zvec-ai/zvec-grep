@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{
+use zg_code::domain::{
     CodeMetadata, Content, EntityFragment, FragmentId, ImageContent, Range, SymbolType,
 };
 
@@ -102,7 +102,7 @@ fn standalone_image_persists_only_metadata_and_source_identity() {
     let root = tempfile::tempdir().expect("storage");
     let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let content = Content::Image(
-        ImageContent::new(vec![0, 255, 42, 0], crate::domain::FileFormat::Png).expect("image"),
+        ImageContent::new(vec![0, 255, 42, 0], zg_code::domain::FileFormat::Png).expect("image"),
     );
     let file = FileId::new(7);
     let id = EntityId::new(file, &content, &Range::Full).expect("id");
@@ -130,7 +130,7 @@ fn standalone_image_persists_only_metadata_and_source_identity() {
         image.search_projection()
     );
     let replacement = Content::Image(
-        ImageContent::new(vec![0, 255, 43, 0], crate::domain::FileFormat::Png).expect("image"),
+        ImageContent::new(vec![0, 255, 43, 0], zg_code::domain::FileFormat::Png).expect("image"),
     );
     assert_ne!(
         id,

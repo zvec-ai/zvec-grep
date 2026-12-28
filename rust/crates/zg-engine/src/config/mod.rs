@@ -1,6 +1,6 @@
 //! Shared per-user global configuration for CLI and resident execution.
 
-pub mod fts_languages;
+pub use zg_store::fts_languages;
 
 use crate::{
     EngineError,
@@ -16,13 +16,7 @@ use std::{
 
 use zg_pattern::selection;
 
-/// Returns the per-user configuration path, independently of the daemon home.
-/// # Errors
-/// Returns an error when the user home cannot be resolved.
-pub fn global_config_path() -> Result<PathBuf, EngineError> {
-    selection::global_config_path()
-        .ok_or_else(|| EngineError::invalid_argument("Cannot determine user home directory"))
-}
+pub use zg_store::global_config_path;
 
 pub(crate) fn read() -> Result<Value, EngineError> {
     read_at(&global_config_path()?)

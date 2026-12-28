@@ -1,6 +1,6 @@
 use super::*;
-use crate::domain::{CodeMetadata, ImageContent, MarkdownMetadata, SymbolType};
 use serde_json::{Value, json};
+use zg_code::domain::{CodeMetadata, ImageContent, MarkdownMetadata, SymbolType};
 
 fn text_range() -> Range {
     Range::Text(TextRange::from_coordinates(7, 18, 2, 2, 0, 11).expect("text range"))
@@ -41,7 +41,7 @@ fn round_trip(entity: &Entity) {
 
 #[test]
 fn pdf_provenance_round_trips_and_rejects_corrupt_page_or_text_ranges() {
-    use crate::domain::{PdfBlock, PdfSourceMap, PdfSourcePart};
+    use zg_code::domain::{PdfBlock, PdfSourceMap, PdfSourcePart};
     let text = "中文 on page two\ncontinued on page four";
     let split = text.find("continued").expect("split");
     let map = std::sync::Arc::new(PdfSourceMap {
@@ -55,7 +55,7 @@ fn pdf_provenance_round_trips_and_rejects_corrupt_page_or_text_ranges() {
                     id: 1,
                     page_width: 612.0,
                     page_height: 792.0,
-                    bbox: Some(crate::domain::PdfRect {
+                    bbox: Some(zg_code::domain::PdfRect {
                         x: -0.125,
                         y: 20.25,
                         width: 640.875,
@@ -131,7 +131,7 @@ fn pdf_provenance_round_trips_and_rejects_corrupt_page_or_text_ranges() {
 
 #[test]
 fn pdf_image_location_needs_no_text_source_map() {
-    use crate::domain::{PdfPageLocation, PdfRange, PdfRect};
+    use zg_code::domain::{PdfPageLocation, PdfRange, PdfRect};
     let location = Range::Pdf(
         PdfRange {
             pages: vec![PdfPageLocation {
@@ -355,7 +355,7 @@ fn code_records_preserve_kind_without_metadata_and_validate_text_ranges() {
         serde_json::from_str(&encode_entity(&entity).expect("encode code")).expect("JSON");
     assert_eq!(record["content"], json!({"kind":"code", "value":"a中文b"}));
     assert!(record.get("metadata").is_none());
-    assert_eq!(entity.content().kind(), crate::domain::ContentKind::Code);
+    assert_eq!(entity.content().kind(), zg_code::domain::ContentKind::Code);
     assert_ne!(
         entity.id(),
         &EntityId::new(

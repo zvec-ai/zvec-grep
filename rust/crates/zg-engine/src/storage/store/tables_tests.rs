@@ -166,7 +166,18 @@ fn pdf_markdown_search_round_trip_keeps_pages_and_blocks() {
     );
 }
 
-impl IndexStore {
+// Trait extension keeps the fixture API available for `IndexStore`, which is
+// now defined in the `zg-store` crate.
+trait FixtureWriter {
+    fn apply_fixture_records(
+        &self,
+        file: &FileRecord,
+        entities: &[Entity],
+        entries: &[IndexedFragment],
+    ) -> EngineResult<()>;
+}
+
+impl FixtureWriter for IndexStore {
     fn apply_fixture_records(
         &self,
         file: &FileRecord,

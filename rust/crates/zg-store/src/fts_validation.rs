@@ -11,7 +11,7 @@ use zvec_rust::{Error, ErrorCode, Result};
 /// # Errors
 /// Returns the native schema or analyzer error.
 #[allow(unsafe_code, reason = "native field schema validation")]
-pub(super) fn validate_text_index(params: &zvec_rust::IndexParams) -> Result<()> {
+pub fn validate_text_index(params: &zvec_rust::IndexParams) -> Result<()> {
     // The safe binding exposes index parameters but not field schema validation.
     // SAFETY: the field is owned here, and the borrowed parameters outlive both calls.
     unsafe {

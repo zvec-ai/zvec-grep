@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::domain::{
+use zg_code::domain::{
     CollectionKind, ContentIndex, EntityFragment, EntityId, FileId, FileRecord, FragmentId,
     IndexedEntity, SourcePath, SymbolType,
 };
@@ -13,7 +13,7 @@ use crate::domain::{
 /// Opening options. With `graph_enabled: false`, neither mode opens SQLite;
 /// canonical reads/writes remain available and graph operations report Unsupported.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum WorkspaceIndexStorageOptions {
+pub enum WorkspaceIndexStorageOptions {
     ReadOnly {
         storage_path: PathBuf,
         graph_enabled: bool,
@@ -22,12 +22,13 @@ pub(crate) enum WorkspaceIndexStorageOptions {
         storage_path: PathBuf,
         graph_enabled: bool,
         indexes: Vec<ContentIndex>,
-        fts: crate::domain::FtsConfig,
+        fts: zg_code::domain::FtsConfig,
     },
 }
 
 impl WorkspaceIndexStorageOptions {
-    pub(crate) fn storage_path(&self) -> &Path {
+    #[must_use]
+    pub fn storage_path(&self) -> &Path {
         match self {
             Self::ReadOnly { storage_path, .. } | Self::ReadWrite { storage_path, .. } => {
                 storage_path
@@ -35,7 +36,8 @@ impl WorkspaceIndexStorageOptions {
         }
     }
 
-    pub(crate) const fn graph_enabled(&self) -> bool {
+    #[must_use]
+    pub const fn graph_enabled(&self) -> bool {
         match self {
             Self::ReadOnly { graph_enabled, .. } | Self::ReadWrite { graph_enabled, .. } => {
                 *graph_enabled
@@ -43,28 +45,29 @@ impl WorkspaceIndexStorageOptions {
         }
     }
 
-    pub(crate) const fn is_read_only(&self) -> bool {
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
         matches!(self, Self::ReadOnly { .. })
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StoredEntity {
+pub struct StoredEntity {
     pub entity: IndexedEntity,
     pub file: FileRecord,
 }
 
 /// Canonical definition metadata for resolution, without source bodies or fragments.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResolutionCandidate {
+pub struct ResolutionCandidate {
     pub entity_id: EntityId,
     pub file: FileRecord,
-    pub metadata: crate::domain::CodeMetadata,
+    pub metadata: zg_code::domain::CodeMetadata,
 }
 
 /// File attributes needed by query filters, without content hashes or index status.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StoredFileAttributes {
+pub struct StoredFileAttributes {
     pub id: FileId,
     pub relative_path: PathBuf,
     pub modified_epoch_ms: Option<u64>,
@@ -81,7 +84,7 @@ impl From<&FileRecord> for StoredFileAttributes {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct IndexedFragment {
+pub struct IndexedFragment {
     pub entity_id: EntityId,
     pub fragment_id: FragmentId,
     /// Unique configured embedding model reference (provider/name).
@@ -91,7 +94,7 @@ pub(crate) struct IndexedFragment {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StorageSearchFilter {
+pub struct StorageSearchFilter {
     pub path: Option<StoragePathFilter>,
     pub file_ids: Option<Vec<FileId>>,
     pub entity_ids: Option<Vec<EntityId>>,
@@ -101,7 +104,7 @@ pub(crate) struct StorageSearchFilter {
 
 /// Boolean predicates over metadata projected into each retrieval collection.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum StoragePathFilter {
+pub enum StoragePathFilter {
     All,
     None,
     Directory(SourcePath),
@@ -114,13 +117,13 @@ pub(crate) enum StoragePathFilter {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StorageSearchPath {
+pub enum StorageSearchPath {
     Fts,
     Vector,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StorageSearchHit {
+pub struct StorageSearchHit {
     pub collection: CollectionKind,
     pub document_id: String,
     pub entity_id: EntityId,
@@ -130,7 +133,7 @@ pub(crate) struct StorageSearchHit {
 }
 
 #[derive(Default)]
-pub(crate) struct StoredSearchData {
+pub struct StoredSearchData {
     pub entities: HashMap<EntityId, StoredEntity>,
     pub fragments: HashMap<String, EntityFragment>,
 }

@@ -3,16 +3,16 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use super::super::record::{decode, encode, invalid_record};
-use crate::{
+use zg_code::{
     EngineResult,
     domain::{FileId, FileIndexStatus, FileRecord, FileSnapshot, SourcePath},
 };
 
-pub(super) fn encode_file(file: &FileRecord) -> EngineResult<String> {
+pub fn encode_file(file: &FileRecord) -> EngineResult<String> {
     encode(FilePayload::from_file(file), "source file")
 }
 
-pub(super) fn decode_file(json: &str) -> EngineResult<FileRecord> {
+pub fn decode_file(json: &str) -> EngineResult<FileRecord> {
     let record: FilePayload<'static> = decode(json, "source file")?;
     record
         .into_file()

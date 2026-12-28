@@ -1,19 +1,21 @@
-//! Persistent index tables and their coordinated lifecycle.
-mod directories;
-mod entities;
-mod files;
-mod fragments;
-mod fts_validation;
-pub(crate) mod graph;
-mod path;
-pub(crate) mod read_session;
-mod record;
-mod store;
-pub(crate) mod types;
-mod zvec;
+//! Facade: collection persistence lives in the `zg-store` crate, shared with
+//! zg-lite. Graph edges live in `zg-graph` (see `storage::graph`), while the
+//! coordinated read sessions and consent preflight stay in this crate.
 
-pub(crate) use store::{IndexStore, IndexedSourceFile, ReadView, files_watermark_digest};
-pub(crate) use zvec::validate_fts;
+pub(crate) mod graph;
+pub(crate) mod read_session;
+mod store;
+
+pub(crate) use store::{IndexStore, IndexedSourceFile, InspectPublished, ReadView};
 
 #[cfg(test)]
 pub(crate) use store::IndexedSourceEntity;
+
+// Collection modules re-exported from `zg-store` so paths such as
+// `crate::storage::types` keep resolving for in-crate callers.
+#[cfg(test)]
+pub(crate) use zg_store::path;
+pub(crate) use zg_store::types;
+#[cfg(test)]
+pub(crate) use zg_store::zvec;
+pub(crate) use zg_store::zvec::validate_fts;

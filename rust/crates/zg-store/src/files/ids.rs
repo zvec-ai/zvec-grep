@@ -7,15 +7,15 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
+use crate::utils::{atomic_write, directory_exists, reject_symlink};
+use zg_code::{
     EngineError, EngineResult,
     domain::{FileId, FileRecord, IndexLayout, SourcePath},
-    utils::{atomic_write, directory_exists, reject_symlink},
 };
 
 const CAPACITY: u64 = u32::MAX as u64 + 1;
 
-pub(super) struct FileIds {
+pub struct FileIds {
     by_path: HashMap<SourcePath, FileId>,
     by_id: HashMap<FileId, SourcePath>,
     sequence_path: PathBuf,
@@ -31,7 +31,7 @@ struct Sequence {
 
 impl FileIds {
     /// Initialize allocation before creating the collection, or load its durable sequence.
-    pub(super) fn open(layout: IndexLayout<'_>) -> EngineResult<Self> {
+    pub fn open(layout: IndexLayout<'_>) -> EngineResult<Self> {
         let sequence_path = layout.file_ids_path();
         reject_symlink(&sequence_path)?;
         let next = match fs::read(&sequence_path) {
@@ -77,7 +77,7 @@ impl FileIds {
         })
     }
 
-    pub(super) fn restore(
+    pub fn restore(
         &mut self,
         paths: impl IntoIterator<Item = (FileId, PathBuf)>,
     ) -> EngineResult<()> {
@@ -116,7 +116,7 @@ impl FileIds {
         Ok(())
     }
 
-    pub(super) fn resolve(&mut self, paths: &[PathBuf]) -> EngineResult<Vec<FileId>> {
+    pub fn resolve(&mut self, paths: &[PathBuf]) -> EngineResult<Vec<FileId>> {
         let paths = paths
             .iter()
             .map(SourcePath::new)
@@ -152,7 +152,7 @@ impl FileIds {
         Ok(result)
     }
 
-    pub(super) fn validate(&self, file: &FileRecord) -> EngineResult<()> {
+    pub fn validate(&self, file: &FileRecord) -> EngineResult<()> {
         if self.by_path.get(file.relative_path()) != Some(&file.id()) {
             return Err(EngineError::invalid_argument(
                 "file ID does not match its index-local path",
@@ -161,14 +161,14 @@ impl FileIds {
         Ok(())
     }
 
-    pub(super) fn remove(&mut self, id: FileId) {
+    pub fn remove(&mut self, id: FileId) {
         if let Some(path) = self.by_id.remove(&id) {
             self.by_path.remove(&path);
             self.non_unicode_names -= usize::from(non_unicode_name(&path));
         }
     }
 
-    pub(super) fn has_non_unicode_file_names(&self) -> bool {
+    pub fn has_non_unicode_file_names(&self) -> bool {
         self.non_unicode_names != 0
     }
 }

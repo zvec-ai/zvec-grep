@@ -6,15 +6,14 @@ use std::{
 };
 
 use super::{IndexStore, StoreState, graph_error};
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
     domain::{CodeMetadata, EntityId, FileEdge, FileId, FileRecord, GraphEdgeKind, IndexedEntity},
-    storage::{
-        fragments,
-        graph::Direction,
-        types::{StorageSearchFilter, StorageSearchHit},
-    },
 };
+
+use crate::fragments;
+use crate::graph::Direction;
+use crate::types::{StorageSearchFilter, StorageSearchHit};
 
 impl IndexStore {
     /// Read several tables without an in-process write between operations.
@@ -22,18 +21,17 @@ impl IndexStore {
     /// query. A graph edge and all of its endpoint reads must stay in one callback.
     /// The caller retains the workspace lock or writer lease for cross-process protection.
     /// Use only the view inside the callback: `IndexStore` methods would reacquire its mutex.
-    pub(crate) fn read_snapshot<T>(
+    ///
+    /// # Errors
+    pub fn read_snapshot<T>(
         &self,
         operation: impl FnOnce(&ReadView<'_>) -> EngineResult<T>,
     ) -> EngineResult<T> {
         self.read(|state| {
             operation(&ReadView {
                 state,
-                #[cfg(test)]
                 after_edge_read: None,
-                #[cfg(test)]
                 entity_file_reads: None,
-                #[cfg(test)]
                 after_entity_file_read: None,
             })
         })
@@ -41,20 +39,16 @@ impl IndexStore {
 }
 
 /// Reads borrowing a locked store; query selection and ranking belong to the caller.
-pub(crate) struct ReadView<'a> {
+pub struct ReadView<'a> {
     state: &'a StoreState,
-    #[cfg(test)]
     after_edge_read: Option<&'a dyn Fn(&str)>,
-    #[cfg(test)]
     entity_file_reads: Option<&'a std::cell::Cell<usize>>,
-    #[cfg(test)]
     after_entity_file_read: Option<&'a dyn Fn()>,
 }
 
 impl ReadView<'_> {
     /// Observe reads inside the held snapshot for deterministic concurrency tests.
-    #[cfg(test)]
-    pub(crate) fn observe_reads<'a>(
+    pub fn observe_reads<'a>(
         &'a self,
         after_edge_read: &'a dyn Fn(&str),
         entity_file_reads: &'a std::cell::Cell<usize>,
@@ -68,7 +62,9 @@ impl ReadView<'_> {
         }
     }
 
-    pub(crate) fn find_symbol_entity_ids(
+    ///
+    /// # Errors
+    pub fn find_symbol_entity_ids(
         &self,
         name: &str,
         filter: Option<&StorageSearchFilter>,
@@ -82,7 +78,9 @@ impl ReadView<'_> {
             .find_symbol_entity_ids(name, filter.as_deref())
     }
 
-    pub(crate) fn fetch_code_metadata(
+    ///
+    /// # Errors
+    pub fn fetch_code_metadata(
         &self,
         ids: &[EntityId],
     ) -> EngineResult<HashMap<EntityId, (FileId, CodeMetadata)>> {
@@ -90,7 +88,9 @@ impl ReadView<'_> {
     }
 
     /// Enumerate a file's complete entities without ranked-search limits.
-    pub(crate) fn entities_for_file(&self, file_id: FileId) -> EngineResult<Vec<IndexedEntity>> {
+    ///
+    /// # Errors
+    pub fn entities_for_file(&self, file_id: FileId) -> EngineResult<Vec<IndexedEntity>> {
         let ids = self
             .state
             .entities
@@ -101,23 +101,25 @@ impl ReadView<'_> {
         Ok(self.state.entities.fetch(&ids)?.into_values().collect())
     }
 
-    pub(crate) fn fetch_entities(
+    ///
+    /// # Errors
+    pub fn fetch_entities(
         &self,
         ids: &[EntityId],
     ) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
         self.state.entities.fetch(ids)
     }
 
-    pub(crate) fn visible_endpoint_files(
+    ///
+    /// # Errors
+    pub fn visible_endpoint_files(
         &self,
         ids: &[EntityId],
     ) -> EngineResult<HashMap<EntityId, FileRecord>> {
-        #[cfg(test)]
         if let Some(reads) = self.entity_file_reads {
             reads.set(reads.get() + 1);
         }
         let files = visible_endpoint_files(self.state, ids)?;
-        #[cfg(test)]
         if let Some(after_read) = self.after_entity_file_read {
             after_read();
         }
@@ -125,7 +127,9 @@ impl ReadView<'_> {
     }
 
     /// Query the exact native path index without allocating a new file identity.
-    pub(crate) fn file_id_for_path(&self, relative: &Path) -> EngineResult<Option<FileId>> {
+    ///
+    /// # Errors
+    pub fn file_id_for_path(&self, relative: &Path) -> EngineResult<Option<FileId>> {
         Ok(self
             .state
             .files
@@ -134,11 +138,15 @@ impl ReadView<'_> {
             .map(|(id, _)| *id))
     }
 
-    pub(crate) fn fetch_files(&self, ids: &[FileId]) -> EngineResult<HashMap<FileId, FileRecord>> {
+    ///
+    /// # Errors
+    pub fn fetch_files(&self, ids: &[FileId]) -> EngineResult<HashMap<FileId, FileRecord>> {
         self.state.files.fetch(ids)
     }
 
-    pub(crate) fn ensure_graph(&self) -> EngineResult<()> {
+    ///
+    /// # Errors
+    pub fn ensure_graph(&self) -> EngineResult<()> {
         self.state
             .graph
             .as_ref()
@@ -146,7 +154,9 @@ impl ReadView<'_> {
             .map_err(|error| EngineError::from_report(error.clone()))
     }
 
-    pub(crate) fn neighborhood<T>(
+    ///
+    /// # Errors
+    pub fn neighborhood<T>(
         &self,
         id: &str,
         direction: Direction,
@@ -160,7 +170,6 @@ impl ReadView<'_> {
             .scan_neighborhood(id, direction, kinds, |rows| {
                 let mut rows = rows.map(|row| {
                     let edge = row.map_err(graph_error)?;
-                    #[cfg(test)]
                     if let Some(after_read) = self.after_edge_read {
                         after_read(id);
                     }
@@ -171,7 +180,9 @@ impl ReadView<'_> {
             .map_err(graph_error)?
     }
 
-    pub(crate) fn search_fts(
+    ///
+    /// # Errors
+    pub fn search_fts(
         &self,
         query: &str,
         limit: usize,
@@ -189,7 +200,7 @@ impl ReadView<'_> {
 
 /// Resolve endpoint ownership and Indexed visibility under the caller's store lock.
 /// File endpoints use only the canonical `f{file_id}` spelling, including files without entities.
-pub(super) fn visible_endpoint_files(
+pub fn visible_endpoint_files(
     state: &StoreState,
     ids: &[EntityId],
 ) -> EngineResult<HashMap<EntityId, FileRecord>> {
