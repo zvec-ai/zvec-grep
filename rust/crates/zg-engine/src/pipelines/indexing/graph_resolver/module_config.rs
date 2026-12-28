@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -15,6 +16,16 @@ pub(super) struct TsConfig {
     // None inherits earlier mappings; Some(empty) explicitly clears them.
     pub paths: Option<Map<String, Value>>,
     pub paths_directory: String,
+}
+
+type TsConfigResult = Result<Option<Arc<TsConfig>>, ()>;
+
+#[derive(Default)]
+pub(super) struct TsConfigCache {
+    // A deep lookup can exhaust its budget where a direct lookup succeeds.
+    // Reusing a direct hit in the opposite direction would bypass the limit.
+    by_budget: HashMap<usize, HashMap<String, TsConfigResult>>,
+    visiting: HashSet<String>,
 }
 
 pub(super) fn read(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<Value>>, ()> {
@@ -69,25 +80,34 @@ pub(super) fn read(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<Val
     loaded
 }
 
-pub(super) fn typescript(caches: &mut RuleCaches, path: &str) -> Result<Option<Arc<TsConfig>>, ()> {
+pub(super) fn typescript(caches: &mut RuleCaches, path: &str) -> TsConfigResult {
     typescript_inner(caches, path, 32)
 }
 
-fn typescript_inner(
-    caches: &mut RuleCaches,
-    path: &str,
-    remaining: usize,
-) -> Result<Option<Arc<TsConfig>>, ()> {
+fn typescript_inner(caches: &mut RuleCaches, path: &str, remaining: usize) -> TsConfigResult {
     if remaining == 0 {
         return Err(());
     }
-    if let Some(config) = caches.tsconfigs.get(path) {
+    if let Some(config) = caches
+        .tsconfigs
+        .by_budget
+        .get(&remaining)
+        .and_then(|entries| entries.get(path))
+    {
         return config.clone();
     }
-    // A cycle re-enters this sentinel and fails instead of recursing forever.
-    caches.tsconfigs.insert(path.to_owned(), Err(()));
+    // Detect a cycle by path even though each recursive call has a new budget.
+    if !caches.tsconfigs.visiting.insert(path.to_owned()) {
+        return Err(());
+    }
     let result = load_typescript(caches, path, remaining - 1).map(|config| config.map(Arc::new));
-    caches.tsconfigs.insert(path.to_owned(), result.clone());
+    caches.tsconfigs.visiting.remove(path);
+    caches
+        .tsconfigs
+        .by_budget
+        .entry(remaining)
+        .or_default()
+        .insert(path.to_owned(), result.clone());
     result
 }
 

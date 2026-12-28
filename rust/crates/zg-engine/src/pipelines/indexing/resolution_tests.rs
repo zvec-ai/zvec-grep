@@ -2797,12 +2797,10 @@ fn rust_deep_reexport_chain_converges_in_one_sweep_and_on_calls_only_requeue() {
 fn ts_deep_shared_tsconfig_extends_converges_in_both_orders() {
     use super::graph_resolver::needs_resolution_sweep;
 
-    // F1aj: a 33-hop `a/tsconfig.json -> mid0..mid29 -> b/tsconfig.json ->
-    // b/base.json` chain hits the depth-32 cutoff when `a` runs first and
-    // caches `Err(())` for `b/tsconfig.json` during Pass 0. Clearing derived
-    // `tsconfigs` in `reset_for_next_pass()` (while keeping raw `module_configs`)
-    // ensures Pass 1 recomputes `b/tsconfig.json` cleanly in both orders.
-    for a_first in [true, false] {
+    // The 33-config chain a -> mid0..mid29 -> b -> base exceeds a's budget.
+    // A qualified Foo.ping() can independently trigger another pass. With
+    // x.run() instead, only b can make progress, regardless of lookup order.
+    for (a_first, qualified) in [(true, true), (false, true), (true, false), (false, false)] {
         let root = tempfile::tempdir().expect("ts shared tsconfig workspace");
         std::fs::create_dir_all(root.path().join("a/src")).expect("a/src");
         std::fs::create_dir_all(root.path().join("b/src")).expect("b/src");
@@ -2847,7 +2845,17 @@ fn ts_deep_shared_tsconfig_extends_converges_in_both_orders() {
             "b/src/decoy.ts",
             "export class Decoy { run() {} }\n",
         );
-        let a_src = "import { Foo as Worker } from '@/foo';\nexport function useA(Foo: Worker) { Foo.ping(); }\n";
+        let (a_src, a_method) = if qualified {
+            (
+                "import { Foo as Worker } from '@/foo';\nexport function useA(Foo: Worker) { Foo.ping(); }\n",
+                "ping",
+            )
+        } else {
+            (
+                "import { Foo } from '@/foo';\nexport function useA(x: Foo) { x.run(); }\n",
+                "run",
+            )
+        };
         let b_src = "import { Foo } from '@/foo';\nexport function useB(x: Foo) { x.run(); }\n";
         let (a_file, b_file) = if a_first {
             let a = index_source(&store, "a/src/a.ts", a_src);
@@ -2858,19 +2866,19 @@ fn ts_deep_shared_tsconfig_extends_converges_in_both_orders() {
             let a = index_source(&store, "a/src/a.ts", a_src);
             (a, b)
         };
-        let a_owner = pending_call_owner(&store, a_file, "ping");
+        let a_owner = pending_call_owner(&store, a_file, a_method);
         let b_owner = pending_call_owner(&store, b_file, "run");
 
         resolve_pending(&store, Some(root.path()), None).expect("single sweep");
         assert_eq!(
             call_target_files(&store, &a_owner),
-            vec![foo],
-            "a::useA -> Foo.ping must resolve (a_first={a_first})"
+            if qualified { vec![foo] } else { vec![] },
+            "a must respect the depth cutoff (a_first={a_first}, qualified={qualified})"
         );
         assert_eq!(
             call_target_files(&store, &b_owner),
             vec![foo],
-            "b::useB -> x.run must converge in one sweep without retaining depth-32 Err (a_first={a_first})"
+            "b must resolve independently (a_first={a_first}, qualified={qualified})"
         );
         assert!(
             !needs_resolution_sweep(&store, Some(root.path()), None).expect("settled"),

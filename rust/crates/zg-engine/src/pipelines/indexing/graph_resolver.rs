@@ -661,7 +661,7 @@ struct RuleCaches {
     source_root: Option<std::path::PathBuf>,
     config_deps: ConfigDependencies,
     module_configs: HashMap<String, Result<Option<Arc<serde_json::Value>>, ()>>,
-    tsconfigs: HashMap<String, Result<Option<Arc<module_config::TsConfig>>, ()>>,
+    tsconfigs: module_config::TsConfigCache,
     go_modules: HashMap<String, Option<String>>,
     importing_paths: HashMap<u32, Option<String>>,
     importing_files: HashMap<u32, Vec<u32>>,
