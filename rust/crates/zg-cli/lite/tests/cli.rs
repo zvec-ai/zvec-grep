@@ -328,8 +328,16 @@ fn find_definition_runs_from_an_explicit_root() -> Result<(), Box<dyn Error>> {
     let root = fixture.root.path();
     fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
     fs::create_dir(root.join("sub"))?;
-    let output = fixture.run_in(&root.join("sub"), ZG, &["--find-definition", "needle", ".."], 0);
-    assert_eq!(output.stdout, b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n");
+    let output = fixture.run_in(
+        &root.join("sub"),
+        ZG,
+        &["--find-definition", "needle", ".."],
+        0,
+    );
+    assert_eq!(
+        output.stdout,
+        b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n"
+    );
     Ok(())
 }
 
@@ -353,12 +361,11 @@ fn find_definition_validates_input_and_limits_results() -> Result<(), Box<dyn Er
         &["--find-definition", "needle", "--limit", "1", "-g", "a.rs"],
         0,
     );
-    assert_eq!(one.stdout, b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n");
-    let signatures = fixture.run(
-        ZG,
-        &["--find-definition", "needle", "--preview=none"],
-        0,
+    assert_eq!(
+        one.stdout,
+        b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n"
     );
+    let signatures = fixture.run(ZG, &["--find-definition", "needle", "--preview=none"], 0);
     let signatures = String::from_utf8(signatures.stdout)?;
     assert!(signatures.starts_with("needle  a.rs:1\n"), "{signatures}");
     assert!(!signatures.contains(" | "), "{signatures}");

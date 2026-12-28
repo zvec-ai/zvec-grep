@@ -385,7 +385,10 @@ fn write_definitions(mut writer: impl Write, result: &DefinitionResult) -> io::R
         )?;
     }
     if result.truncated {
-        writeln!(writer, "... more matches omitted; narrow the scope or globs")?;
+        writeln!(
+            writer,
+            "... more matches omitted; narrow the scope or globs"
+        )?;
     }
     Ok(())
 }
