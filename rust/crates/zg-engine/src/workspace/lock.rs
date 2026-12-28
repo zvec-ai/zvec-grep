@@ -33,7 +33,49 @@ pub(crate) struct LockGuard {
     // process continues to lock the same file.
     _file: File,
     // Keep writer intent until both residency and the workspace lock are released.
-    _intent: Option<File>,
+    intent: std::sync::Mutex<Option<File>>,
+}
+
+impl LockGuard {
+    pub(crate) fn park_writer(&self) {
+        self.intent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
+    pub(crate) fn resume_writer(&self, layout: &WorkspaceLayout) -> Result<bool, EngineError> {
+        let intent = open_lock_file(layout.write_intent_lock_path(), "index.cache")?;
+        if !try_lock_handle(&intent, LockMode::Exclusive)? {
+            return Ok(false);
+        }
+        *self
+            .intent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(intent);
+        Ok(true)
+    }
+}
+
+pub(crate) fn can_retain_writer(layout: &WorkspaceLayout) -> bool {
+    if reject_symlink(layout.locks_dir()).is_err()
+        || reject_symlink(layout.write_intent_lock_path()).is_err()
+    {
+        return false;
+    }
+    let Ok(intent) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(layout.write_intent_lock_path())
+    else {
+        return false;
+    };
+    try_lock_handle(&intent, LockMode::Exclusive).unwrap_or(false)
+}
+
+#[derive(Default)]
+pub(crate) struct ReadAdmission {
+    intent: Option<File>,
 }
 
 pub(crate) fn try_acquire_file_lock(
@@ -79,7 +121,7 @@ fn try_acquire_file_lock_inner(
     Ok(LockGuard {
         _file: file,
         _read_cache: None,
-        _intent: None,
+        intent: std::sync::Mutex::new(None),
     })
 }
 
@@ -143,6 +185,8 @@ impl<'a> LockWait<'a> {
     ) -> Result<(), EngineError> {
         self.check_cancelled()?;
         reject_symlink(layout.locks_dir())?;
+        // Keep intent visible until the workspace lock is ours so idle writers yield.
+        let mut locks = Vec::with_capacity(2);
         for (path, mode) in [
             (layout.write_intent_lock_path(), LockMode::Exclusive),
             (layout.workspace_lock_path(), LockMode::Shared),
@@ -153,6 +197,7 @@ impl<'a> LockWait<'a> {
                 })?;
                 self.acquire_file(&file, layout.storage_dir(), mode, "query authorization")
                     .await?;
+                locks.push(file);
             }
         }
         Ok(())
@@ -168,8 +213,9 @@ impl<'a> LockWait<'a> {
         let storage_dir = layout.storage_dir();
         self.check_cancelled()?;
         if mode == LockMode::Shared {
+            let mut admission = ReadAdmission::default();
             loop {
-                if let Some(lock) = try_acquire_workspace_read(source_root, layout, operation)? {
+                if let Some(lock) = admission.try_acquire(source_root, layout, operation)? {
                     return Ok(lock);
                 }
                 self.wait_for_retry(storage_dir, operation).await?;
@@ -203,7 +249,7 @@ impl<'a> LockWait<'a> {
         Ok(LockGuard {
             _read_cache: Some(residency),
             _file: file,
-            _intent: Some(intent),
+            intent: std::sync::Mutex::new(Some(intent)),
         })
     }
 
@@ -230,28 +276,44 @@ pub(crate) fn try_acquire_workspace_read(
     layout: &WorkspaceLayout,
     operation: &str,
 ) -> Result<Option<LockGuard>, EngineError> {
-    check_workspace_parent(layout.storage_dir(), operation)?;
-    loop {
-        let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
-        if !try_lock_handle(&intent, LockMode::Exclusive)? {
-            return Ok(None);
-        }
-        let file = open_lock_file(layout.workspace_lock_path(), operation)?;
-        if !try_lock_handle(&file, LockMode::Shared)? {
-            return Ok(None);
-        }
-        super::location::ensure_current(source_root, layout)?;
-        if !index::needs_recovery(layout)? {
+    ReadAdmission::default().try_acquire(source_root, layout, operation)
+}
+
+impl ReadAdmission {
+    pub(crate) fn try_acquire(
+        &mut self,
+        source_root: &Path,
+        layout: &WorkspaceLayout,
+        operation: &str,
+    ) -> Result<Option<LockGuard>, EngineError> {
+        check_workspace_parent(layout.storage_dir(), operation)?;
+        loop {
+            if self.intent.is_none() {
+                let intent = open_lock_file(layout.write_intent_lock_path(), operation)?;
+                if !try_lock_handle(&intent, LockMode::Exclusive)? {
+                    return Ok(None);
+                }
+                self.intent = Some(intent);
+            }
+            let file = open_lock_file(layout.workspace_lock_path(), operation)?;
+            if !try_lock_handle(&file, LockMode::Shared)? {
+                return Ok(None);
+            }
+            super::location::ensure_current(source_root, layout)?;
+            if index::needs_recovery(layout)? {
+                drop(file);
+                self.intent.take();
+                if try_recover_publication(source_root, layout, operation)? {
+                    continue;
+                }
+                return Ok(None);
+            }
+            self.intent.take();
             return Ok(Some(LockGuard {
                 _read_cache: None,
                 _file: file,
-                _intent: None,
+                intent: std::sync::Mutex::new(None),
             }));
-        }
-        drop(file);
-        drop(intent);
-        if !try_recover_publication(source_root, layout, operation)? {
-            return Ok(None);
         }
     }
 }
