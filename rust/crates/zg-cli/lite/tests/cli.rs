@@ -461,3 +461,63 @@ fn output_has_no_failures(output: &Output) -> bool {
         .lines()
         .all(|line| !line.starts_with("failed "))
 }
+
+#[test]
+fn callers_and_callees_read_the_graph_index() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(
+        root.join("b.rs"),
+        "fn main() {\n    helper();\n    other();\n}\n\nfn helper() -> u32 {\n    1\n}\n\nfn other() {\n    helper();\n}\n",
+    )?;
+
+    // A query before any index exists reports the missing index.
+    let missing = fixture.run(ZG, &["--callers", "helper"], 2);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("run `zg --index` first"));
+
+    // A non-graph index rejects relationship queries.
+    fixture.run(ZG, &["--index"], 0);
+    let no_graph = fixture.run(ZG, &["--callees", "main"], 2);
+    assert!(String::from_utf8_lossy(&no_graph.stderr).contains("graph support is disabled"));
+
+    // A graph rebuild makes call edges queryable.
+    fixture.run(ZG, &["--index", "--graph", "--rebuild"], 0);
+    let callers = fixture.run(ZG, &["--callers", "helper"], 0);
+    assert_eq!(
+        String::from_utf8(callers.stdout.clone())?.replace('\\', "/"),
+        concat!(
+            "helper  b.rs:6\n  Callers:\n",
+            "    main  b.rs:1\n      call at b.rs:2:5\n",
+            "    other  b.rs:10\n      call at b.rs:11:5\n",
+        )
+    );
+    assert!(callers.stderr.is_empty(), "{callers:?}");
+    let outgoing = fixture.run(ZG, &["--callees", "main"], 0);
+    assert_eq!(
+        String::from_utf8(outgoing.stdout.clone())?.replace('\\', "/"),
+        concat!(
+            "main  b.rs:1\n  Callees:\n",
+            "    helper  b.rs:6\n      call at b.rs:2:5\n",
+            "    other  b.rs:10\n      call at b.rs:3:5\n",
+        )
+    );
+
+    let limited = fixture.run(ZG, &["--callers", "helper", "--limit", "1"], 0);
+    let limited = String::from_utf8(limited.stdout.clone())?;
+    assert!(limited.contains("call at b.rs:2:5"), "{limited}");
+    assert!(limited.contains("... more call sites omitted"), "{limited}");
+    let absent = fixture.run(ZG, &["--callees", "absent"], 0);
+    assert_eq!(absent.stdout, b"No matches.\n");
+
+    // Validation follows the shared relationship rules.
+    fixture.run(ZG, &["--callers"], 2);
+    fixture.run(ZG, &["--callers", "name", "--limit", "0"], 2);
+    fixture.run(ZG, &["--callers", "name", "--limit", "51"], 2);
+    fixture.run(ZG, &["--callees", "name", "--bogus"], 2);
+
+    // A query from a subdirectory finds the workspace above it.
+    fs::create_dir(root.join("sub"))?;
+    let nested = fixture.run_in(&root.join("sub"), ZG, &["--callers", "helper"], 0);
+    assert!(String::from_utf8(nested.stdout.clone())?.starts_with("helper  b.rs:6"));
+    Ok(())
+}

@@ -65,8 +65,8 @@ Builds or refreshes the workspace index under <root>/.zvec-grep using the
 shared storage: full-text search bodies and, with --graph, the code call
 graph. Embedding vectors are not computed, so semantic search is served by
 the full engine only. A refresh inherits the saved scan rules and index
-settings; --rebuild replaces the index from scratch (graph off unless
---graph is passed).";
+settings; --rebuild replaces the index from scratch, keeping the saved
+graph setting unless --graph or --no-graph is passed.";
 /// Matches the engine's minimum default limit for code files.
 const MIN_DEFAULT_FILE_SIZE_BYTES: u64 = 1024 * 1024;
 const MAX_IGNORE_BYTES: u64 = 1_048_576;

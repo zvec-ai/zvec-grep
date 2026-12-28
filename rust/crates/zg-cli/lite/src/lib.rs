@@ -1,6 +1,7 @@
 //! Minimal standalone process CLI around the shared pattern and code kernels.
 
 mod index;
+mod relationships;
 
 use std::{
     ffi::OsString,
@@ -24,6 +25,8 @@ pub use zg_pattern::{
 
 const USAGE: &str = "Usage: zg --rg [OPTIONS] PATTERN [PATH ...]
        zg --find-definition [OPTIONS] <symbol> [root]
+       zg --callers <symbol> [root] [-g GLOB] [--limit N]
+       zg --callees <symbol> [root] [-g GLOB] [--limit N]
        zg --index [root] [--graph|--no-graph] [--rebuild]";
 
 /// Maximum length of a symbol query in characters, as in the full CLI.
@@ -70,6 +73,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         if arg == "--index" {
             args.remove(i);
             return index::run(&args);
+        }
+        if arg == "--callers" {
+            args.remove(i);
+            return relationships::run(&args, zg_code::domain::Direction::In);
+        }
+        if arg == "--callees" {
+            args.remove(i);
+            return relationships::run(&args, zg_code::domain::Direction::Out);
         }
         if arg == "--rg" {
             args.remove(i);
