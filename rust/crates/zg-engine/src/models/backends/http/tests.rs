@@ -280,6 +280,23 @@ async fn single_input_optional_fields_and_trace_headers_are_explicit() {
 }
 
 #[tokio::test]
+async fn configured_headers_are_sent() {
+    let mut server = MockServer::start(Reply::Complete(200, vec![], success())).await;
+    let mut options = options(&server.endpoint, descriptor());
+    assert!(options.headers.insert("X-Route", "route-a"));
+    HttpEmbeddingModel::new("http/alias", options)
+        .expect("model")
+        .embed(&inputs(), EmbeddingOptions::default())
+        .await
+        .expect("embedding");
+    let request = server.request().await;
+    assert_eq!(
+        request.headers.get("x-route").map(String::as_str),
+        Some("route-a")
+    );
+}
+
+#[tokio::test]
 async fn bearer_credentials_are_validated_and_redacted() {
     const CHILD: &str = "ZG_HTTP_BACKEND_AUTH_TEST_CHILD";
     const KEY: &str = "ZG_HTTP_BACKEND_AUTH_TEST_KEY";

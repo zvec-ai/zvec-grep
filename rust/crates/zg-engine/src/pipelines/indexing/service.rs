@@ -1255,6 +1255,7 @@ fn describe_model(
     )? {
         settings.endpoint = http.endpoint;
         settings.http = http.http;
+        settings.headers = http.headers;
         settings
             .http
             .as_ref()
@@ -1370,6 +1371,7 @@ fn acquire_runtime(
             http: settings.http.clone(),
             api_key,
             endpoint: settings.endpoint.clone(),
+            headers: settings.headers.clone(),
             device,
         },
         concurrency,

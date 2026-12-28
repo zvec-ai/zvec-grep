@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 mod http;
-pub(crate) use http::{HttpAuth, HttpEmbeddingConfig};
+pub(crate) use http::{HttpAuth, HttpEmbeddingConfig, HttpHeaders};
 
 mod info;
 pub(crate) use info::ModelInfo;
@@ -22,6 +22,9 @@ pub(crate) struct ModelConfig<Key = String> {
     pub http: Option<HttpEmbeddingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<Device>,
+    /// Resolved from the global configuration for each run; never persisted.
+    #[serde(skip)]
+    pub headers: HttpHeaders,
 }
 
 impl<Key> Default for ModelConfig<Key> {
@@ -31,6 +34,7 @@ impl<Key> Default for ModelConfig<Key> {
             endpoint: None,
             http: None,
             device: None,
+            headers: HttpHeaders::default(),
         }
     }
 }
@@ -43,6 +47,7 @@ impl<Key> std::fmt::Debug for ModelConfig<Key> {
             .field("endpoint", &self.endpoint)
             .field("http", &self.http)
             .field("device", &self.device)
+            .field("headers", &self.headers)
             .finish()
     }
 }

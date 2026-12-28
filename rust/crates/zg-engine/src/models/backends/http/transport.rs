@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime};
 
 use reqwest::{
     Client, StatusCode, Url,
-    header::{self, HeaderValue},
+    header::{self, HeaderMap, HeaderValue},
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -22,9 +22,12 @@ impl HttpTransport {
     pub(super) fn new(
         endpoint: Url,
         authorization: Option<HeaderValue>,
+        headers: HeaderMap,
         timeout: Duration,
     ) -> Result<Self, ModelError> {
         let client = Client::builder()
+            // Configured headers exclude every name set per request below.
+            .default_headers(headers)
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             // The indexing scheduler owns the bounded retry budget.
