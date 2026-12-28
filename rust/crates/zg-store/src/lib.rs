@@ -12,6 +12,7 @@ pub mod fragments;
 pub mod fts_languages;
 mod fts_validation;
 pub mod path;
+pub mod query;
 pub mod record;
 pub mod resolver;
 pub mod store;

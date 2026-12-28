@@ -8,13 +8,14 @@ use std::{
 
 use tree_sitter::Parser;
 
-use crate::{
+use zg_code::{
     EngineResult,
     domain::{CodeMetadata, EntityId, FileRecord, Language, SymbolType},
-    storage::ReadView,
 };
 
-pub(crate) use zg_code::find::{enclosing_module, file_module, is_crate_root};
+use crate::store::ReadView;
+
+pub use zg_code::find::{enclosing_module, file_module, is_crate_root};
 
 #[derive(Default)]
 pub(super) struct RustModules {
@@ -150,7 +151,7 @@ impl RustModules {
             .remove(&declaration.id);
         let mut external = false;
         if let Some(entity) = entity.filter(|entity| entity.file_id() == declaration.file.id())
-            && let crate::domain::Content::Code(text) = entity.content()
+            && let zg_code::domain::Content::Code(text) = entity.content()
             && text.trim_end().ends_with(';')
         {
             let mut parser = Parser::new();

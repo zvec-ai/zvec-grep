@@ -50,7 +50,8 @@ pub use zg_code::domain::SymbolType;
 #[allow(unused_imports)]
 pub use zg_code::domain::Visibility;
 
-// Shared graph contracts for extraction and persistence.
+// Direction moved with the relationship pipeline; kept for tests.
+#[allow(unused_imports)]
 pub use zg_code::domain::Direction;
 pub(crate) use zg_code::domain::EdgeProvenance;
 pub(crate) use zg_code::domain::FileEdge;

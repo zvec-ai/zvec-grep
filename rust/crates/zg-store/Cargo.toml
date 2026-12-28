@@ -13,6 +13,7 @@ chacha20poly1305 = { version = "0.10.1", features = ["std"] }
 getrandom = "0.4.3"
 hex = "0.4.3"
 jsonc-parser = { version = "0.34", features = ["serde"] }
+ripgrep = { git = "https://github.com/zvec-ai/ripgrep.git", rev = "933f73f0d4426b9422784cab550f11e561452680" }
 roxmltree = "0.20.0"
 rustix = { version = "1.1.4", features = ["fs"] }
 serde.workspace = true

@@ -8,25 +8,28 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
-    api::relationships::{
-        MAX_SYMBOL_MATCHES, RelationshipEdge, RelationshipOptions, RelationshipResult,
-        SymbolRelationships,
-    },
     domain::{Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind},
-    pipelines::symbols::{
-        lookup::{
-            compare_symbols, describe, lexical_scope, load_symbols, select_exact, symbol_filter,
-            visit_symbols,
+};
+
+use crate::{
+    graph::Direction,
+    query::{
+        api::{
+            MAX_SYMBOL_MATCHES, RelationshipEdge, RelationshipOptions, RelationshipResult,
+            SymbolRelationships,
         },
-        storage::SymbolStorage,
+        symbols::{
+            SymbolStorage,
+            lookup::{
+                compare_symbols, describe, lexical_scope, load_symbols, select_exact,
+                symbol_filter, visit_symbols,
+            },
+        },
     },
-    storage::{
-        ReadView,
-        graph::Direction,
-        types::{StorageSearchFilter, StoredEntity},
-    },
+    store::ReadView,
+    types::{StorageSearchFilter, StoredEntity},
 };
 
 const MAX_SYMBOL_SUGGESTIONS: usize = 5;
@@ -39,7 +42,11 @@ fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
     Ok(())
 }
 
-pub(super) fn query_symbols(
+/// Query one symbol direction, sorting exact matches by symbol.
+///
+/// # Errors
+/// Returns validation, storage, or cancellation errors; suggestions are best-effort.
+pub fn query_symbols(
     storage: &impl SymbolStorage,
     options: &RelationshipOptions,
     direction: Direction,
@@ -272,7 +279,10 @@ fn suggest_symbols(
 }
 
 /// Resolve bounded roots and reuse their checked file records while hydrating.
-pub(super) fn find_symbols(
+///
+/// # Errors
+/// Returns an invalid-argument error when more than `MAX_SYMBOL_MATCHES` definitions match.
+pub fn find_symbols(
     storage: &ReadView<'_>,
     name: &str,
     scope: Option<&str>,

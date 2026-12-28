@@ -5,7 +5,7 @@ use ripgrep::ignore::{
     overrides::{Override, OverrideBuilder},
 };
 
-use crate::{EngineError, EngineResult, domain::GlobRule};
+use zg_code::{EngineError, EngineResult, domain::GlobRule};
 
 const MAX_GLOB_RULES: usize = 1_024;
 const MAX_GLOB_BYTES: usize = 4_096;
@@ -13,12 +13,16 @@ const MAX_TOTAL_GLOB_BYTES: usize = 1_048_576;
 
 /// Compiled ordered path globs; matching never reads disk.
 #[derive(Clone, Debug)]
-pub(crate) struct GlobMatcher {
+pub struct GlobMatcher {
     paths: Override,
 }
 
 impl GlobMatcher {
-    pub(crate) fn new(root: &Path, rules: &[GlobRule]) -> EngineResult<Self> {
+    /// Compile ordered glob rules relative to `root`.
+    ///
+    /// # Errors
+    /// Returns an invalid-argument error for empty, overlong, or otherwise invalid rules.
+    pub fn new(root: &Path, rules: &[GlobRule]) -> EngineResult<Self> {
         if rules.len() > MAX_GLOB_RULES
             || rules.iter().map(|rule| rule.pattern.len()).sum::<usize>() > MAX_TOTAL_GLOB_BYTES
         {
@@ -47,11 +51,13 @@ impl GlobMatcher {
         })
     }
 
-    pub(crate) fn path_match(&self, path: &Path, is_directory: bool) -> Match<()> {
+    /// Match one path; the result's `Match` kind distinguishes include, exclude, and none.
+    #[must_use]
+    pub fn path_match(&self, path: &Path, is_directory: bool) -> Match<()> {
         self.paths.matched(path, is_directory).map(|_| ())
     }
 
-    pub(crate) fn matches_path(&self, relative: &Path) -> bool {
+    pub fn matches_path(&self, relative: &Path) -> bool {
         !self.path_match(relative, false).is_ignore()
             && relative
                 .parent()

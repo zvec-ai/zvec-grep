@@ -1,25 +1,31 @@
 //! Exact symbol selection, candidate loading and source coordinates.
-use super::{rust_modules::RustModules, storage::SymbolStorage};
-use crate::{
-    EngineError, EngineResult,
-    api::symbols::SymbolDefinition,
-    domain::{CodeMetadata, EntityId, EntityMetadata, FileRecord, Language},
-    pipelines::indexed_search::path_filter::resolve_glob_filter,
-    storage::{
-        ReadView,
-        types::{StorageSearchFilter, StoredEntity},
-    },
-};
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
 };
 
-pub(crate) use zg_code::find::{
+use zg_code::{
+    EngineError, EngineResult,
+    domain::{CodeMetadata, EntityId, EntityMetadata, FileRecord, GlobRule, Language},
+    find::SymbolDefinition,
+};
+
+use super::{SymbolStorage, rust_modules::RustModules};
+use crate::{
+    query::path_filter::resolve_glob_filter,
+    store::ReadView,
+    types::{StorageSearchFilter, StoredEntity},
+};
+
+pub use zg_code::find::{
     compare_symbols, describe_symbol, dotted_symbol, lexical_scope, split_symbol,
 };
 
-pub(crate) fn select_exact<T>(
+/// Try a bare name, then its dotted `scope.name` qualification.
+///
+/// # Errors
+/// Returns the selection closure's error.
+pub fn select_exact<T>(
     symbol: &str,
     mut select: impl FnMut(&str, Option<&str>) -> EngineResult<Vec<T>>,
 ) -> EngineResult<(String, Option<String>, Vec<T>)> {
@@ -36,9 +42,13 @@ pub(crate) fn select_exact<T>(
     Ok((name, scope, matches))
 }
 
-pub(crate) fn symbol_filter(
+/// Build the storage search filter for a query's glob rules.
+///
+/// # Errors
+/// Returns an invalid-argument error for invalid globs or a storage read failure.
+pub fn symbol_filter(
     storage: &impl SymbolStorage,
-    globs: &[crate::domain::GlobRule],
+    globs: &[GlobRule],
 ) -> EngineResult<StorageSearchFilter> {
     resolve_glob_filter(
         std::path::Path::new(""),
@@ -49,7 +59,11 @@ pub(crate) fn symbol_filter(
     )
 }
 
-pub(crate) fn visit_symbols(
+/// Visit matching definitions in batches, stopping on `ControlFlow::Break`.
+///
+/// # Errors
+/// Returns an invalid-argument error for an empty name, storage failures, or cancellation.
+pub fn visit_symbols(
     storage: &ReadView<'_>,
     name: &str,
     scope: Option<&str>,
@@ -106,7 +120,11 @@ pub(crate) fn visit_symbols(
     Ok(())
 }
 
-pub(crate) fn load_symbols(
+/// Hydrate selected entities while re-checking their file records.
+///
+/// # Errors
+/// Returns a storage read failure; deselected entities are skipped.
+pub fn load_symbols(
     storage: &ReadView<'_>,
     selected: Vec<(EntityId, FileRecord)>,
 ) -> EngineResult<Vec<StoredEntity>> {
@@ -122,7 +140,9 @@ pub(crate) fn load_symbols(
         .collect())
 }
 
-pub(crate) fn describe(stored: &StoredEntity) -> Option<SymbolDefinition> {
+/// Describe a stored entity's symbol and source location, when it is code.
+#[must_use]
+pub fn describe(stored: &StoredEntity) -> Option<SymbolDefinition> {
     let Some(EntityMetadata::Code(metadata)) = stored.entity.metadata() else {
         return None;
     };

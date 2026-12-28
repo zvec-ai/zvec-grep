@@ -2,11 +2,10 @@
 
 use ripgrep::ignore;
 
-mod matcher;
 mod policy;
 
-pub(crate) use matcher::GlobMatcher;
 pub(crate) use policy::ScanPolicy;
+pub(crate) use zg_store::query::glob::GlobMatcher;
 
 #[cfg(test)]
 mod tests;

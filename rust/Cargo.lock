@@ -7085,6 +7085,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "jsonc-parser",
+ "ripgrep",
  "roxmltree",
  "rustix",
  "serde",

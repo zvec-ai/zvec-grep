@@ -1,45 +1,21 @@
 //! Admit symbol queries to an existing index and manage the read session.
 use crate::{
     EngineError, EngineResult,
-    domain::{FileId, IndexDescriptor},
+    domain::IndexDescriptor,
     pipelines::{
         indexing::service::WorkspaceIndexService,
         read_access::{ReadSource, acquire_read_source},
     },
     storage::{
-        IndexStore, ReadView,
+        IndexStore,
         read_session::{ReadSessionCache, ReadSessionLease},
     },
     utils::{directory_exists, resolve_directory},
     workspace::{find_nearest_workspace, lock::lock_wait, manifest::read_workspace_manifest},
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
-
-/// The pipeline chooses which reads must share a snapshot; each call releases the lock.
-pub(crate) trait SymbolStorage {
-    fn list_file_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>>;
-    fn has_non_unicode_file_names(&self) -> EngineResult<bool>;
-    fn read_snapshot<T>(
-        &self,
-        operation: impl FnOnce(&ReadView<'_>) -> EngineResult<T>,
-    ) -> EngineResult<T>;
-}
-
-impl SymbolStorage for IndexStore {
-    fn list_file_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>> {
-        self.list_file_paths()
-    }
-    fn has_non_unicode_file_names(&self) -> EngineResult<bool> {
-        self.has_non_unicode_file_names()
-    }
-    fn read_snapshot<T>(
-        &self,
-        operation: impl FnOnce(&ReadView<'_>) -> EngineResult<T>,
-    ) -> EngineResult<T> {
-        self.read_snapshot(operation)
-    }
-}
+pub(crate) use zg_store::query::symbols::SymbolStorage;
 
 pub(crate) struct SymbolRead<'a> {
     pub(crate) operation: &'static str,
