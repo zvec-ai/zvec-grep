@@ -367,7 +367,14 @@ async fn execute_command(
         DaemonCommand::Callees(request) => {
             execute_relationships(&state, Direction::Out, request, DaemonReply::Callees).await
         }
-        DaemonCommand::Index(request) => execute_index(&state, request).await,
+        DaemonCommand::Index(mut request) => {
+            // HTTP bodies cannot carry in-process cancellation tokens. Tie this
+            // wait to request disposal and daemon shutdown, as streaming index does.
+            let signal = state.shutdown.child_token();
+            let _guard = signal.clone().drop_guard();
+            request.signal = Some(signal);
+            execute_index(&state, request).await
+        }
         DaemonCommand::DropIndex(request) => engine_execution(
             state
                 .runtimes
