@@ -241,16 +241,16 @@ export function run(command, args, options = {}) {
   return result.stdout;
 }
 
-export function cargoPackageVersion() {
+export function cargoPackageVersion(packageName = cargoCliPackage) {
   const stdout = run(
     "cargo",
     ["metadata", "--locked", "--no-deps", "--format-version", "1"],
     { capture: true },
   );
   const metadata = JSON.parse(stdout);
-  const zgPackage = metadata.packages.find((entry) => entry.name === cargoCliPackage);
+  const zgPackage = metadata.packages.find((entry) => entry.name === packageName);
   if (!zgPackage) {
-    throw new Error(`cargo metadata did not contain the ${cargoCliPackage} package`);
+    throw new Error(`cargo metadata did not contain the ${packageName} package`);
   }
   return zgPackage.version;
 }
@@ -263,6 +263,29 @@ export function npmEnvironment(cacheDir) {
     // Packaging and release verification must not edit the developer's integrations.
     ZG_INSTALL_SKIP_AGENT_UPGRADE: "1",
   };
+}
+
+export async function packDirectory(packageDirectory, tarballRoot, cacheRoot) {
+  await copyFile(join(workspaceDir, "..", "LICENSE"), join(packageDirectory, "LICENSE"));
+  await mkdir(tarballRoot, { recursive: true });
+  const stdout = run(
+    "npm",
+    ["pack", "--json", "--pack-destination", tarballRoot],
+    {
+      capture: true,
+      cwd: packageDirectory,
+      env: npmEnvironment(cacheRoot),
+    },
+  );
+  const result = JSON.parse(stdout);
+  if (!result[0]?.filename) {
+    throw new Error(
+      `npm pack did not report a tarball for ${packageDirectory}`,
+    );
+  }
+  const tarball = join(tarballRoot, result[0].filename);
+  await verifyTarballSize(tarball);
+  return tarball;
 }
 
 export async function hashFile(path, algorithm = "sha256", encoding = "hex") {

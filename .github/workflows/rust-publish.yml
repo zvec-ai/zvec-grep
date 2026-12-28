@@ -114,6 +114,10 @@ jobs:
           version="$(node --input-type=module -e 'import { cargoPackageVersion } from "./scripts/npm-package-core.mjs"; console.log(cargoPackageVersion())')"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if [[ "$PUBLISH" == "true" ]]; then
+            if [[ "$RELEASE_REF" == refs/tags/lite-v* ]]; then
+              echo "::error::Use the Lite publishing workflow for Lite tags"
+              exit 1
+            fi
             if [[ "$RELEASE_REF" != "refs/heads/main" && "$RELEASE_REF" != refs/tags/* ]]; then
               echo "::error::npm publishing must run from main or a tag"
               exit 1
@@ -356,18 +360,21 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         working-directory: ${{ github.workspace }}
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
         run: |
+          source rust/scripts/linux-release-images.sh "$RELEASE_TARGET"
           mkdir -p cpu-logs "${RUNNER_TEMP}/zvec-grep-model-cache"
           node_root="$(node -p 'require("node:path").dirname(require("node:path").dirname(process.execPath))')"
           # Only Node and the downloaded artifacts are mounted; no CUDA image or GPU access.
-          docker run --rm --platform ${{ matrix.target == 'linux-arm64-gnu' && 'linux/arm64' || 'linux/amd64' }} \
+          docker run --rm --platform "$CONTAINER_PLATFORM" \
             --volume "${GITHUB_WORKSPACE}:/work" \
             --volume "${node_root}:/opt/node:ro" \
             --volume "${RUNNER_TEMP}/zvec-grep-model-cache:/model-cache" \
             --workdir /work/rust \
-            --env RELEASE_TARGET=${{ matrix.target }} \
+            --env RELEASE_TARGET \
             --env PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            almalinux:8.10@sha256:2d0f2eb2a83cc09dbc2eb92fade4dbe8f709628149e81aa00aec70630406603b bash -euo pipefail -c '
+            "$RUNTIME_IMAGE" bash -euo pipefail -c '
               dnf install --assumeyes --setopt=install_weak_deps=False python3.12 ca-certificates libstdc++ >/dev/null
               ln -s /usr/bin/python3.12 /usr/local/bin/python3
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.28"
