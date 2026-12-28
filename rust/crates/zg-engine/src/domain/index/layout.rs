@@ -57,6 +57,10 @@ impl<'a> IndexLayout<'a> {
         self.root.join(kind.as_str())
     }
 
+    pub(crate) fn symbols_dir(self) -> PathBuf {
+        self.root.join("symbols")
+    }
+
     /// Every native zvec collection that must exist and participate in WAL recovery.
     pub(crate) fn collection_dirs(self, indexes: &[ContentIndex]) -> impl Iterator<Item = PathBuf> {
         [
@@ -70,5 +74,6 @@ impl<'a> IndexLayout<'a> {
                 .iter()
                 .map(move |index| self.content_dir(index.kind)),
         )
+        .chain(indexes.is_empty().then(|| self.symbols_dir()))
     }
 }

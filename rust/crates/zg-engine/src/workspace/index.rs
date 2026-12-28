@@ -902,7 +902,10 @@ mod tests {
 
     fn with_api_key(workspace: &Workspace, api_key: &str) -> Workspace {
         let index = workspace.index().descriptor().expect("index");
-        let reference = index.default_embedding_model().model().reference();
+        let model = index
+            .default_embedding_model()
+            .expect("embedding descriptor");
+        let reference = model.model().reference();
         let mut config = index
             .embedding_config(&reference)
             .expect("model config")
@@ -915,7 +918,7 @@ mod tests {
             index.fts(),
             std::collections::BTreeMap::from([(reference, config)]),
             index.embedding_routes().clone(),
-            index.default_embedding_model().clone(),
+            model.clone(),
             index.graph(),
             index.image_indexing(),
         )

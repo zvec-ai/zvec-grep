@@ -24,14 +24,17 @@ pub(crate) enum WorkspaceIndexStorageOptions {
         indexes: Vec<ContentIndex>,
         fts: crate::domain::FtsConfig,
     },
+    WriteGraph {
+        storage_path: PathBuf,
+    },
 }
 
 impl WorkspaceIndexStorageOptions {
     pub(crate) fn storage_path(&self) -> &Path {
         match self {
-            Self::ReadOnly { storage_path, .. } | Self::ReadWrite { storage_path, .. } => {
-                storage_path
-            }
+            Self::ReadOnly { storage_path, .. }
+            | Self::ReadWrite { storage_path, .. }
+            | Self::WriteGraph { storage_path } => storage_path,
         }
     }
 
@@ -40,6 +43,7 @@ impl WorkspaceIndexStorageOptions {
             Self::ReadOnly { graph_enabled, .. } | Self::ReadWrite { graph_enabled, .. } => {
                 *graph_enabled
             }
+            Self::WriteGraph { .. } => true,
         }
     }
 

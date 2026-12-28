@@ -141,8 +141,22 @@ impl ZvecGrep {
         &self,
         options: IndexOptions,
     ) -> EngineResult<api::index::embedding::EmbeddingSelection> {
+        self.resolve_index_build_embedding(options)
+            .await?
+            .ok_or_else(|| {
+                EngineError::unsupported("vector search is not enabled for this workspace index")
+                    .report_here()
+            })
+    }
+
+    /// Resolves a model for building or refreshing an index that uses embeddings.
+    /// Graph-only builds return `None` without loading models or scanning files.
+    pub async fn resolve_index_build_embedding(
+        &self,
+        options: IndexOptions,
+    ) -> EngineResult<Option<api::index::embedding::EmbeddingSelection>> {
         self.service
-            .resolve_index_embedding(options)
+            .resolve_index_build_embedding(options)
             .await
             .map_err(|error| error.report_here())
     }

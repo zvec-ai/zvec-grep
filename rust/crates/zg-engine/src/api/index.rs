@@ -4,6 +4,13 @@ pub use crate::domain::{FtsConfig, FtsConfigUpdate};
 pub use options::IndexOptions;
 pub use result::IndexResult;
 
+/// Explicit selection of the indexes to build for a workspace.
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexTypes {
+    Graph,
+}
+
 /// Read-only model choices for interactive index creation.
 pub mod setup;
 
@@ -20,6 +27,7 @@ pub mod options {
     use serde::{Deserialize, Serialize};
     use tokio_util::sync::CancellationToken;
 
+    use super::IndexTypes;
     use super::progress::IndexProgressReporter;
     #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -35,6 +43,9 @@ pub mod options {
         pub expected_index_dir: Option<PathBuf>,
         /// Build from empty storage and replace the active index only after success.
         pub rebuild: bool,
+        /// Selects the indexes to build. Omitted requests keep the saved selection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub index_types: Option<IndexTypes>,
         /// Explicit workspace analysis overrides. Changes require a rebuild.
         #[serde(
             default,
@@ -140,6 +151,19 @@ pub mod options {
         /// serialized across the daemon protocol.
         #[serde(skip)]
         pub signal: Option<CancellationToken>,
+    }
+
+    impl IndexOptions {
+        pub(crate) fn effective_index_types(
+            &self,
+            saved: Option<IndexTypes>,
+        ) -> Option<IndexTypes> {
+            if self.graph_indexing.is_some() {
+                self.index_types
+            } else {
+                self.index_types.or(saved)
+            }
+        }
     }
 
     // Omission uses the field default. A present value must be an update object.

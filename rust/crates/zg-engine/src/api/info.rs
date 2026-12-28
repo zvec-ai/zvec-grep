@@ -190,6 +190,8 @@ pub mod result {
         pub root: PathBuf,
         pub scan: ScanRules,
         pub policy: WorkspaceIndexPolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub index_types: Option<crate::api::index::IndexTypes>,
         /// The workspace's text embedding model.
         pub embedding: Option<WorkspaceIndexEmbedding>,
         /// The saved image indexing policy, independent of the active embedding model.
@@ -283,28 +285,24 @@ impl From<&crate::domain::IndexState> for result::WorkspaceIndexPolicy {
 
 impl result::WorkspaceIndexInfo {
     pub(crate) fn from_workspace(workspace: &crate::domain::Workspace) -> Self {
+        let descriptor = workspace.index().descriptor();
         Self {
             path: workspace.layout().storage_dir().to_path_buf(),
             root: workspace.source_root().to_path_buf(),
             scan: workspace.scan().clone(),
             policy: workspace.index().into(),
-            embedding: workspace
-                .index()
-                .descriptor()
-                .map(|index| index.text_embedding_model().into()),
-            image_indexing: workspace
-                .index()
-                .descriptor()
+            index_types: descriptor.and_then(crate::domain::IndexDescriptor::index_types),
+            embedding: descriptor
+                .and_then(crate::domain::IndexDescriptor::text_embedding_model)
+                .map(Into::into),
+            image_indexing: descriptor
                 .map(crate::domain::IndexDescriptor::image_indexing)
                 .unwrap_or_default(),
-            image_embedding: workspace
-                .index()
-                .descriptor()
+            image_embedding: descriptor
                 .and_then(|index| index.embedding_model_for(crate::domain::ContentKind::Image))
                 .map(Into::into),
-            fts: workspace
-                .index()
-                .descriptor()
+            fts: descriptor
+                .filter(|index| index.fts_enabled())
                 .map(|index| (&index.fts()).into()),
             index_version: Some(workspace.index_version()),
             created_epoch_ms: workspace.created_epoch_ms(),

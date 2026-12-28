@@ -171,6 +171,10 @@ impl ReadView<'_> {
             .map_err(graph_error)?
     }
 
+    pub(crate) fn fts_enabled(&self) -> bool {
+        self.state.fragments.fts_enabled()
+    }
+
     pub(crate) fn search_fts(
         &self,
         query: &str,

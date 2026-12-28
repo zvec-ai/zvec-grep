@@ -161,6 +161,99 @@ fn success(output: Output) -> Output {
 }
 
 #[test]
+fn graph_only_index_in_direct_mode() {
+    check_graph_only_index("direct");
+}
+
+#[test]
+fn graph_only_index_in_server_mode() {
+    check_graph_only_index("server");
+}
+
+fn check_graph_only_index(mode: &str) {
+    let mut fixture = Fixture::new();
+    let caller = fixture.root.path().join("Caller.java");
+    fs::write(
+        &caller,
+        "class Caller {\n  void run() {\n    Target.harvest();\n  }\n}\n",
+    )
+    .expect("caller");
+    fs::write(
+        fixture.root.path().join("Target.java"),
+        "class Target {\n  static void harvest() {}\n}\n",
+    )
+    .expect("target");
+    fs::write(
+        fixture.root.path().join("notes.md"),
+        "# Unrelated document\n",
+    )
+    .expect("non-code file");
+    if mode == "server" {
+        fixture.start_server();
+    }
+    success(
+        fixture
+            .command(&["--index", "--index-types", "graph", "--mode", mode])
+            .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
+            .output()
+            .expect("build graph"),
+    );
+    let index = fixture.root.path().join(".zvec-grep/index");
+    let schema: serde_json::Value =
+        serde_json::from_slice(&fs::read(index.join("schema.json")).expect("schema"))
+            .expect("schema JSON");
+    assert_eq!(schema["indexes"], json!([]));
+    assert!(index.join("symbols").is_dir());
+    assert!(!index.join("text").exists() && !index.join("image").exists());
+    let status = fixture.status_after_index(mode);
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.lines().any(|line| line
+            .trim_start()
+            .strip_prefix("Index types")
+            .is_some_and(|value| value.trim() == "graph")),
+        "{status}"
+    );
+    for (flag, symbol, target) in [
+        ("--callers", "harvest", "Caller::run"),
+        ("--callees", "run", "Target::harvest"),
+    ] {
+        let result = fixture.success(&[flag, symbol, "--mode", mode]);
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            stdout.contains(target) && stdout.contains("call at Caller.java:3:"),
+            "{stdout}"
+        );
+    }
+    for (flag, message) in [
+        ("--fts", "FTS"),
+        ("--vector", "vector search"),
+        ("--hybrid", "FTS"),
+    ] {
+        let result = fixture
+            .command(&[flag, "harvest", "--refresh", "wait", "--mode", mode])
+            .output()
+            .expect("query");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Error[ZG.ENGINE.UNSUPPORTED]: {message} is not enabled for this workspace index"
+            )),
+            "{stderr}"
+        );
+    }
+    fs::write(&caller, "class Caller {\n  void run() {}\n}\n").expect("remove call site");
+    fixture.success(&["--index", "--mode", mode]);
+    let result = fixture.success(&["--callers", "harvest", "--mode", mode]);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.contains("Target::harvest") && !stdout.contains("Caller::run"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn status_groups_text_settings_and_respects_explicit_color_policy() {
     let fixture = Fixture::new();
     let root = fs::canonicalize(fixture.root.path()).expect("canonical workspace");

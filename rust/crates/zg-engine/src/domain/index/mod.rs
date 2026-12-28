@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, EngineResult};
+use crate::{EngineError, EngineResult, api::index::IndexTypes};
 
 use super::{
     ContentKind,
@@ -111,9 +111,12 @@ pub(crate) struct IndexDescriptor {
     fts: FtsConfig,
     embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
     embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
-    default_embedding_model: EmbeddingModelInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_embedding_model: Option<EmbeddingModelInfo>,
     graph: bool,
     image_indexing: ImageIndexing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index_types: Option<IndexTypes>,
 }
 
 impl IndexDescriptor {
@@ -130,12 +133,33 @@ impl IndexDescriptor {
             fts,
             embedding_configs,
             embedding_routes,
-            default_embedding_model,
+            default_embedding_model: Some(default_embedding_model),
             graph,
             image_indexing,
+            index_types: None,
         };
         descriptor.validate_embedding_config()?;
         Ok(descriptor)
+    }
+
+    pub(crate) fn graph_only() -> Self {
+        Self {
+            fts: FtsConfig::default(),
+            embedding_configs: BTreeMap::new(),
+            embedding_routes: BTreeMap::new(),
+            default_embedding_model: None,
+            graph: true,
+            image_indexing: ImageIndexing::Disabled,
+            index_types: Some(IndexTypes::Graph),
+        }
+    }
+
+    pub(crate) fn index_types(&self) -> Option<IndexTypes> {
+        self.index_types
+    }
+
+    pub(crate) fn fts_enabled(&self) -> bool {
+        self.index_types != Some(IndexTypes::Graph)
     }
 
     pub(crate) fn fts(&self) -> FtsConfig {
@@ -157,18 +181,18 @@ impl IndexDescriptor {
         self.embedding_configs.get(model_ref)
     }
 
-    pub(crate) fn default_embedding_model(&self) -> &EmbeddingModelInfo {
-        &self.default_embedding_model
+    pub(crate) fn default_embedding_model(&self) -> Option<&EmbeddingModelInfo> {
+        self.default_embedding_model.as_ref()
     }
 
     pub(crate) fn embedding_routes(&self) -> &BTreeMap<ContentKind, EmbeddingModelInfo> {
         &self.embedding_routes
     }
 
-    pub(crate) fn text_embedding_model(&self) -> &EmbeddingModelInfo {
+    pub(crate) fn text_embedding_model(&self) -> Option<&EmbeddingModelInfo> {
         self.embedding_routes
             .get(&ContentKind::Text)
-            .unwrap_or(&self.default_embedding_model)
+            .or(self.default_embedding_model())
     }
 
     pub(crate) fn image_indexing(&self) -> ImageIndexing {
@@ -182,13 +206,16 @@ impl IndexDescriptor {
             ContentKind::Image => self
                 .embedding_routes
                 .get(&kind)
-                .unwrap_or(&self.default_embedding_model),
-        };
+                .or(self.default_embedding_model()),
+        }?;
         model.model().supports_content(kind).then_some(model)
     }
 
     pub(crate) fn content_indexes(&self) -> Vec<ContentIndex> {
-        let mut indexes = vec![ContentIndex::text(self.text_embedding_model().clone())];
+        let Some(text) = self.text_embedding_model() else {
+            return Vec::new();
+        };
+        let mut indexes = vec![ContentIndex::text(text.clone())];
         if let Some(embedding) = self.embedding_model_for(ContentKind::Image) {
             indexes.push(ContentIndex {
                 kind: CollectionKind::Image,
@@ -200,7 +227,9 @@ impl IndexDescriptor {
 
     pub(crate) fn embeddings(&self) -> Vec<&EmbeddingModelInfo> {
         let mut models = BTreeMap::new();
-        for embedding in std::iter::once(self.text_embedding_model())
+        for embedding in self
+            .text_embedding_model()
+            .into_iter()
             .chain(self.embedding_model_for(ContentKind::Image))
         {
             models
@@ -220,6 +249,11 @@ impl IndexDescriptor {
     }
 
     pub(crate) fn ensure_index_compatible(&self, requested: &Self) -> EngineResult<()> {
+        if self.index_types != requested.index_types {
+            return Err(EngineError::invalid_argument(
+                "changing index types requires `zg --index --rebuild`",
+            ));
+        }
         self.fts.ensure_index_compatible(&requested.fts)?;
         self.ensure_embeddings_compatible(requested)?;
         if self.graph != requested.graph {
@@ -244,18 +278,33 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             embedding_configs: BTreeMap<String, ModelConfig<EncryptedApiKey>>,
             #[serde(default, deserialize_with = "deserialize_embedding_map")]
             embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
-            default_embedding_model: EmbeddingModelInfo,
+            default_embedding_model: Option<EmbeddingModelInfo>,
             graph: bool,
             #[serde(default)]
             image_indexing: ImageIndexing,
+            index_types: Option<IndexTypes>,
         }
 
         let fields = Fields::deserialize(deserializer)?;
+        if fields.index_types == Some(IndexTypes::Graph) {
+            if fields.graph
+                && fields.default_embedding_model.is_none()
+                && fields.embedding_configs.is_empty()
+                && fields.embedding_routes.is_empty()
+            {
+                return Ok(Self::graph_only());
+            }
+            return Err(serde::de::Error::custom(
+                "invalid graph-only index descriptor",
+            ));
+        }
         Self::new(
             fields.fts,
             fields.embedding_configs,
             fields.embedding_routes,
-            fields.default_embedding_model,
+            fields
+                .default_embedding_model
+                .ok_or_else(|| serde::de::Error::missing_field("defaultEmbeddingModel"))?,
             fields.graph,
             fields.image_indexing,
         )
@@ -304,17 +353,21 @@ mod tests {
     #[test]
     fn collections_inherit_capabilities_and_compare_effective_models() {
         let mut index = descriptor([]);
-        index.default_embedding_model = embedding("vision", [Text, Code, Image]);
+        index.default_embedding_model = Some(embedding("vision", [Text, Code, Image]));
         assert_eq!(index.content_indexes().len(), 2);
         assert_eq!(index.embeddings().len(), 1);
         let mut pinned = index.clone();
         for kind in [Text, Image] {
-            pinned
-                .embedding_routes
-                .insert(kind, index.default_embedding_model.clone());
+            pinned.embedding_routes.insert(
+                kind,
+                index
+                    .default_embedding_model()
+                    .expect("default model")
+                    .clone(),
+            );
         }
         pinned.validate_embedding_config().expect("valid overrides");
-        pinned.default_embedding_model = embedding("unused", [Text, Code]);
+        pinned.default_embedding_model = Some(embedding("unused", [Text, Code]));
         index
             .ensure_index_compatible(&pinned)
             .expect("unchanged models");
@@ -331,9 +384,13 @@ mod tests {
             index.embedding_model_for(Text)
         );
         assert!(index.ensure_index_compatible(&pinned).is_err());
-        index
-            .embedding_routes
-            .insert(Code, index.default_embedding_model.clone());
+        index.embedding_routes.insert(
+            Code,
+            index
+                .default_embedding_model()
+                .expect("default model")
+                .clone(),
+        );
         assert!(index.validate_embedding_config().is_err());
     }
 
@@ -377,7 +434,7 @@ mod tests {
     fn changed_embedding_route_names_the_kind_and_models() {
         let saved = descriptor([]);
         let mut requested = descriptor([]);
-        requested.default_embedding_model = embedding("other", [Text, Code]);
+        requested.default_embedding_model = Some(embedding("other", [Text, Code]));
         let error = saved
             .ensure_index_compatible(&requested)
             .expect_err("changed route");
@@ -419,7 +476,7 @@ mod tests {
     fn serialized_descriptor_field_order() {
         let index = descriptor([]);
         let fts = to_string(&index.fts).expect("FTS JSON");
-        let model = to_string(index.default_embedding_model()).expect("model JSON");
+        let model = to_string(&index.default_embedding_model()).expect("model JSON");
         let expected = format!(
             r#"{{"fts":{fts},"embeddingConfigs":{{}},"embeddingRoutes":{{}},"defaultEmbeddingModel":{model},"graph":false,"imageIndexing":"auto"}}"#
         );
@@ -452,7 +509,7 @@ mod tests {
     fn duplicate_embedding_map_keys_are_rejected() {
         let index = descriptor([]);
         let json = to_string(&index).expect("descriptor JSON");
-        let model = to_string(index.default_embedding_model()).expect("model JSON");
+        let model = to_string(&index.default_embedding_model()).expect("model JSON");
         for invalid in [
             json.replace(
                 r#""embeddingRoutes":{}"#,

@@ -443,6 +443,7 @@ mod tests {
                 root: "/workspace".into(),
                 scan: ScanRules::default(),
                 policy: WorkspaceIndexPolicy::Enabled,
+                index_types: None,
                 embedding: None,
                 fts: Some(zg_engine::api::info::result::WorkspaceIndexFts {
                     extra_params: serde_json::Map::new(),

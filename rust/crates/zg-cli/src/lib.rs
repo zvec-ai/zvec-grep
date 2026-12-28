@@ -667,6 +667,9 @@ pub struct IndexArgs {
         value_parser = parse_image_indexing
     )]
     pub image: Option<ImageIndexing>,
+    /// Build a graph with symbol lookup, without full-text or vector search.
+    #[arg(long, conflicts_with = "graph", value_parser = parse_index_types)]
+    pub index_types: Option<zg_engine::api::index::IndexTypes>,
     pub root: Option<PathBuf>,
     /// Save the full workspace storage directory; later commands only need root.
     #[arg(long, value_name = "DIR")]
@@ -1749,6 +1752,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             || args.index_dir.is_some()
             || args.graph.is_some()
             || args.image.is_some()
+            || args.index_types.is_some()
             || args.no_auto_code_filter
             || args.reset_paths
             || !args.embedding.is_empty()
@@ -1808,6 +1812,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
                 .as_deref()
                 .map(|path| resolve_from(current_dir, Some(path))),
             rebuild: args.rebuild,
+            index_types: args.index_types,
             graph_indexing: args.graph,
             image_indexing: args.image,
             fts: args.fts.into_update()?,
@@ -1827,6 +1832,13 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
         })),
         output,
     })
+}
+
+fn parse_index_types(value: &str) -> Result<zg_engine::api::index::IndexTypes, &'static str> {
+    match value {
+        "graph" => Ok(zg_engine::api::index::IndexTypes::Graph),
+        _ => Err("supported index types: graph"),
+    }
 }
 
 fn server_plan(args: ServerArgs) -> Result<ServerPlan, CliError> {

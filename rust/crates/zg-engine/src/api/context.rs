@@ -404,6 +404,21 @@ pub mod options {
             })
         }
 
+        /// Checks that the selected workspace index supports the requested search routes.
+        ///
+        /// # Errors
+        /// Returns an error for an invalid query or a route the index does not support.
+        pub fn ensure_index_types(
+            &self,
+            types: Option<crate::api::index::IndexTypes>,
+        ) -> crate::EngineResult<()> {
+            if types.is_none() {
+                return Ok(());
+            }
+            crate::pipelines::indexed_search::context::normalize_context_request(self)?
+                .ensure_index_types(types)
+        }
+
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {
             if self.query_image.is_some()
                 && (self.query.is_some()

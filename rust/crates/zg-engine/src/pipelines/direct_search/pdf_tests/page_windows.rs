@@ -106,7 +106,12 @@ async fn index_files(root: &Path, survey_pages: Vec<(u32, String)>) {
         .expect("manifest")
         .expect("workspace");
     let descriptor = workspace.index().descriptor().expect("descriptor");
-    let model = FixtureEmbedding(descriptor.default_embedding_model().clone());
+    let model = FixtureEmbedding(
+        descriptor
+            .default_embedding_model()
+            .expect("default model")
+            .clone(),
+    );
     let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
         storage_path: layout.index_dir().into(),
         graph_enabled: false,

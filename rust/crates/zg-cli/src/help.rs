@@ -270,6 +270,7 @@ Index options:
   --index-dir <DIR>                 Save the full workspace storage directory
   --rebuild                         Rebuild the existing index
   --graph[=true|false]               Enable or disable graph indexing; omitted keeps saved setting
+  --index-types graph               Build a call graph and symbol lookup without FTS or vectors
   --fts-lang <name>                  Expand an FTS language preset; explicit FTS fields override it
   --fts-tokenizer <name>             Native tokenizer name for this workspace
   --fts-filter <filters>             Ordered comma-separated native filters before auto detection
@@ -282,6 +283,8 @@ Index options:
 
 Graph indexing defaults to disabled for new indexes. Changing it on an existing
 index requires --rebuild, for example: zg --index --rebuild --graph.
+Graph-only indexes keep their type on refresh. Use --rebuild --graph=true or
+--rebuild --graph=false to restore FTS and vector search with or without a graph.
 
 Dropping an index runs immediately without a confirmation prompt.
 
