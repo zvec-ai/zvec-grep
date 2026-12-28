@@ -681,8 +681,13 @@ fn agents_from_tokens(
 }
 
 fn detect_agents() -> BTreeSet<Agent> {
-    let pi_home = resolve_pi_home().ok();
-    let omp_home = omp::home().ok();
+    let omp = omp::resolve_home().ok();
+    // A directory inherited from an inactive profile is not evidence of a separate installation.
+    let pi_home = match &omp {
+        Some(home) if home.ignored_inherited_dir => None,
+        _ => resolve_pi_home().ok(),
+    };
+    let omp_home = omp.map(|home| home.path);
     let shared = pi_home
         .as_deref()
         .zip(omp_home.as_deref())

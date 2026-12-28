@@ -16,7 +16,16 @@ use super::{
 const START: &str = "<!-- ZVEC_GREP_OMP_START -->";
 const END: &str = "<!-- ZVEC_GREP_OMP_END -->";
 
+pub(super) struct ResolvedHome {
+    pub path: PathBuf,
+    pub ignored_inherited_dir: bool,
+}
+
 pub(super) fn home() -> Result<PathBuf, InstallError> {
+    Ok(resolve_home()?.path)
+}
+
+pub(super) fn resolve_home() -> Result<ResolvedHome, InstallError> {
     let fallback = env::var("PI_PROFILE").unwrap_or_default();
     let profile = env::var("OMP_PROFILE").unwrap_or_else(|_| fallback.clone());
     let profile = profile.trim();
@@ -27,16 +36,22 @@ pub(super) fn home() -> Result<PathBuf, InstallError> {
     // The config directory is a name relative to the user's home, even with a leading slash.
     let root = home_dir().join(config.trim_start_matches(std::path::is_separator));
     if profile.is_empty() || profile == "default" {
-        if let Some(path) = pi_agent_dir_override()? {
-            // Resetting to the default profile ignores a parent profile's exported path.
-            let inherited = !matches!(fallback.trim(), "" | "default")
-                && path == root.join("profiles").join(fallback.trim()).join("agent");
-            if !inherited {
-                // The host resolves relative paths against cwd, including a literal tilde.
-                return Ok(absolute_path(path));
-            }
-        }
-        return Ok(root.join("agent"));
+        let fallback = fallback.trim();
+        let override_dir = pi_agent_dir_override()?;
+        // Resetting to the default profile ignores a parent profile's exported path.
+        let ignored_inherited_dir = !matches!(fallback, "" | "default")
+            && override_dir
+                .as_deref()
+                .is_some_and(|dir| dir == root.join("profiles").join(fallback).join("agent"));
+        // The host resolves relative paths against cwd, including a literal tilde.
+        let path = match override_dir {
+            Some(dir) if !ignored_inherited_dir => absolute_path(dir),
+            _ => root.join("agent"),
+        };
+        return Ok(ResolvedHome {
+            path,
+            ignored_inherited_dir,
+        });
     }
     let basename = profile.split('.').next().unwrap_or_default();
     let reserved = matches!(basename, "con" | "prn" | "aux" | "nul")
@@ -56,7 +71,10 @@ pub(super) fn home() -> Result<PathBuf, InstallError> {
             "Invalid Oh My Pi profile in OMP_PROFILE or PI_PROFILE".to_owned(),
         ));
     }
-    Ok(root.join("profiles").join(profile).join("agent"))
+    Ok(ResolvedHome {
+        path: root.join("profiles").join(profile).join("agent"),
+        ignored_inherited_dir: false,
+    })
 }
 
 pub(super) fn same_directory(pi: &Path, omp: &Path) -> bool {
