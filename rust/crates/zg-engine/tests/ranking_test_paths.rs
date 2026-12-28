@@ -10,15 +10,47 @@ use zg_engine::{
     ZvecGrep,
     api::context::{
         ContextOptions,
-        options::{ContextRoute, ContextRouteMode, QueryFilter},
+        options::{ContextRoute, ContextRouteMode, GlobRule, QueryFilter},
     },
 };
 
 type ObservedHit = (String, Option<f64>);
 
+struct SearchRequest {
+    queries: Vec<String>,
+    fuse: bool,
+    globs: Vec<GlobRule>,
+}
+
+impl SearchRequest {
+    fn fts(query: &str, globs: &[&str]) -> Self {
+        Self {
+            queries: vec![query.into()],
+            fuse: false,
+            globs: globs.iter().copied().map(Into::into).collect(),
+        }
+    }
+
+    fn fts_rules(query: &str, globs: Vec<GlobRule>) -> Self {
+        Self {
+            queries: vec![query.into()],
+            fuse: false,
+            globs,
+        }
+    }
+
+    fn fused_fts(queries: &[&str]) -> Self {
+        Self {
+            queries: queries.iter().copied().map(Into::into).collect(),
+            fuse: true,
+            globs: Vec::new(),
+        }
+    }
+}
+
 async fn query_indexed(
     files: &[(&str, &str)],
-    requests: &[(&str, &[&str])],
+    requests: &[SearchRequest],
 ) -> Result<Vec<Vec<ObservedHit>>, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -36,18 +68,23 @@ async fn query_indexed(
     assert_eq!(report.files_failed, 0);
 
     let mut output = Vec::with_capacity(requests.len());
-    for &(query, globs) in requests {
+    for request in requests {
         let result = engine
             .context(ContextOptions {
                 root: Some(root.to_owned()),
                 trace: true,
                 auto_update: false,
-                routes: vec![ContextRoute {
-                    mode: ContextRouteMode::Fts,
-                    query: query.into(),
-                }],
+                fuse: request.fuse,
+                routes: request
+                    .queries
+                    .iter()
+                    .map(|query| ContextRoute {
+                        mode: ContextRouteMode::Fts,
+                        query: query.clone(),
+                    })
+                    .collect(),
                 filter: QueryFilter {
-                    globs: globs.iter().copied().map(Into::into).collect(),
+                    globs: request.globs.clone(),
                     ..QueryFilter::default()
                 },
                 ..ContextOptions::default()
@@ -78,6 +115,7 @@ async fn query_indexed(
 #[tokio::test]
 async fn exact_symbol_in_test_directory_ranks_first() -> Result<(), Box<dyn std::error::Error>> {
     let target = "src/test/java/shop/RouterTest.java";
+    let diag = "src/main/java/shop/Diagnostics.java";
     let rows = query_indexed(
         &[
             (
@@ -85,15 +123,32 @@ async fn exact_symbol_in_test_directory_ranks_first() -> Result<(), Box<dyn std:
                 "package shop;\npublic class Router { public int route() { return 1; } }\n",
             ),
             (
+                diag,
+                "package shop;\npublic class Diagnostics { public int status() { return 200; } }\n",
+            ),
+            (
                 target,
                 "package shop;\npublic class RouterTest { public void check() { new Router().route(); } }\n",
             ),
         ],
-        &[("RouterTest", &[]), ("RouterTest.java", &[])],
+        &[
+            SearchRequest::fts("RouterTest", &[]),
+            SearchRequest::fts("RouterTest.java", &[]),
+            SearchRequest::fused_fts(&["RouterTest", "Diagnostics"]),
+        ],
     )
     .await?;
     assert_eq!(rows[0][0], (target.to_owned(), Some(1.0)));
     assert_eq!(rows[1][0], (target.to_owned(), Some(1.0)));
+    // Fusing with an unrelated production exact symbol keeps RouterTest waived.
+    let fused_paths: Vec<&str> = rows[2].iter().take(2).map(|(p, _)| p.as_str()).collect();
+    assert!(fused_paths.contains(&diag), "{:?}", rows[2]);
+    assert!(fused_paths.contains(&target), "{:?}", rows[2]);
+    let router_test = rows[2]
+        .iter()
+        .find(|(p, _)| p == target)
+        .expect("RouterTest hit");
+    assert_eq!(router_test.1, Some(1.0));
     Ok(())
 }
 
@@ -111,9 +166,9 @@ async fn explicit_test_directory_waives_penalty() -> Result<(), Box<dyn std::err
             ),
         ],
         &[
-            ("loginprobe in e2e/", &[]),
-            (r"loginprobe in e2e\", &[]),
-            ("loginprobe in e2e/login.ts", &[]),
+            SearchRequest::fts("loginprobe in e2e/", &[]),
+            SearchRequest::fts(r"loginprobe in e2e\", &[]),
+            SearchRequest::fts("loginprobe in e2e/login.ts", &[]),
         ],
     )
     .await?;
@@ -137,9 +192,9 @@ async fn path_with_line_number_preserves_test_waiver() -> Result<(), Box<dyn std
             ),
         ],
         &[
-            ("globprobe src/widget.spec.ts", &[]),
-            ("globprobe src/widget.spec.ts:2", &[]),
-            ("globprobe src/widget.spec.ts:2:15", &[]),
+            SearchRequest::fts("globprobe src/widget.spec.ts", &[]),
+            SearchRequest::fts("globprobe src/widget.spec.ts:2", &[]),
+            SearchRequest::fts("globprobe src/widget.spec.ts:2:15", &[]),
         ],
     )
     .await?;
@@ -164,9 +219,12 @@ async fn equivalent_test_globs_keep_same_ranking_and_factors()
             ),
         ],
         &[
-            ("globprobe", &["**/*.spec.js", "**/*.spec.ts"]),
-            ("globprobe", &["**/*.spec.{js,ts}"]),
-            ("globprobe", &["**/*.spec.[tj]s"]),
+            SearchRequest::fts("globprobe", &["**/*.spec.js", "**/*.spec.ts"]),
+            SearchRequest::fts("globprobe", &["**/*.spec.{js,ts}"]),
+            SearchRequest::fts("globprobe", &["**/*.spec.[tj]s"]),
+            SearchRequest::fts("globprobe", &["**/[a-z]*.spec.js", "**/[a-z]*.spec.ts"]),
+            SearchRequest::fts("globprobe", &["**/[a-z]*.spec.{js,ts}"]),
+            SearchRequest::fts("globprobe", &["**/[0-9a-z]*.spec.[tj]s"]),
         ],
     )
     .await?;
@@ -175,8 +233,41 @@ async fn equivalent_test_globs_keep_same_ranking_and_factors()
         rows[0][1],
         ("examples/sandbox.spec.ts".to_owned(), Some(0.75))
     );
+    for row in &rows[1..] {
+        assert_eq!(&rows[0], row);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn case_insensitive_test_globs_keep_same_ranking_and_factors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let iglob = |pattern: &str| {
+        vec![GlobRule {
+            pattern: pattern.into(),
+            case_insensitive: true,
+        }]
+    };
+    let rows = query_indexed(
+        &[
+            (
+                "src/WidgetTest.ts",
+                "export function lookupWidget() { return 'globprobe'; }\n",
+            ),
+            (
+                "examples/SandboxTest.ts",
+                "export function lookupExample() { return 'globprobe globprobe globprobe'; }\n",
+            ),
+        ],
+        &[
+            SearchRequest::fts_rules("globprobe", iglob("**/*Test.ts")),
+            SearchRequest::fts_rules("globprobe", iglob("**/*test.ts")),
+        ],
+    )
+    .await?;
+    assert_eq!(rows[0].len(), 2);
     assert_eq!(rows[0], rows[1]);
-    assert_eq!(rows[0], rows[2]);
+    assert!(rows[0].iter().all(|(_, factor)| *factor == Some(0.55)));
     Ok(())
 }
 
@@ -211,10 +302,10 @@ async fn storybook_framework_src_main_and_lua_spec_boundaries()
             ),
         ],
         &[
-            ("storyprobe", &[]),
-            ("sdkprobe", &[]),
-            ("statistic", &[]),
-            ("luaprobe", &[]),
+            SearchRequest::fts("storyprobe", &[]),
+            SearchRequest::fts("sdkprobe", &[]),
+            SearchRequest::fts("statistic", &[]),
+            SearchRequest::fts("luaprobe", &[]),
         ],
     )
     .await?;
@@ -232,5 +323,35 @@ async fn storybook_framework_src_main_and_lua_spec_boundaries()
         )
     );
     assert_eq!(rows[3][0], ("src/Widget.spec.lua".to_owned(), Some(0.55)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn storybook_test_files_remain_penalized() -> Result<(), Box<dyn std::error::Error>> {
+    let rows = query_indexed(
+        &[
+            (
+                "ui/Button.tsx",
+                "export function Button() { return 'storyprobe'; }\n",
+            ),
+            (
+                "ui/Button.stories.test.tsx",
+                "import * as stories from './Button.stories';\ntest('storyprobe storyprobe', () => { void stories; });\n",
+            ),
+            (
+                "ui/Button.stories.spec.tsx",
+                "import * as stories from './Button.stories';\nit('storyprobe storyprobe', () => { void stories; });\n",
+            ),
+        ],
+        &[SearchRequest::fts("storyprobe", &[])],
+    )
+    .await?;
+    assert_eq!(rows[0].len(), 3);
+    assert_eq!(rows[0][0], ("ui/Button.tsx".to_owned(), Some(1.0)));
+    assert!(
+        rows[0][1..].iter().all(|(_, factor)| *factor == Some(0.55)),
+        "{:?}",
+        rows[0]
+    );
     Ok(())
 }

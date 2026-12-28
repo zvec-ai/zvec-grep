@@ -1128,6 +1128,9 @@ fn language_scoped_test_filenames() {
         "src/widget.spec.ts",
         "src/widget.spec.internal.js",
         "src/Widget.spec.lua",
+        "ui/Button.stories.test.tsx",
+        "ui/Button.stories.spec.tsx",
+        "ui/Button.story.test.tsx",
         "src/widget-test.jsx",
         "src/widget-test.mjs",
         "src/widget-spec.cjs",
@@ -1340,6 +1343,8 @@ fn equivalent_test_globs_produce_consistent_overrides_and_ranking() {
         vec!["**/*.spec.{js,ts}".into()],
         vec!["**/*.spec.[tj]s".into()],
         vec!["**/*.{spec,test}.{js,ts}".into()],
+        vec!["**/[a-z]*.spec.{js,ts}".into()],
+        vec!["**/[0-9a-z]*.spec.[tj]s".into()],
     ] {
         let out = run(
             "globprobe",
@@ -1358,6 +1363,7 @@ fn equivalent_test_globs_produce_consistent_overrides_and_ranking() {
     let spec_roles = Roles::from_path("src/widget.spec.ts");
     for mixed in [
         vec!["**/*.spec.{ts,yaml}".into()],
+        vec!["**/[a-z]*.spec.{ts,yaml}".into()],
         vec!["**/*.spec.[!y]s".into()],
         vec!["{src,tests}/**".into()],
         vec!["**/*.spec.*".into()],
@@ -1372,6 +1378,74 @@ fn equivalent_test_globs_produce_consistent_overrides_and_ranking() {
             "{mixed:?}"
         );
     }
+}
+
+#[test]
+fn case_insensitive_globs_do_not_rely_on_camel_case_for_waivers() {
+    let factor = |item: &SearchHit| {
+        item.trace
+            .as_ref()
+            .expect("ranking trace")
+            .ranking
+            .as_ref()
+            .expect("code ranking trace")
+            .path_factor
+    };
+    let candidates = vec![
+        hit(
+            "widget",
+            1,
+            "src/WidgetTest.ts",
+            0.70,
+            2,
+            Some(code(SymbolType::Function, "lookupWidget", None)),
+        ),
+        hit(
+            "example",
+            2,
+            "examples/SandboxTest.ts",
+            0.80,
+            1,
+            Some(code(SymbolType::Function, "lookupExample", None)),
+        ),
+    ];
+    let iglob = |pattern: &str| QueryFilter {
+        globs: vec![crate::domain::GlobRule {
+            pattern: pattern.into(),
+            case_insensitive: true,
+        }],
+        ..QueryFilter::default()
+    };
+    let upper = run("globprobe", candidates.clone(), &iglob("**/*Test.ts"), 2);
+    let lower = run("globprobe", candidates.clone(), &iglob("**/*test.ts"), 2);
+    assert_eq!(upper[0].entity.id(), lower[0].entity.id());
+    assert_eq!(factor(&upper[0]), 0.55);
+    assert_eq!(factor(&upper[1]), 0.55);
+    assert_eq!(factor(&lower[0]), 0.55);
+    assert_eq!(factor(&lower[1]), 0.55);
+
+    // Case-insensitive globs using delimiter-based test rules still waive tests.
+    let spec_roles = Roles::from_path("src/widget.spec.ts");
+    assert_eq!(
+        spec_roles.factor(Roles::overrides(
+            &QueryFeatures::default(),
+            &iglob("**/*.SPEC.TS")
+        )),
+        1.0
+    );
+    // Case-sensitive `--glob '**/*Test.ts'` restricts strictly to `*Test.ts`.
+    let sensitive = run(
+        "globprobe",
+        candidates,
+        &QueryFilter {
+            globs: vec!["**/*Test.ts".into()],
+            ..QueryFilter::default()
+        },
+        2,
+    );
+    assert_eq!(sensitive[0].entity.id().as_str(), "widget");
+    assert_eq!(factor(&sensitive[0]), 1.0);
+    assert_eq!(factor(&sensitive[1]), 0.75);
 }
 
 #[test]
@@ -1450,6 +1524,71 @@ fn exact_symbol_lookup_waives_test_penalty_only_when_unambiguous() {
     );
     assert_eq!(duplicate[0].entity.id().as_str(), "prod");
     assert_eq!(factor(&duplicate[1]), 0.55);
+}
+
+#[test]
+fn fused_exact_symbol_lookup_checks_non_test_matches_per_query() {
+    let factor = |item: &SearchHit| {
+        item.trace
+            .as_ref()
+            .expect("ranking trace")
+            .ranking
+            .as_ref()
+            .expect("code ranking trace")
+            .path_factor
+    };
+    // In a fused multi-query search, an unrelated production exact hit must not
+    // cancel the waiver for a test symbol named by another route.
+    let fused = rank(
+        vec![
+            hit(
+                "diag",
+                1,
+                "src/main/java/shop/Diagnostics.java",
+                1.0,
+                1,
+                Some(code(SymbolType::Class, "Diagnostics", None)),
+            ),
+            hit(
+                "router",
+                2,
+                "src/main/java/shop/Router.java",
+                0.85,
+                2,
+                Some(code(SymbolType::Class, "Router", None)),
+            ),
+            hit(
+                "router_test",
+                3,
+                "src/test/java/shop/RouterTest.java",
+                0.70,
+                3,
+                Some(code(SymbolType::Class, "RouterTest", None)),
+            ),
+        ],
+        &[
+            ResolvedSearchRoute {
+                id: "fts0".into(),
+                mode: ContextRouteMode::Fts,
+                query: "RouterTest".into(),
+            },
+            ResolvedSearchRoute {
+                id: "fts1".into(),
+                mode: ContextRouteMode::Fts,
+                query: "Diagnostics".into(),
+            },
+        ],
+        &QueryFilter::default(),
+        1.0,
+        GroupSelection {
+            limit: 3,
+            retain_covered_hits: false,
+        },
+        None,
+    );
+    assert_eq!(fused[0].entity.id().as_str(), "diag");
+    assert_eq!(fused[1].entity.id().as_str(), "router_test");
+    assert_eq!(factor(&fused[1]), 1.0);
 }
 
 #[test]

@@ -5,7 +5,7 @@ mod support;
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
 };
 
 use super::{
@@ -231,26 +231,31 @@ fn score_code(
         .collect::<Vec<_>>();
     // A common dependency prior carries no information within this search scope.
     overrides.dependency |= roles.iter().all(|r| r.dependency);
-    let direct_symbols = hits
+    let direct_symbol_queries = hits
         .iter()
         .map(|hit| match hit.entity.metadata() {
-            Some(EntityMetadata::Code(code)) => query.directly_names_symbol(code),
-            _ => false,
+            Some(EntityMetadata::Code(code)) => query.directly_named_query_indices(code),
+            _ => Vec::new(),
         })
         .collect::<Vec<_>>();
-    let has_non_test_direct_symbol = roles
+    let non_test_direct_queries = roles
         .iter()
-        .zip(&direct_symbols)
-        .any(|(role, &direct)| direct && !role.tests);
+        .zip(&direct_symbol_queries)
+        .filter(|(role, _)| !role.tests)
+        .flat_map(|(_, matched)| matched.iter().copied())
+        .collect::<HashSet<_>>();
     let mut scored = hits
         .into_iter()
         .zip(roles)
-        .zip(direct_symbols)
-        .map(|((hit, roles), direct_symbol)| {
+        .zip(direct_symbol_queries)
+        .map(|((hit, roles), matched_queries)| {
             let mut candidate_overrides = overrides;
             // Waive the test-path penalty for an exact symbol lookup unless a
-            // non-test candidate also matches the full query directly.
-            if direct_symbol && !has_non_test_direct_symbol {
+            // non-test candidate also matches the same full query directly.
+            if matched_queries
+                .iter()
+                .any(|index| !non_test_direct_queries.contains(index))
+            {
                 candidate_overrides.tests = true;
             }
             let path = hit.file.relative_path().display().to_string();

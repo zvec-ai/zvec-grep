@@ -166,42 +166,50 @@ impl QueryFeatures {
         features
     }
 
-    /// Match an entire route against the symbol's declaration or call-site spelling.
-    pub(super) fn directly_names_symbol(&self, code: &CodeMetadata) -> bool {
+    /// Return indices of whole routes matching the symbol's declaration or call-site spelling.
+    pub(super) fn directly_named_query_indices(&self, code: &CodeMetadata) -> Vec<usize> {
         let Some(name) = code.symbol_name.as_deref().filter(|name| !name.is_empty()) else {
-            return false;
+            return Vec::new();
         };
-        let matches = |spelling: &str| {
-            self.whole_queries.iter().any(|query| {
-                query == spelling
-                    || (code.symbol_type == Some(SymbolType::Function)
-                        && query.strip_suffix("()") == Some(spelling))
-            })
-        };
+        let mut spellings = Vec::with_capacity(4);
         let name = name.replace('.', "::");
-        if matches(&name) {
-            return true;
-        }
+        spellings.push(name.clone());
         let qualified = if let Some(scope) = code.declaring_scope() {
             let scope = scope.replace('.', "::");
             if code.language == Some(Language::Rust) && scope.contains('<') {
                 let owner = rust_scope_without_arguments(&scope);
-                if !owner.is_empty() && matches(&format!("{owner}::{name}")) {
-                    return true;
+                if !owner.is_empty() {
+                    spellings.push(format!("{owner}::{name}"));
                 }
             }
             let qualified = format!("{scope}::{name}");
-            if matches(&qualified) {
-                return true;
-            }
+            spellings.push(qualified.clone());
             qualified
         } else {
             name
         };
-        code.package
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .is_some_and(|package| matches(&format!("{}::{qualified}", package.replace('.', "::"))))
+        if let Some(package) = code.package.as_deref().filter(|p| !p.is_empty()) {
+            spellings.push(format!("{}::{qualified}", package.replace('.', "::")));
+        }
+        self.whole_queries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, query)| {
+                spellings
+                    .iter()
+                    .any(|spelling| {
+                        query == spelling
+                            || (code.symbol_type == Some(SymbolType::Function)
+                                && query.strip_suffix("()") == Some(spelling))
+                    })
+                    .then_some(index)
+            })
+            .collect()
+    }
+
+    /// Match an entire route against the symbol's declaration or call-site spelling.
+    pub(super) fn directly_names_symbol(&self, code: &CodeMetadata) -> bool {
+        !self.directly_named_query_indices(code).is_empty()
     }
 
     #[cfg(test)]
