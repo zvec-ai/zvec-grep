@@ -8,7 +8,7 @@ use super::{Error, Result};
 // The edges table carries both the walk-time edges and the resolver's data plane
 // (ambiguity candidates, reference language and name tail); names, ownership and
 // paths stay canonical in zvec.
-pub(crate) const APPLICATION_ID: i64 = 0x5a47_5250;
+pub const APPLICATION_ID: i64 = 0x5a47_5250;
 
 const EDGE_COLUMNS: &[(&str, &str)] = &[
     ("id", "INTEGER"),
@@ -29,7 +29,7 @@ const EDGE_COLUMNS: &[(&str, &str)] = &[
     ("metadata", "TEXT"),
 ];
 
-pub(crate) fn validate(connection: &Connection) -> Result<()> {
+pub fn validate(connection: &Connection) -> Result<()> {
     let application_id: i64 =
         connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
     if application_id != APPLICATION_ID {
@@ -59,7 +59,7 @@ pub(crate) fn validate(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn initialize(connection: &mut Connection, allow_create: bool) -> Result<()> {
+pub fn initialize(connection: &mut Connection, allow_create: bool) -> Result<()> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let application_id: i64 = tx.query_row("PRAGMA application_id", [], |row| row.get(0))?;
     if application_id == 0 && allow_create {

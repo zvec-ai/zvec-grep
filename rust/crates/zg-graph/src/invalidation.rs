@@ -4,7 +4,7 @@ use rusqlite::{Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
 use super::{Result, SqliteGraphStorage};
-use crate::domain::{FileGraphResult, GraphEdgeKind};
+use zg_code::domain::{FileGraphResult, GraphEdgeKind};
 
 /// `zg_stale_names.kind` of one symbol name the pass wrote.
 const STALE_NAME: i64 = 0;
@@ -127,7 +127,7 @@ impl SqliteGraphStorage {
     /// Rejects SQLite failures. Consuming the record happens in the same
     /// transaction as the requeue, so a failed attempt keeps the evidence for
     /// the next pass instead of losing the retry intent.
-    pub(crate) fn requeue_stale_resolutions(&mut self) -> Result<usize> {
+    pub fn requeue_stale_resolutions(&mut self) -> Result<usize> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -209,14 +209,14 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn clear_stale_resolutions(&mut self) -> Result<()> {
+    pub fn clear_stale_resolutions(&mut self) -> Result<()> {
         self.connection.execute("DELETE FROM zg_stale_names", [])?;
         Ok(())
     }
 
     /// Probe the partial `edges_name_tail` index. A fresh build has only
     /// pending references and file-local edges, so there is nothing to requeue.
-    pub(crate) fn has_completed_references(&self) -> Result<bool> {
+    pub fn has_completed_references(&self) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM edges
              WHERE reference_name IS NOT NULL AND status IN ('resolved', 'failed'))",
@@ -231,7 +231,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn has_completed_sweep_with_files_digest(&self, files_digest: &str) -> Result<bool> {
+    pub fn has_completed_sweep_with_files_digest(&self, files_digest: &str) -> Result<bool> {
         let Some(raw) = self.resolver_state(SWEEP_COMPLETE_KEY)? else {
             return Ok(false);
         };
@@ -245,7 +245,7 @@ impl SqliteGraphStorage {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_completed_sweep(&self) -> Result<bool> {
+    pub fn has_completed_sweep(&self) -> Result<bool> {
         self.has_completed_sweep_with_files_digest("")
     }
 
@@ -256,7 +256,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn mark_sweep_complete_with_state(
+    pub fn mark_sweep_complete_with_state(
         &mut self,
         files_digest: &str,
         companion: Option<(&str, Option<&str>)>,
@@ -292,7 +292,7 @@ impl SqliteGraphStorage {
     /// # Errors
     /// Propagates SQLite errors.
     #[cfg(test)]
-    pub(crate) fn mark_sweep_complete(&mut self) -> Result<()> {
+    pub fn mark_sweep_complete(&mut self) -> Result<()> {
         self.mark_sweep_complete_with_state("", None)
     }
 
@@ -301,7 +301,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn clear_sweep_complete(&mut self) -> Result<()> {
+    pub fn clear_sweep_complete(&mut self) -> Result<()> {
         self.delete_resolver_state(SWEEP_COMPLETE_KEY)
     }
 
@@ -311,7 +311,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn update_language_layout_state(
+    pub fn update_language_layout_state(
         &mut self,
         language: &str,
         key: &str,
@@ -328,7 +328,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn requeue_languages_and_update_state(
+    pub fn requeue_languages_and_update_state(
         &mut self,
         languages: &[&str],
         key: &str,
@@ -364,11 +364,25 @@ impl SqliteGraphStorage {
         Ok(requeued)
     }
 
+    /// Persists one resolver-owned state value (such as the C# `.csproj`
+    /// project layout fingerprint) across incremental passes.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
+    pub fn set_resolver_state(&mut self, key: &str, value: &str) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Removes one resolver-owned state value.
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn delete_resolver_state(&mut self, key: &str) -> Result<()> {
+    pub fn delete_resolver_state(&mut self, key: &str) -> Result<()> {
         self.connection
             .execute("DELETE FROM zg_resolver_state WHERE key = ?1", [key])?;
         Ok(())
@@ -381,7 +395,7 @@ impl SqliteGraphStorage {
     /// # Errors
     /// Propagates SQLite errors.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn requeue_language_resolutions(&mut self, language: &str) -> Result<usize> {
+    pub fn requeue_language_resolutions(&mut self, language: &str) -> Result<usize> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -448,14 +462,14 @@ pub(super) fn replace_csharp_dependencies(
     for node in &graph.nodes {
         let Some(name) = &node.name else { continue };
         insert.execute(params![file_id, name, true])?;
-        if node.kind == crate::domain::SymbolType::Module {
+        if node.kind == zg_code::domain::SymbolType::Module {
             // `namespace N.Q` occupies both name segments; callers can depend
             // on either prefix without spelling the full declaration name.
             for segment in name.split('.').filter(|segment| !segment.is_empty()) {
                 insert.execute(params![file_id, segment, true])?;
             }
         }
-        if node.kind == crate::domain::SymbolType::Value {
+        if node.kind == zg_code::domain::SymbolType::Value {
             insert.execute(params![file_id, name, 2])?;
         }
     }
@@ -546,10 +560,10 @@ pub(super) fn replace_kotlin_dependencies(
         if let Some(name) = &node.name
             && matches!(
                 node.kind,
-                crate::domain::SymbolType::Value
-                    | crate::domain::SymbolType::Class
-                    | crate::domain::SymbolType::Enum
-                    | crate::domain::SymbolType::Interface
+                zg_code::domain::SymbolType::Value
+                    | zg_code::domain::SymbolType::Class
+                    | zg_code::domain::SymbolType::Enum
+                    | zg_code::domain::SymbolType::Interface
             )
         {
             insert.execute(params![file_id, name, true])?;

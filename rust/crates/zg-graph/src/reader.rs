@@ -8,9 +8,9 @@ use super::{
     DeclaredBinding, Direction, ImportReference, Result, SqliteGraphStorage, decode_enum,
     decode_metadata, nonempty,
 };
-use crate::domain::{FileEdge, GraphEdgeKind};
 use rusqlite::{OptionalExtension, Row, params_from_iter};
 use serde_json::Value;
+use zg_code::domain::{FileEdge, GraphEdgeKind};
 
 impl SqliteGraphStorage {
     /// Stream resolved one-hop edges from one SQL execution, without ordering them.
@@ -21,7 +21,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Rejects blank IDs, invalid stored data, and SQLite errors.
-    pub(crate) fn scan_neighborhood<T>(
+    pub fn scan_neighborhood<T>(
         &self,
         id: &str,
         direction: super::Direction,
@@ -58,8 +58,11 @@ impl SqliteGraphStorage {
         Ok(read(&mut rows))
     }
 
-    #[cfg(test)]
-    pub(crate) fn neighborhood(
+    /// Reads one symbol's full neighborhood, collecting every matching edge.
+    ///
+    /// # Errors
+    /// Returns SQLite failures and malformed edge rows.
+    pub fn neighborhood(
         &self,
         id: &str,
         direction: Direction,
@@ -75,7 +78,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn resolved_imports(&self) -> Result<Vec<(u32, String)>> {
+    pub fn resolved_imports(&self) -> Result<Vec<(u32, String)>> {
         let mut statement = self.connection.prepare(
             "SELECT file_id, target FROM edges
              WHERE kind = 'imports' AND status = 'resolved' AND target IS NOT NULL
@@ -96,7 +99,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors and invalid stored metadata.
-    pub(crate) fn import_references(&self, file_id: u32) -> Result<Vec<ImportReference>> {
+    pub fn import_references(&self, file_id: u32) -> Result<Vec<ImportReference>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT reference_name, metadata FROM edges
              WHERE file_id = ?1 AND kind = 'imports' ORDER BY id",
@@ -119,7 +122,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn declared_bindings(&self, owner_id: &str) -> Result<Vec<DeclaredBinding>> {
+    pub fn declared_bindings(&self, owner_id: &str) -> Result<Vec<DeclaredBinding>> {
         nonempty(owner_id)?;
         let mut statement = self.connection.prepare_cached(
             "SELECT reference_name, metadata, line, col FROM edges
@@ -165,7 +168,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn inheritance_bases(&self, entity_id: &str) -> Result<(Vec<String>, Vec<String>)> {
+    pub fn inheritance_bases(&self, entity_id: &str) -> Result<(Vec<String>, Vec<String>)> {
         nonempty(entity_id)?;
         let mut statement = self.connection.prepare_cached(
             "SELECT target, reference_name, status FROM edges
@@ -200,7 +203,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn containing_entity(&self, entity_id: &str) -> Result<Option<String>> {
+    pub fn containing_entity(&self, entity_id: &str) -> Result<Option<String>> {
         nonempty(entity_id)?;
         let mut statement = self.connection.prepare_cached(
             "SELECT source FROM edges
@@ -216,7 +219,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn resolver_state(&self, key: &str) -> Result<Option<String>> {
+    pub fn resolver_state(&self, key: &str) -> Result<Option<String>> {
         let mut statement = self
             .connection
             .prepare_cached("SELECT value FROM zg_resolver_state WHERE key = ?1")?;
@@ -245,10 +248,10 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors and invalid stored metadata.
-    pub(crate) fn preprocessor_directives(
+    pub fn preprocessor_directives(
         &self,
         file_id: u32,
-    ) -> Result<Vec<crate::domain::PreprocessorDirective>> {
+    ) -> Result<Vec<zg_code::domain::PreprocessorDirective>> {
         let mut statement = self
             .connection
             .prepare_cached("SELECT directives FROM zg_file_preprocessor WHERE file_id = ?1")?;
@@ -268,7 +271,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Propagates SQLite errors.
-    pub(crate) fn pending_call_names(&self, file_id: u32) -> Result<Vec<String>> {
+    pub fn pending_call_names(&self, file_id: u32) -> Result<Vec<String>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT DISTINCT name_tail FROM edges
              WHERE file_id = ?1 AND kind = 'calls' AND reference_name IS NOT NULL

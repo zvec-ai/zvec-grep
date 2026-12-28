@@ -16,11 +16,11 @@ mod writer;
 
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
-pub(crate) use types::*;
+pub use types::*;
 
 /// Errors at the graph persistence boundary.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Error {
+pub enum Error {
     #[error("SQLite graph operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("invalid graph metadata: {0}")]
@@ -38,11 +38,11 @@ pub(crate) enum Error {
 }
 
 /// Result of a graph storage operation.
-pub(crate) type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// Only creation can initialize a database or create its parent directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OpenMode {
+pub enum OpenMode {
     Create,
     ReadOnly,
     ReadWrite,
@@ -51,12 +51,16 @@ pub(crate) enum OpenMode {
 /// Owns one connection. Writes require exclusive Rust access; readers and writers
 /// in separate connections use SQLite transactions and a five-second busy timeout.
 /// Drop closes the connection; `close` additionally reports close errors.
-pub(crate) struct SqliteGraphStorage {
+pub struct SqliteGraphStorage {
     connection: Connection,
 }
 
 impl SqliteGraphStorage {
-    pub(crate) fn is_empty(&self) -> Result<bool> {
+    /// Reports whether the edges table holds no rows.
+    ///
+    /// # Errors
+    /// Returns SQLite query failures.
+    pub fn is_empty(&self) -> Result<bool> {
         Ok(self
             .connection
             .query_row("SELECT NOT EXISTS (SELECT 1 FROM edges)", [], |row| {
@@ -66,10 +70,10 @@ impl SqliteGraphStorage {
 
     /// Checks a snapshot before the write path recomputes it under the store
     /// lock; nameless references are dropped by the write itself.
-    pub(crate) fn validate_snapshot(
-        file_id: u32,
-        graph: &crate::domain::FileGraphResult,
-    ) -> Result<()> {
+    ///
+    /// # Errors
+    /// Returns invalid-input or validation failures from the write path.
+    pub fn validate_snapshot(file_id: u32, graph: &zg_code::domain::FileGraphResult) -> Result<()> {
         writer::validate(&format!("f{file_id}"), graph, &[]).map(|_| ())
     }
 
@@ -78,7 +82,7 @@ impl SqliteGraphStorage {
     /// # Errors
     /// Rejects missing databases outside creation mode, incompatible schemas,
     /// unrelated databases, and SQLite/I/O errors.
-    pub(crate) fn open(path: &Path, mode: OpenMode) -> Result<Self> {
+    pub fn open(path: &Path, mode: OpenMode) -> Result<Self> {
         if path.as_os_str().is_empty() {
             return Err(Error::InvalidInput("database path is empty"));
         }
@@ -100,7 +104,7 @@ impl SqliteGraphStorage {
     /// # Errors
     /// Returns SQLite initialization errors.
     #[cfg(test)]
-    pub(crate) fn in_memory() -> Result<Self> {
+    pub fn in_memory() -> Result<Self> {
         Self::configure(Connection::open_in_memory()?, OpenMode::Create)
     }
 
@@ -121,7 +125,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Reports SQLite close failures.
-    pub(crate) fn close(self) -> Result<()> {
+    pub fn close(self) -> Result<()> {
         self.connection.close().map_err(|(_, error)| error.into())
     }
 }

@@ -1,6 +1,6 @@
-use crate::domain::{EdgeProvenance, FileGraphResult, PendingRef, PendingRefStatus};
 use rusqlite::{TransactionBehavior, params, params_from_iter};
 use std::collections::HashSet;
+use zg_code::domain::{EdgeProvenance, FileGraphResult, PendingRef, PendingRefStatus};
 
 use super::{Error, Metadata, Result, SqliteGraphStorage};
 
@@ -39,7 +39,7 @@ impl SqliteGraphStorage {
     /// # Errors
     /// Rejects invalid ownership, duplicate/empty IDs, non-local edges, invalid
     /// positions, read-only connections, and SQLite failures. Failures roll back.
-    pub(crate) fn write_file_graph(
+    pub fn write_file_graph(
         &mut self,
         file_id: u32,
         language: Option<&str>,
@@ -169,11 +169,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Rejects empty IDs and SQLite failures. The complete mutation is atomic.
-    pub(crate) fn delete_file_graph(
-        &mut self,
-        file_id: u32,
-        old_entity_ids: &[String],
-    ) -> Result<()> {
+    pub fn delete_file_graph(&mut self, file_id: u32, old_entity_ids: &[String]) -> Result<()> {
         // A vanished file can change which module path an import prefers.
         self.write_file_graph(
             file_id,

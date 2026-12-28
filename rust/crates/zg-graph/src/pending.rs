@@ -2,8 +2,8 @@ use super::{
     Error, PendingRefPage, Resolution, ResolutionStats, Result, SqliteGraphStorage,
     StoredPendingRef, decode_enum, decode_metadata, nonempty,
 };
-use crate::domain::{EdgeProvenance, PendingRef, PendingRefStatus};
 use rusqlite::{Row, TransactionBehavior, params, params_from_iter};
+use zg_code::domain::{EdgeProvenance, PendingRef, PendingRefStatus};
 
 /// Maximum references per page, excluding the one-row pagination lookahead.
 pub(super) const MAX_PENDING_PAGE_SIZE: usize = 1024;
@@ -12,7 +12,10 @@ const SELECT_REF: &str = "SELECT id, file_id, source, reference_name, receiver_n
 
 impl SqliteGraphStorage {
     /// Fetch current pending rows for writeback validation, without scanning the queue.
-    pub(crate) fn get_pending_refs(&self, ids: &[i64]) -> Result<Vec<StoredPendingRef>> {
+    ///
+    /// # Errors
+    /// Returns SQLite failures, including malformed graph metadata rows.
+    pub fn get_pending_refs(&self, ids: &[i64]) -> Result<Vec<StoredPendingRef>> {
         let mut refs = Vec::new();
         for batch in ids.chunks(500) {
             let placeholders = vec!["?"; batch.len()].join(",");
@@ -37,7 +40,7 @@ impl SqliteGraphStorage {
     /// Limit must be positive and at most [`MAX_PENDING_PAGE_SIZE`].
     /// # Errors
     /// Rejects invalid limits/cursors and malformed stored rows or SQLite errors.
-    pub(crate) fn list_pending_refs(&self, limit: usize, cursor: i64) -> Result<PendingRefPage> {
+    pub fn list_pending_refs(&self, limit: usize, cursor: i64) -> Result<PendingRefPage> {
         if !(1..=MAX_PENDING_PAGE_SIZE).contains(&limit) || cursor < 0 {
             return Err(Error::InvalidInput(
                 "pending query requires limit 1..1024 and nonnegative cursor",
@@ -66,10 +69,7 @@ impl SqliteGraphStorage {
     /// outdated proposals for references that were resolved and then invalidated.
     /// # Errors
     /// Rejects invalid proposals and SQLite failures; the entire batch rolls back.
-    pub(crate) fn apply_resolutions(
-        &mut self,
-        resolutions: &[Resolution],
-    ) -> Result<ResolutionStats> {
+    pub fn apply_resolutions(&mut self, resolutions: &[Resolution]) -> Result<ResolutionStats> {
         for resolution in resolutions {
             nonempty(&resolution.target_id)?;
             if resolution.ref_id < 1 || resolution.provenance == EdgeProvenance::FileLocal {
@@ -110,7 +110,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Rejects invalid proposals and SQLite failures; the entire batch rolls back.
-    pub(crate) fn record_candidates(&mut self, entries: &[(i64, &[String])]) -> Result<usize> {
+    pub fn record_candidates(&mut self, entries: &[(i64, &[String])]) -> Result<usize> {
         if entries.iter().any(|(ref_id, _)| *ref_id < 1) {
             return Err(Error::InvalidInput(
                 "candidate records require a positive ref ID",
@@ -141,7 +141,7 @@ impl SqliteGraphStorage {
     ///
     /// # Errors
     /// Rejects invalid proposals and SQLite failures; the entire batch rolls back.
-    pub(crate) fn apply_failures(&mut self, ref_ids: &[i64]) -> Result<usize> {
+    pub fn apply_failures(&mut self, ref_ids: &[i64]) -> Result<usize> {
         if ref_ids.iter().any(|ref_id| *ref_id < 1) {
             return Err(Error::InvalidInput("failures require a positive ref ID"));
         }

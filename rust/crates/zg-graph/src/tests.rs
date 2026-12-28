@@ -1,8 +1,8 @@
-use crate::domain::{
+use std::path::Path;
+use zg_code::domain::{
     EdgeProvenance, FileEdge, FileGraphNode, FileGraphResult, GraphEdgeKind, PendingRef,
     PendingRefStatus, SymbolType,
 };
-use std::path::Path;
 
 use super::{
     Direction, Error, Metadata, OpenMode, Resolution, ResolutionStats, SqliteGraphStorage,
@@ -1981,16 +1981,16 @@ fn contains_references_use_the_same_kinds_as_resolved_edges() {
 /// the file has left behind.
 #[test]
 fn preprocessor_directives_follow_the_file_and_clear_on_rewrite() {
-    use crate::domain::PreprocessorKind;
+    use zg_code::domain::PreprocessorKind;
     let mut db = SqliteGraphStorage::in_memory().expect("open");
     let directives = vec![
-        crate::domain::PreprocessorDirective {
+        zg_code::domain::PreprocessorDirective {
             kind: PreprocessorKind::Define,
             name: Some("TRACE".into()),
             value: Some("1".into()),
             line: 1,
         },
-        crate::domain::PreprocessorDirective {
+        zg_code::domain::PreprocessorDirective {
             kind: PreprocessorKind::Endif,
             name: None,
             value: None,

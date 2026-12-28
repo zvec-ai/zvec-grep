@@ -79,6 +79,8 @@ tree-sitter-typescript.workspace = true
 unicode-segmentation = "1.13.3"
 uuid.workspace = true
 zg-code = { path = "../zg-code" }
+zg-graph = { path = "../zg-graph" }
+zg-store = { path = "../zg-store" }
 zg-engine-macros = { path = "macros" }
 zg-host-native = { path = "../zg-host-native" }
 zg-pattern = { path = "pattern" }
