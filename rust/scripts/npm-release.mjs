@@ -20,9 +20,8 @@ import {
   buildNative,
   existingNativeBuild,
   loadReleaseManifest,
-  npmEnvironment,
+  packDirectory,
   platformByTarget,
-  run,
   selectPlatform,
   sha256File,
   hashFile,
@@ -30,7 +29,6 @@ import {
   stageComponentPayload,
   stageZvecRuntime,
   workspaceDir,
-  verifyTarballSize,
 } from "./npm-package-core.mjs";
 import {
   collectRelease,
@@ -170,29 +168,6 @@ async function checksumManifest(root, target) {
   return { schemaVersion: 1, target, files };
 }
 
-async function packDirectory(packageDirectory) {
-  await copyFile(join(workspaceDir, "..", "LICENSE"), join(packageDirectory, "LICENSE"));
-  await mkdir(tarballRoot, { recursive: true });
-  const stdout = run(
-    "npm",
-    ["pack", "--json", "--pack-destination", tarballRoot],
-    {
-      capture: true,
-      cwd: packageDirectory,
-      env: npmEnvironment(cacheRoot),
-    },
-  );
-  const result = JSON.parse(stdout);
-  if (!result[0]?.filename) {
-    throw new Error(
-      `npm pack did not report a tarball for ${packageDirectory}`,
-    );
-  }
-  const tarball = join(tarballRoot, result[0].filename);
-  await verifyTarballSize(tarball);
-  return tarball;
-}
-
 async function packPlatform(options) {
   const manifest = loadReleaseManifest();
   const current = currentPlatform(manifest);
@@ -282,7 +257,7 @@ async function packPlatform(options) {
       const pinned = [];
       for (const [index, directory] of componentDirectories.entries()) {
         const component = components[index];
-        const tarball = await packDirectory(directory);
+        const tarball = await packDirectory(directory, tarballRoot, cacheRoot);
         tarballs.push(tarball);
         const payload = JSON.parse(await readFile(join(directory, "checksums.json"), "utf8"));
         pinned.push({ ...component, version, tarball: packageFilename(component.package, version),
@@ -335,7 +310,7 @@ async function packPlatform(options) {
       `# ${entry.package}\n\nNative ${bundleDir ? "CPU/CUDA" : "CPU"} zvec-grep payload for ${entry.target}. Install @zvec/zvec-grep instead.\n`,
     );
   });
-  const tarball = await packDirectory(destination);
+  const tarball = await packDirectory(destination, tarballRoot, cacheRoot);
   tarballs.push(tarball);
   console.log(`packed ${entry.package}@${version}: ${tarball}`);
   return { entry, version, destination, tarball, tarballs };
@@ -376,7 +351,7 @@ async function packMeta() {
       `${JSON.stringify(manifest.platforms, null, 2)}\n`,
     );
   });
-  const tarball = await packDirectory(destination);
+  const tarball = await packDirectory(destination, tarballRoot, cacheRoot);
   console.log(`packed ${manifest.metaPackage}@${version}: ${tarball}`);
   return { version, destination, tarball };
 }

@@ -376,13 +376,25 @@ test("explicit prebuilt mode selects CUDA without probing nvcc and still honors 
 
 test("Linux packaging pins manylinux 2.28 and audits the complete native payload", async () => {
   const workflow = await readFile(new URL("../../.github/workflows/rust-package-build.yml", import.meta.url), "utf8");
-  for (const [architecture, digest] of [
-    ["x86_64", "d5f19b5957cf25df7ac15465924cafe2358754a187e510af386bf9596598a372"],
-    ["aarch64", "34368babc008d6405b4b74c77868d6a5d15b6010cb953574d1f2bb9184392a9b"],
+  const images = await readFile(new URL("./linux-release-images.sh", import.meta.url), "utf8");
+  for (const [cpu, platform, architecture, digest] of [
+    ["x64", "amd64", "x86_64", "d5f19b5957cf25df7ac15465924cafe2358754a187e510af386bf9596598a372"],
+    ["arm64", "arm64", "aarch64", "34368babc008d6405b4b74c77868d6a5d15b6010cb953574d1f2bb9184392a9b"],
   ]) {
-    assert.ok(workflow.includes(`quay.io/pypa/manylinux_2_28_${architecture}:2026.03.01-1@sha256:${digest}`));
+    const settings = images.split(`linux-${cpu}-gnu)`)[1].split(";;")[0].trim().split(/\s+/);
+    assert.ok(settings.includes(`CONTAINER_PLATFORM=linux/${platform}`));
+    assert.ok(settings.includes(`BUILD_IMAGE=quay.io/pypa/manylinux_2_28_${architecture}:2026.03.01-1@sha256:${digest}`));
   }
-  assert.match(workflow, /--file rust\/scripts\/release-builder\.Dockerfile/);
+  assert.match(images, /docker build --platform "\$CONTAINER_PLATFORM"/);
+  assert.match(images, /--file rust\/scripts\/release-builder\.Dockerfile/);
+  assert.match(images, /--build-arg BUILD_IMAGE="\$BUILD_IMAGE"/);
+  assert.match(images, /--build-arg RUST_VERSION="\$1"/);
+  assert.match(images, /--tag zvec-grep-release-builder \./);
+  assert.match(workflow, /RUST_VERSION: \$\{\{ steps\.rust-version\.outputs\.channel \}\}/);
+  assert.match(workflow, /build_linux_release_image "\$RUST_VERSION"/);
+  assert.match(workflow, /hashFiles\(.*'rust\/scripts\/linux-release-images\.sh'/);
+  assert.match(workflow, /echo "CONTAINER_PLATFORM=\$CONTAINER_PLATFORM" >> "\$GITHUB_ENV"/);
+  assert.match(workflow, /echo "RUNTIME_IMAGE=\$RUNTIME_IMAGE" >> "\$GITHUB_ENV"/);
   assert.match(workflow, /v6-manylinux2\.28/);
   assert.match(workflow, /check-glibc\.py \/work-target\/release\/zg-cuda-staging --max 2\.28/);
   assert.match(workflow, /check-glibc\.py dist\/npm\/release\/staging\/\$\{\{ inputs\.target \}\} --max 2\.28/);
@@ -393,11 +405,17 @@ test("Linux packaging pins manylinux 2.28 and audits the complete native payload
   assert.match(builder, /glibc 2\.28/);
 });
 
-test("Linux package CPU validation uses a clean glibc 2.28 image rather than the builder", async () => {
-  for (const name of ["rust-package-build", "rust-publish"]) {
+test("Linux package CPU validation uses the clean AlmaLinux glibc 2.28 image", async () => {
+  const images = await readFile(new URL("./linux-release-images.sh", import.meta.url), "utf8");
+  assert.match(images, /^RUNTIME_IMAGE=almalinux:8\.10@sha256:2d0f2eb2a83cc09dbc2eb92fade4dbe8f709628149e81aa00aec70630406603b$/m);
+  for (const [name, source] of [["rust-package-build", "inputs"], ["rust-publish", "matrix"]]) {
     const workflow = await readFile(new URL(`../../.github/workflows/${name}.yml`, import.meta.url), "utf8");
-    assert.match(workflow, /almalinux:8\.10@sha256:2d0f2eb2a83cc09dbc2eb92fade4dbe8f709628149e81aa00aec70630406603b/);
-    assert.match(workflow, /test "\$\(getconf GNU_LIBC_VERSION\)" = "glibc 2\.28"/);
+    assert.ok(workflow.includes(`RELEASE_TARGET: \${{ ${source}.target }}`));
+    assert.match(workflow, /source rust\/scripts\/linux-release-images\.sh "\$RELEASE_TARGET"/);
+    const runtime = workflow.split("      - name:").find((step) => step.includes('"$RUNTIME_IMAGE" bash -euo pipefail'));
+    assert.ok(runtime, `${name} must validate on the pinned runtime image`);
+    assert.match(runtime, /--platform "\$CONTAINER_PLATFORM"/);
+    assert.match(runtime, /test "\$\(getconf GNU_LIBC_VERSION\)" = "glibc 2\.28"/);
   }
 });
 
