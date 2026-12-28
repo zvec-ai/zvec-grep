@@ -527,6 +527,9 @@ const SERVER_HELP: &str = r"Usage:
   zg --server status [--check-ready]
   zg --server run [--listen 127.0.0.1:7999] [--token-file <path>] [--mcp-toolset <agent|full>]
 
+Run zg --server on to upgrade a v4 daemon to v5. If the v4 daemon was started
+with --listen or --mcp-toolset, pass those options again with the same values.
+
 --stdio is the MCP client bootstrap transport. It safely starts or reuses the
 shared daemon, proxies MCP over stdin/stdout, and leaves the daemon running
 when the client disconnects.

@@ -46,7 +46,9 @@ live daemon must not cause `auto` mode to silently execute directly.
 
 Daemon protocol v5 adds index type selection. The v5 CLI rejects v4 and earlier
 daemons. Run `zg --server on` with the same home and any required token file to
-replace the old daemon. The stdio bootstrap performs the same upgrade.
+replace the old daemon. When upgrading from v4, pass any explicitly set
+`--listen` or `--mcp-toolset` options again with their original values.
+The stdio bootstrap performs the same upgrade.
 
 Supported daemon replacement serializes shutdown and startup, validates process
 identity and checks the destination before stopping the old service.
