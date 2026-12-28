@@ -34,7 +34,7 @@ use crate::{
     domain::{
         CollectionKind, Content, ContentKind, Entity, EntityFragment, EntityId, EntityMetadata,
         FileCategory, FileFormat, FileGraphResult, FileId, FileIndexStatus, FileRecord,
-        FileSnapshot, FragmentId, IndexDescriptor, Range, SourcePath, Workspace, content_has_value,
+        FileSnapshot, FragmentId, Range, SourcePath, Workspace, content_has_value,
         model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult},
     },
     extraction::{
@@ -1142,7 +1142,7 @@ async fn extract_candidate(
         .index()
         .descriptor()
         .expect("indexed workspace");
-    let options = if descriptor.index_types().is_none() {
+    let options = if descriptor.fts_enabled() {
         let kind = if image {
             ContentKind::Image
         } else {
@@ -1258,7 +1258,7 @@ fn prepare_search_fragments(
         .index()
         .descriptor()
         .expect("enabled workspace");
-    if descriptor.index_types().is_some() {
+    if !descriptor.fts_enabled() {
         return Ok(Vec::new());
     }
     let owners = entities
@@ -2452,7 +2452,7 @@ async fn classify_files(
     tokio::task::spawn_blocking(move || {
         let mut skipped = Vec::new();
         let descriptor = workspace.index().descriptor();
-        let formats = if descriptor.and_then(IndexDescriptor::index_types).is_some() {
+        let formats = if descriptor.is_some_and(|index| !index.fts_enabled()) {
             ScanFormats::Graph
         } else {
             ScanFormats::Search(

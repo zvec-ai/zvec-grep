@@ -143,8 +143,11 @@ fn write_collections(
     index: Option<&WorkspaceIndexInfo>,
     terminal: bool,
 ) -> io::Result<()> {
-    if index.and_then(|index| index.index_types) == Some(zg_engine::api::index::IndexTypes::Graph) {
-        return write_status_field(writer, theme, "Index types", &["graph".into()]);
+    if let Some(types) = index.and_then(|index| index.index_types) {
+        write_status_field(writer, theme, "Index types", &[types.as_str().into()])?;
+        if types == zg_engine::api::index::IndexTypes::Graph {
+            return Ok(());
+        }
     }
     let describe = |embedding: &WorkspaceIndexEmbedding| {
         vec![

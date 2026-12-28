@@ -270,7 +270,7 @@ Index options:
   --index-dir <DIR>                 Save the full workspace storage directory
   --rebuild                         Rebuild the existing index
   --graph[=true|false]               Enable or disable graph indexing; omitted keeps saved setting
-  --index-types graph               Build a call graph and symbol lookup without FTS or vectors
+  --index-types <list>              Set the full list: graph, fts,vector, or fts,vector,graph
   --fts-lang <name>                  Expand an FTS language preset; explicit FTS fields override it
   --fts-tokenizer <name>             Native tokenizer name for this workspace
   --fts-filter <filters>             Ordered comma-separated native filters before auto detection
@@ -281,10 +281,11 @@ Index options:
   --mode <direct|server|auto>       Select indexing transport
   --color <auto|always|never>       Color output (default: auto)
 
-Graph indexing defaults to disabled for new indexes. Changing it on an existing
-index requires --rebuild, for example: zg --index --rebuild --graph.
-Graph-only indexes keep their type on refresh. Use --rebuild --graph=true or
---rebuild --graph=false to restore FTS and vector search with or without a graph.
+New indexes default to fts,vector. Existing indexes keep their saved types
+unless a flag overrides them. Changing index types requires --rebuild.
+--graph updates only the graph setting. It conflicts with --index-types.
+Use --index-types graph for graph-only indexing and --index-types fts,vector
+to switch a graph-only workspace to search. An empty index list is invalid.
 
 Dropping an index runs immediately without a confirmation prompt.
 
@@ -438,7 +439,8 @@ const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
 Shows Coverage and Index dir for the nearest workspace.
-Text lists the embedding model and FTS settings shared by documents and code.
+Index types shows the saved list of enabled indexes.
+Text lists the embedding model and FTS settings when search indexing is enabled.
 Image lists its embedding model when image indexing is enabled.
 Image also shows the saved policy for --image=true or --image=false.
 Coverage includes file counts and any non-ready state. Missing statistics

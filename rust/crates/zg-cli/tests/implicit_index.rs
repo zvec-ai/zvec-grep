@@ -108,6 +108,18 @@ impl Fixture {
         );
     }
 
+    fn assert_index_types(&self, mode: &str, expected: &str) {
+        let output = self.status_after_index(mode);
+        let status = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            status.lines().any(|line| line
+                .trim_start()
+                .strip_prefix("Index types")
+                .is_some_and(|value| value.trim() == expected)),
+            "{status}"
+        );
+    }
+
     fn status_after_index(&self, mode: &str) -> Output {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -205,15 +217,10 @@ fn check_graph_only_index(mode: &str) {
     assert_eq!(schema["indexes"], json!([]));
     assert!(index.join("symbols").is_dir());
     assert!(!index.join("text").exists() && !index.join("image").exists());
-    let status = fixture.status_after_index(mode);
-    let status = String::from_utf8_lossy(&status.stdout);
-    assert!(
-        status.lines().any(|line| line
-            .trim_start()
-            .strip_prefix("Index types")
-            .is_some_and(|value| value.trim() == "graph")),
-        "{status}"
-    );
+    for flag in ["--graph", "--graph=true"] {
+        fixture.success(&["--index", flag, "--mode", mode]);
+        fixture.assert_index_types(mode, "graph");
+    }
     for (flag, symbol, target) in [
         ("--callers", "harvest", "Caller::run"),
         ("--callees", "run", "Target::harvest"),
@@ -250,6 +257,90 @@ fn check_graph_only_index(mode: &str) {
     assert!(
         stdout.contains("Target::harvest") && !stdout.contains("Caller::run"),
         "{stdout}"
+    );
+}
+
+#[test]
+fn index_type_switching_in_direct_mode() {
+    check_index_type_switching("direct");
+}
+
+#[test]
+fn index_type_switching_in_server_mode() {
+    check_index_type_switching("server");
+}
+
+fn check_index_type_switching(mode: &str) {
+    let mut fixture = Fixture::new();
+    if mode == "server" {
+        fixture.start_server();
+    }
+    let index = |flags: &[&str]| {
+        let mut args = vec!["--index", "--mode", mode];
+        args.extend_from_slice(flags);
+        fixture.command(&args).output().expect("run index")
+    };
+    let reject = |flags: &[&str], message: &str| {
+        let output = index(flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Error[ZG.ENGINE.INVALID_ARGUMENT]"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(message), "{stderr}");
+    };
+
+    // The empty workspace exercises profile rebuilds without embedding downloads.
+    success(index(&["--embedding", "local/potion-code-16m-v2"]));
+    fixture.assert_index_types(mode, "fts,vector");
+    reject(
+        &["--graph"],
+        "graph indexing would change from disabled to enabled",
+    );
+    success(index(&["--rebuild", "--graph"]));
+    fixture.assert_index_types(mode, "fts,vector,graph");
+    reject(
+        &["--graph=false"],
+        "graph indexing would change from enabled to disabled",
+    );
+    success(index(&["--rebuild", "--graph=false"]));
+    fixture.assert_index_types(mode, "fts,vector");
+    success(index(&["--rebuild", "--index-types", "graph,vector,fts"]));
+    fixture.assert_index_types(mode, "fts,vector,graph");
+    reject(
+        &["--index-types", "graph"],
+        "changing index types requires --rebuild",
+    );
+    success(index(&["--rebuild", "--index-types", "graph"]));
+    success(index(&["--rebuild"]));
+    reject(
+        &["--rebuild", "--graph=false"],
+        "--graph=false would leave no index types",
+    );
+    fixture.assert_index_types(mode, "graph");
+    reject(
+        &["--index-types", "fts,vector"],
+        "changing index types requires --rebuild",
+    );
+    success(index(&[
+        "--rebuild",
+        "--index-types",
+        "fts,vector",
+        "--embedding",
+        "local/potion-code-16m-v2",
+    ]));
+    success(index(&["--index-types", "fts,vector"]));
+    fixture.assert_index_types(mode, "fts,vector");
+    let output = fixture
+        .command(&["--callers", "harvest", "--mode", mode])
+        .output()
+        .expect("query graph");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Error[ZG.ENGINE.UNSUPPORTED]: graph support is disabled"),
+        "{stderr}"
     );
 }
 

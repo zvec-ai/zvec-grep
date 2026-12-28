@@ -412,7 +412,7 @@ pub mod options {
             &self,
             types: Option<crate::api::index::IndexTypes>,
         ) -> crate::EngineResult<()> {
-            if types.is_none() {
+            if types != Some(crate::api::index::IndexTypes::Graph) {
                 return Ok(());
             }
             crate::pipelines::indexed_search::context::normalize_context_request(self)?

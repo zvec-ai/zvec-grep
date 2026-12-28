@@ -5,10 +5,38 @@ pub use options::IndexOptions;
 pub use result::IndexResult;
 
 /// Explicit selection of the indexes to build for a workspace.
-#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexTypes {
     Graph,
+    #[default]
+    #[serde(rename = "fts,vector")]
+    FtsVector,
+    #[serde(rename = "fts,vector,graph")]
+    FtsVectorGraph,
+}
+
+impl IndexTypes {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Graph => "graph",
+            Self::FtsVector => "fts,vector",
+            Self::FtsVectorGraph => "fts,vector,graph",
+        }
+    }
+
+    pub(crate) const fn with_search(graph: bool) -> Self {
+        if graph {
+            Self::FtsVectorGraph
+        } else {
+            Self::FtsVector
+        }
+    }
+
+    pub(crate) const fn has_graph(self) -> bool {
+        !matches!(self, Self::FtsVector)
+    }
 }
 
 /// Read-only model choices for interactive index creation.
@@ -157,12 +185,54 @@ pub mod options {
         pub(crate) fn effective_index_types(
             &self,
             saved: Option<IndexTypes>,
-        ) -> Option<IndexTypes> {
-            if self.graph_indexing.is_some() {
-                self.index_types
-            } else {
-                self.index_types.or(saved)
+        ) -> crate::EngineResult<IndexTypes> {
+            use crate::EngineError;
+
+            let current = saved.unwrap_or_default();
+            let requested = match (self.index_types, self.graph_indexing, current) {
+                (Some(_), Some(_), _) => {
+                    return Err(EngineError::invalid_argument(
+                        "--index-types conflicts with --graph",
+                    ));
+                }
+                (Some(types), None, _) => types,
+                (None, Some(false), IndexTypes::Graph) => {
+                    return Err(EngineError::invalid_argument(
+                        "--graph=false would leave no index types",
+                    )
+                    .with_help(
+                        "Use `zg --index --rebuild --index-types fts,vector` to enable search.",
+                    ));
+                }
+                (None, Some(enabled), IndexTypes::FtsVector | IndexTypes::FtsVectorGraph) => {
+                    IndexTypes::with_search(enabled)
+                }
+                (None, None, _) | (None, Some(true), IndexTypes::Graph) => current,
+            };
+            if saved.is_some() && current != requested && !self.rebuild {
+                if self.index_types.is_some() {
+                    return Err(EngineError::invalid_argument(
+                        "changing index types requires --rebuild",
+                    )
+                    .with_help(format!(
+                        "Rebuild the index with `zg --index --rebuild --index-types {}`.",
+                        requested.as_str()
+                    )));
+                }
+                let error = if requested.has_graph() {
+                    EngineError::invalid_argument(
+                        "graph indexing would change from disabled to enabled",
+                    )
+                    .with_help("Rebuild the index with `zg --index --rebuild --graph`.")
+                } else {
+                    EngineError::invalid_argument(
+                        "graph indexing would change from enabled to disabled",
+                    )
+                    .with_help("Rebuild the index with `zg --index --rebuild --graph=false`.")
+                };
+                return Err(error);
             }
+            Ok(requested)
         }
     }
 

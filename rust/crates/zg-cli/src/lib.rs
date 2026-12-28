@@ -667,7 +667,7 @@ pub struct IndexArgs {
         value_parser = parse_image_indexing
     )]
     pub image: Option<ImageIndexing>,
-    /// Build a graph with symbol lookup, without full-text or vector search.
+    /// Replace the complete set of indexes to build.
     #[arg(long, conflicts_with = "graph", value_parser = parse_index_types)]
     pub index_types: Option<zg_engine::api::index::IndexTypes>,
     pub root: Option<PathBuf>,
@@ -1835,9 +1835,27 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
 }
 
 fn parse_index_types(value: &str) -> Result<zg_engine::api::index::IndexTypes, &'static str> {
-    match value {
-        "graph" => Ok(zg_engine::api::index::IndexTypes::Graph),
-        _ => Err("supported index types: graph"),
+    use zg_engine::api::index::IndexTypes;
+    const VALID_TYPES: &str =
+        "supported index type lists: `graph`, `fts,vector`, `fts,vector,graph`";
+
+    let (mut fts, mut vector, mut graph) = (false, false, false);
+    for part in value.split(',').map(str::trim) {
+        let enabled = match part {
+            "fts" => &mut fts,
+            "vector" => &mut vector,
+            "graph" => &mut graph,
+            _ => return Err(VALID_TYPES),
+        };
+        if std::mem::replace(enabled, true) {
+            return Err("index types must not be repeated");
+        }
+    }
+    match (fts, vector, graph) {
+        (false, false, true) => Ok(IndexTypes::Graph),
+        (true, true, false) => Ok(IndexTypes::FtsVector),
+        (true, true, true) => Ok(IndexTypes::FtsVectorGraph),
+        _ => Err(VALID_TYPES),
     }
 }
 
@@ -3616,6 +3634,32 @@ mod tests {
         let cli = Cli::try_parse_from(["zg", "--index", "--drop", "--graph=false"])
             .expect("argument shape");
         assert!(cli.into_plan(std::env::temp_dir()).is_err());
+    }
+
+    #[test]
+    fn index_types_accepts_only_supported_sets() {
+        use zg_engine::api::index::IndexTypes;
+
+        for (value, expected) in [
+            ("graph", IndexTypes::Graph),
+            ("fts,vector", IndexTypes::FtsVector),
+            ("vector, graph, fts", IndexTypes::FtsVectorGraph),
+        ] {
+            assert_eq!(super::parse_index_types(value), Ok(expected));
+        }
+        for value in [
+            "",
+            "fts",
+            "vector",
+            "fts,graph",
+            "graph,graph",
+            "graph,unknown",
+        ] {
+            assert!(super::parse_index_types(value).is_err(), "{value:?}");
+        }
+        assert!(
+            Cli::try_parse_from(["zg", "--index", "--index-types", "graph", "--graph"]).is_err()
+        );
     }
 
     #[test]

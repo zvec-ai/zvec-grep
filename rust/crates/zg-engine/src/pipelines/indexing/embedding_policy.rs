@@ -36,8 +36,8 @@ pub(crate) fn configured_selection(
     options: &IndexOptions,
 ) -> Result<Option<EmbeddingSelection>, EngineError> {
     let descriptor = existing.and_then(|workspace| workspace.index().descriptor());
-    if options.effective_index_types(descriptor.and_then(IndexDescriptor::index_types))
-        == Some(crate::api::index::IndexTypes::Graph)
+    if options.effective_index_types(descriptor.map(IndexDescriptor::index_types))?
+        == crate::api::index::IndexTypes::Graph
     {
         return Ok(None);
     }

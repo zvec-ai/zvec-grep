@@ -115,6 +115,7 @@ pub(crate) struct IndexDescriptor {
     default_embedding_model: Option<EmbeddingModelInfo>,
     graph: bool,
     image_indexing: ImageIndexing,
+    /// Traditional indexes use the saved graph switch to describe their layout.
     #[serde(skip_serializing_if = "Option::is_none")]
     index_types: Option<IndexTypes>,
 }
@@ -154,8 +155,9 @@ impl IndexDescriptor {
         }
     }
 
-    pub(crate) fn index_types(&self) -> Option<IndexTypes> {
+    pub(crate) fn index_types(&self) -> IndexTypes {
         self.index_types
+            .unwrap_or_else(|| IndexTypes::with_search(self.graph))
     }
 
     pub(crate) fn fts_enabled(&self) -> bool {
@@ -286,8 +288,9 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
         }
 
         let fields = Fields::deserialize(deserializer)?;
-        if fields.index_types == Some(IndexTypes::Graph) {
-            if fields.graph
+        if let Some(index_types) = fields.index_types {
+            if index_types == IndexTypes::Graph
+                && fields.graph
                 && fields.default_embedding_model.is_none()
                 && fields.embedding_configs.is_empty()
                 && fields.embedding_routes.is_empty()

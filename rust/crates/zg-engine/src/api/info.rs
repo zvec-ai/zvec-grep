@@ -291,7 +291,7 @@ impl result::WorkspaceIndexInfo {
             root: workspace.source_root().to_path_buf(),
             scan: workspace.scan().clone(),
             policy: workspace.index().into(),
-            index_types: descriptor.and_then(crate::domain::IndexDescriptor::index_types),
+            index_types: descriptor.map(crate::domain::IndexDescriptor::index_types),
             embedding: descriptor
                 .and_then(crate::domain::IndexDescriptor::text_embedding_model)
                 .map(Into::into),

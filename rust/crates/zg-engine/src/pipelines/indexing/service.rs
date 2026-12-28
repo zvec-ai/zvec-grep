@@ -141,18 +141,8 @@ impl WorkspaceIndexService {
             .as_ref()
             .and_then(|workspace| workspace.index().descriptor());
         let index_types =
-            options.effective_index_types(previous.and_then(IndexDescriptor::index_types));
-        let graph_only = index_types == Some(crate::api::index::IndexTypes::Graph);
-        if options.index_types.is_some() && options.graph_indexing.is_some() {
-            return Err(EngineError::invalid_argument(
-                "--index-types conflicts with --graph",
-            ));
-        }
-        if !options.rebuild && previous.is_some_and(|saved| saved.index_types() != index_types) {
-            return Err(EngineError::invalid_argument(
-                "changing index types requires --rebuild",
-            ));
-        }
+            options.effective_index_types(previous.map(IndexDescriptor::index_types))?;
+        let graph_only = index_types == crate::api::index::IndexTypes::Graph;
         if graph_only
             && (options.fts.is_some()
                 || options.auto_code_filter.is_some()
@@ -273,11 +263,7 @@ impl WorkspaceIndexService {
                 read_workspace_manifest(&requested_root, &layout)?;
             }
         }
-        // One workspace setting drives extraction, assembly, and storage. A
-        // flipped switch is a configuration change like a different embedding
-        // model: it is applied only by an explicit rebuild, and a plain refresh
-        // is rejected by the descriptor compatibility check below.
-        let graph = resolve_graph_indexing(existing.as_ref(), &options);
+        let graph = index_types.has_graph();
         if options.reset_paths || options.scan != ScanRulesUpdate::default() {
             // A changed selection can admit files outside a watcher's narrow change scope.
             options.changes.clear();
@@ -468,16 +454,15 @@ impl WorkspaceIndexService {
         };
         let descriptor = workspace.index().descriptor().expect("indexed workspace");
         let storage_path = storage_path.to_path_buf();
-        let storage_options = match descriptor.index_types() {
-            Some(crate::api::index::IndexTypes::Graph) => {
-                WorkspaceIndexStorageOptions::WriteGraph { storage_path }
-            }
-            None => WorkspaceIndexStorageOptions::ReadWrite {
+        let storage_options = if descriptor.fts_enabled() {
+            WorkspaceIndexStorageOptions::ReadWrite {
                 graph_enabled: descriptor.graph(),
                 storage_path,
                 indexes: descriptor.content_indexes(),
                 fts: descriptor.fts(),
-            },
+            }
+        } else {
+            WorkspaceIndexStorageOptions::WriteGraph { storage_path }
         };
         let storage = IndexStore::open(storage_options).map_err(|mut error| {
             if let Some(help) = error.help() {
@@ -635,7 +620,7 @@ impl WorkspaceIndexService {
         if workspace
             .index()
             .descriptor()
-            .and_then(IndexDescriptor::index_types)
+            .map(IndexDescriptor::index_types)
             == Some(crate::api::index::IndexTypes::Graph)
         {
             // This is a search-triggered refresh. Graph-only workspaces have no search routes.
@@ -879,8 +864,8 @@ fn validate_index_rules(
     options: &mut IndexOptions,
 ) -> Result<(crate::domain::FtsConfig, crate::domain::ScanRules), EngineError> {
     let saved = existing.and_then(|workspace| workspace.index().descriptor());
-    let graph_only = options.effective_index_types(saved.and_then(IndexDescriptor::index_types))
-        == Some(crate::api::index::IndexTypes::Graph);
+    let graph_only = options.effective_index_types(saved.map(IndexDescriptor::index_types))?
+        == crate::api::index::IndexTypes::Graph;
     let previous_fts = saved
         .filter(|index| index.fts_enabled())
         .map(IndexDescriptor::fts);
@@ -916,8 +901,8 @@ pub(crate) async fn resolve_index_build_embedding(
         existing
             .as_ref()
             .and_then(|workspace| workspace.index().descriptor())
-            .and_then(IndexDescriptor::index_types),
-    ) == Some(crate::api::index::IndexTypes::Graph)
+            .map(IndexDescriptor::index_types),
+    )? == crate::api::index::IndexTypes::Graph
     {
         return Ok(None);
     }
@@ -947,15 +932,6 @@ fn missing_refresh_index(root: &Path) -> EngineError {
         "No index found in {}. Run `zg --index --embedding <model>` to build it before refreshing.",
         root.display()
     ))
-}
-
-/// A saved workspace graph setting applies unless the request overrides it.
-fn resolve_graph_indexing(existing: Option<&Workspace>, options: &IndexOptions) -> bool {
-    options.graph_indexing.unwrap_or_else(|| {
-        existing
-            .and_then(|workspace| workspace.index().descriptor())
-            .is_some_and(IndexDescriptor::graph)
-    })
 }
 
 fn index_workspace_state(
@@ -1582,8 +1558,8 @@ pub(super) fn resolve_collections(
     default: Option<&str>,
 ) -> Result<EffectiveModels, EngineError> {
     let saved = existing.and_then(|workspace| workspace.index().descriptor());
-    if options.effective_index_types(saved.and_then(IndexDescriptor::index_types))
-        == Some(crate::api::index::IndexTypes::Graph)
+    if options.effective_index_types(saved.map(IndexDescriptor::index_types))?
+        == crate::api::index::IndexTypes::Graph
     {
         return Ok(EffectiveModels {
             text: None,
@@ -1593,7 +1569,7 @@ pub(super) fn resolve_collections(
             image_indexing: ImageIndexing::Disabled,
         });
     }
-    let saved = saved.filter(|index| index.index_types().is_none());
+    let saved = saved.filter(|index| index.fts_enabled());
     let route = |kind, binding: Option<&str>| match binding {
         Some("default") => None,
         Some(reference) => Some(reference.to_owned()),
@@ -4593,7 +4569,7 @@ mod tests {
         );
         assert_eq!(
             error.help(),
-            Some("Rebuild the index with `zg --index --rebuild`.")
+            Some("Rebuild the index with `zg --index --rebuild --graph=false`.")
         );
         let still_enabled = published(&layout);
         assert!(

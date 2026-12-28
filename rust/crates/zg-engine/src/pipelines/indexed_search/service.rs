@@ -120,7 +120,7 @@ pub(crate) async fn context(
     let descriptor = workspace.index().descriptor().ok_or_else(|| {
         workspace_index_unavailable(&source_root, "workspace index has not been built")
     })?;
-    request.ensure_index_types(descriptor.index_types())?;
+    request.ensure_index_types(Some(descriptor.index_types()))?;
     if !directory_exists(workspace.layout().index_dir())? {
         return Err(workspace_index_unavailable(
             &source_root,
@@ -212,7 +212,7 @@ pub(crate) fn query_targets(
     options: &ContextOptions,
     input: QueryInput,
 ) -> crate::EngineResult<Vec<ContentIndex>> {
-    options.ensure_index_types(descriptor.index_types())?;
+    options.ensure_index_types(Some(descriptor.index_types()))?;
     let enabled = descriptor.content_indexes();
     for kind in &options.target_kinds {
         if !enabled.iter().any(|table| table.kind == *kind) {
