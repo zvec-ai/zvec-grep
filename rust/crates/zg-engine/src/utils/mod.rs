@@ -1,11 +1,10 @@
 //! Shared utilities.
 //!
 //! Text, encoding, hash and base64-byte helpers live in [`zg_code::utils`];
-//! this module re-exports them and adds the filesystem and image helpers owned
-//! by the full engine.
+//! filesystem helpers live in [`zg_store::utils`]. This module re-exports
+//! both and adds the image helpers owned by the full engine.
 
 pub use zg_code::utils::base64_bytes;
-mod filesystem;
 pub(crate) mod image;
 
 // Encoding.
@@ -14,16 +13,18 @@ pub(crate) use zg_code::utils::decode_index_text;
 pub(crate) use zg_code::utils::decode_text;
 
 // Filesystem.
-pub(crate) use filesystem::atomic_write;
-pub(crate) use filesystem::directory_exists;
-pub(crate) use filesystem::ensure_directory;
-pub(crate) use filesystem::file_exists;
-pub(crate) use filesystem::reject_symlink;
-pub(crate) use filesystem::resolve_directory;
-pub(crate) use filesystem::sync_directory;
+pub(crate) use zg_store::utils::atomic_write;
+pub(crate) use zg_store::utils::current_username;
+pub(crate) use zg_store::utils::directory_exists;
+pub(crate) use zg_store::utils::ensure_directory;
+pub(crate) use zg_store::utils::file_exists;
+pub(crate) use zg_store::utils::reject_symlink;
+pub(crate) use zg_store::utils::resolve_directory;
+pub(crate) use zg_store::utils::sync_directory;
 
 // Hashes.
 pub(crate) use zg_code::utils::sha256_hex;
+#[cfg(test)]
 pub(crate) use zg_code::utils::sha256_hex_parts;
 
 // Text.
@@ -36,16 +37,3 @@ pub(crate) use zg_code::utils::slice_text;
 pub(crate) use zg_code::utils::take_utf16;
 pub(crate) use zg_code::utils::text_range_from_offsets;
 pub(crate) use zg_code::utils::utf16_len;
-
-pub(crate) fn current_username() -> Option<String> {
-    let names = if cfg!(windows) {
-        ["USERNAME", "USER"]
-    } else {
-        ["USER", "USERNAME"]
-    };
-    names.into_iter().find_map(|name| {
-        std::env::var(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    })
-}

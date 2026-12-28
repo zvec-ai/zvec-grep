@@ -8,12 +8,12 @@ use crate::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::extraction::source_map::{SourceMap, TextSourceMap};
 use zg_code::extraction::{
     ChunkOptions, ExtractedEntity, chunk_options_for_metadata,
     chunking::{overlap_start, section_cut, text_fragments},
     plain_text::extract_plain_text_entities,
 };
-use crate::extraction::source_map::{SourceMap, TextSourceMap};
 
 const DEFAULT_MARKDOWN_CHUNK_CHARS: usize = 3_600;
 pub(super) const DEFAULT_MARKDOWN_CHUNK_OVERLAP_CHARS: usize = 540;

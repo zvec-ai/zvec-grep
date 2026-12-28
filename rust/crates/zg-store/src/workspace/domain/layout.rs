@@ -1,12 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use crate::{
-    EngineResult,
-    utils::{directory_exists, file_exists},
-};
+use zg_code::{EngineError, EngineResult};
+
+use crate::utils::{directory_exists, file_exists};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WorkspaceLayout {
+pub struct WorkspaceLayout {
     /// Directory containing workspace data.
     storage_dir: PathBuf,
     /// Saved workspace settings and index metadata.
@@ -40,18 +39,26 @@ pub(crate) struct WorkspaceLayout {
 }
 
 impl WorkspaceLayout {
-    #[cfg(test)]
+    /// Layout at the default storage location. Explicit storage registration
+    /// and relocation checks stay with the full engine's discovery.
+    ///
+    /// # Errors
+    /// Returns an error when the source root is not absolute or the storage directory is invalid.
     #[allow(clippy::unnecessary_debug_formatting)] // Keep control characters in paths escaped.
-    pub(crate) fn new(source_root: &Path) -> EngineResult<Self> {
+    pub fn new(source_root: &Path) -> EngineResult<Self> {
         if !source_root.is_absolute() {
-            return Err(crate::EngineError::invalid_argument(format!(
+            return Err(EngineError::invalid_argument(format!(
                 "workspace source root {source_root:?} must be an absolute path",
             )));
         }
-        Self::at(crate::workspace::location::storage_dir(source_root)?)
+        Self::at(source_root.join(".zvec-grep"))
     }
 
-    pub(crate) fn at(storage_dir: PathBuf) -> EngineResult<Self> {
+    /// Layout at an explicit storage directory.
+    ///
+    /// # Errors
+    /// Returns an error when the directory is missing or is not a plain directory.
+    pub fn at(storage_dir: PathBuf) -> EngineResult<Self> {
         directory_exists(&storage_dir)?;
         let temp_dir = storage_dir.join("temp");
         let locks_dir = storage_dir.join("locks");
@@ -74,75 +81,102 @@ impl WorkspaceLayout {
         })
     }
 
-    pub(crate) fn storage_dir(&self) -> &Path {
+    #[must_use]
+    pub fn storage_dir(&self) -> &Path {
         &self.storage_dir
     }
 
-    pub(crate) fn manifest_path(&self) -> &Path {
+    #[must_use]
+    pub fn manifest_path(&self) -> &Path {
         &self.manifest_path
     }
 
-    pub(crate) fn index_dir(&self) -> &Path {
+    #[must_use]
+    pub fn index_dir(&self) -> &Path {
         &self.index_dir
     }
 
-    pub(crate) fn temp_dir(&self) -> &Path {
+    #[must_use]
+    pub fn temp_dir(&self) -> &Path {
         &self.temp_dir
     }
 
-    pub(crate) fn build_record_path(&self) -> &Path {
+    #[must_use]
+    pub fn build_record_path(&self) -> &Path {
         &self.build_record_path
     }
 
-    pub(crate) fn staged_manifest_path(&self) -> &Path {
+    #[must_use]
+    pub fn staged_manifest_path(&self) -> &Path {
         &self.staged_manifest_path
     }
 
-    pub(crate) fn staged_index_dir(&self) -> &Path {
+    #[must_use]
+    pub fn staged_index_dir(&self) -> &Path {
         &self.staged_index_dir
     }
 
-    pub(crate) fn backup_index_dir(&self) -> &Path {
+    #[must_use]
+    pub fn backup_index_dir(&self) -> &Path {
         &self.backup_index_dir
     }
 
-    pub(crate) fn locks_dir(&self) -> &Path {
+    #[must_use]
+    pub fn locks_dir(&self) -> &Path {
         &self.locks_dir
     }
 
-    pub(crate) fn workspace_lock_path(&self) -> &Path {
+    #[must_use]
+    pub fn workspace_lock_path(&self) -> &Path {
         &self.workspace_lock_path
     }
 
-    pub(crate) fn write_intent_lock_path(&self) -> &Path {
+    #[must_use]
+    pub fn write_intent_lock_path(&self) -> &Path {
         &self.write_intent_lock_path
     }
 
-    pub(crate) fn read_cache_lock_path(&self) -> &Path {
+    #[must_use]
+    pub fn read_cache_lock_path(&self) -> &Path {
         &self.read_cache_lock_path
     }
 
-    pub(crate) fn credentials_key_path(&self) -> &Path {
+    #[must_use]
+    pub fn credentials_key_path(&self) -> &Path {
         &self.credentials_key_path
     }
 
-    pub(crate) fn authorization_path(&self) -> &Path {
+    #[must_use]
+    pub fn authorization_path(&self) -> &Path {
         &self.authorization_path
     }
 
-    pub(crate) fn authorization_lock_path(&self) -> &Path {
+    #[must_use]
+    pub fn authorization_lock_path(&self) -> &Path {
         &self.authorization_lock_path
     }
 
-    pub(crate) fn has_manifest(&self) -> EngineResult<bool> {
+    /// Whether a published manifest exists.
+    ///
+    /// # Errors
+    /// Returns an error when the filesystem cannot be queried.
+    pub fn has_manifest(&self) -> EngineResult<bool> {
         file_exists(self.manifest_path())
     }
 
-    pub(crate) fn has_build_record(&self) -> EngineResult<bool> {
+    /// Whether a staged build record exists.
+    ///
+    /// # Errors
+    /// Returns an error when the filesystem cannot be queried.
+    pub fn has_build_record(&self) -> EngineResult<bool> {
         Ok(directory_exists(self.temp_dir())? && file_exists(self.build_record_path())?)
     }
 
-    pub(crate) fn has_index_data(&self) -> EngineResult<bool> {
+    /// Whether any published or staged index data exists.
+    ///
+    /// # Errors
+    /// Returns an error when the filesystem cannot be queried.
+    pub fn has_index_data(&self) -> EngineResult<bool> {
         let mut found = file_exists(self.manifest_path())?;
         found |= directory_exists(self.index_dir())?;
         if directory_exists(self.temp_dir())? {

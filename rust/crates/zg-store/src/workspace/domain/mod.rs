@@ -1,3 +1,5 @@
+//! Persisted workspace metadata shared by the engine and zg-lite.
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -5,19 +7,19 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
+use zg_code::{
     EngineError, EngineResult,
-    utils::{current_username, resolve_directory},
+    domain::{FileFormat, GlobRule, IndexState, SourcePath},
 };
 
-use super::{FileFormat, GlobRule, IndexState, SourcePath};
+use crate::utils::{current_username, resolve_directory};
 
 mod layout;
-pub(crate) use layout::WorkspaceLayout;
+pub use layout::WorkspaceLayout;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Workspace {
+pub struct Workspace {
     /// Directory this workspace scans for files to index.
     source_root: SourceRoot,
     /// Where the workspace stores its index and supporting files.
@@ -43,8 +45,12 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    /// Create a workspace, validating the source root and stored settings.
+    ///
+    /// # Errors
+    /// Returns an error when the source root or stored settings are invalid.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         source_root: &Path,
         layout: WorkspaceLayout,
         scan: ScanRules,
@@ -71,8 +77,12 @@ impl Workspace {
         Ok(workspace)
     }
 
+    /// Create a workspace from persisted manifest fields.
+    ///
+    /// # Errors
+    /// Returns an error when the stored settings are invalid.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_manifest(
+    pub fn from_manifest(
         source_root: SourceRoot,
         layout: WorkspaceLayout,
         scan: ScanRules,
@@ -132,58 +142,69 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) fn source_root(&self) -> &Path {
+    #[must_use]
+    pub fn source_root(&self) -> &Path {
         &self.source_root.current_path
     }
 
-    pub(crate) fn layout(&self) -> &WorkspaceLayout {
+    #[must_use]
+    pub fn layout(&self) -> &WorkspaceLayout {
         &self.layout
     }
 
-    pub(crate) fn scan(&self) -> &ScanRules {
+    #[must_use]
+    pub fn scan(&self) -> &ScanRules {
         &self.scan
     }
 
-    pub(crate) fn shared_scan(&self) -> Arc<ScanRules> {
+    #[must_use]
+    pub fn shared_scan(&self) -> Arc<ScanRules> {
         Arc::clone(&self.scan)
     }
 
-    pub(crate) fn index_version(&self) -> u32 {
+    #[must_use]
+    pub fn index_version(&self) -> u32 {
         self.index_version
     }
 
-    pub(crate) fn storage_generation(&self) -> Option<&str> {
+    #[must_use]
+    pub fn storage_generation(&self) -> Option<&str> {
         self.storage_generation.as_deref()
     }
 
-    pub(crate) fn created_epoch_ms(&self) -> u64 {
+    #[must_use]
+    pub fn created_epoch_ms(&self) -> u64 {
         self.created_epoch_ms
     }
 
-    pub(crate) fn updated_epoch_ms(&self) -> u64 {
+    #[must_use]
+    pub fn updated_epoch_ms(&self) -> u64 {
         self.updated_epoch_ms
     }
 
-    pub(crate) fn model_cache_dir(&self) -> Option<&Path> {
+    #[must_use]
+    pub fn model_cache_dir(&self) -> Option<&Path> {
         self.model_cache_dir.as_deref()
     }
 
-    pub(crate) fn index(&self) -> &IndexState {
+    #[must_use]
+    pub fn index(&self) -> &IndexState {
         &self.index
     }
 
-    pub(crate) fn index_enabled(&self) -> bool {
+    #[must_use]
+    pub fn index_enabled(&self) -> bool {
         matches!(self.index, IndexState::Enabled(_))
     }
 
-    pub(crate) fn record_update(&mut self, updated_epoch_ms: u64) {
+    pub fn record_update(&mut self, updated_epoch_ms: u64) {
         self.updated_epoch_ms = updated_epoch_ms;
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SourceRoot {
+pub struct SourceRoot {
     /// Current canonical source directory used at runtime; not persisted.
     #[serde(skip)]
     current_path: PathBuf,
@@ -211,7 +232,11 @@ impl SourceRoot {
         })
     }
 
-    pub(crate) fn set_current_path(&mut self, path: &Path) -> EngineResult<()> {
+    /// Update the recorded source path for environment-change detection.
+    ///
+    /// # Errors
+    /// Returns an error when the path cannot be resolved to a directory.
+    pub fn set_current_path(&mut self, path: &Path) -> EngineResult<()> {
         self.current_path = resolve_directory(Some(path))?;
         Ok(())
     }
@@ -326,11 +351,12 @@ impl ScanRules {
         self.nested_git
     }
 
-    pub(crate) fn inherit_ignore_files(&mut self, current: &Self) {
+    pub fn inherit_ignore_files(&mut self, current: &Self) {
         self.ignore_files.clone_from(&current.ignore_files);
     }
 
-    pub(crate) fn resolve_ignore_files(&self, root: &Path) -> Vec<PathBuf> {
+    #[must_use]
+    pub fn resolve_ignore_files(&self, root: &Path) -> Vec<PathBuf> {
         self.ignore_files
             .iter()
             .filter_map(|file| match file {
@@ -395,7 +421,7 @@ mod tests {
     use serde_json::Value;
 
     use super::{ScanRules, SourceRoot, Workspace, WorkspaceLayout};
-    use crate::domain::{
+    use zg_code::domain::{
         ContentKind, FileFormat, FtsConfig, IndexDescriptor, IndexState,
         model::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo},
     };
@@ -424,7 +450,7 @@ mod tests {
             BTreeMap::new(),
             embedding,
             false,
-            crate::domain::ImageIndexing::Auto,
+            zg_code::domain::ImageIndexing::Auto,
         )
         .expect("index descriptor");
         Workspace::new(

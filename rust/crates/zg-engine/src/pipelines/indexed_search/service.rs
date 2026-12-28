@@ -32,7 +32,7 @@ use crate::{
         read_session::{ReadSessionCache, ReadSessionLease},
     },
     utils::{directory_exists, resolve_directory},
-    workspace::{find_nearest_workspace, lock::LockWait, manifest::read_workspace_manifest},
+    workspace::{find_nearest_workspace, lock::lock_wait, manifest::read_workspace_manifest},
 };
 
 use super::{
@@ -55,7 +55,7 @@ pub(crate) async fn context(
         options.to_mut().model_cache = Some(cache_dir);
     }
     let options = options.as_ref();
-    let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
+    let wait = lock_wait(options.signal.as_ref(), options.lock_timeout_ms)?;
     wait.check_cancelled()?;
     let requested_root = resolve_directory(options.root.as_deref())?;
     let refresh_completed = prepared.is_some();
@@ -81,7 +81,7 @@ pub(crate) async fn context(
             .index(models, refresh_options(options, source_root.clone()))
             .await?;
     }
-    let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
+    let wait = lock_wait(options.signal.as_ref(), options.lock_timeout_ms)?;
     let allows_writer = !options.waits_for_refresh();
     let lock = match acquire_read_source(
         &source_root,

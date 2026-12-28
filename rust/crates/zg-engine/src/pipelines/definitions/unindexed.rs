@@ -45,7 +45,9 @@ pub(super) async fn search(
     let lookup = options.lookup_options();
     let root: PathBuf = root.to_owned();
     tokio::task::spawn_blocking(move || {
-        zg_code::find::scan(candidates, &root, &lookup, incomplete, || signal.is_cancelled())
+        zg_code::find::scan(candidates, &root, &lookup, incomplete, || {
+            signal.is_cancelled()
+        })
     })
     .await
     .map_err(|error| EngineError::internal(format!("source lookup worker failed: {error}")))?

@@ -1,4 +1,9 @@
 //! Workspace discovery, persisted state, and process coordination.
+//!
+//! The persisted workspace layer (manifest, credentials, locks, the build
+//! publication state machine, and workspace metadata types) lives in the
+//! `zg-store` crate, shared with zg-lite; this module re-exports it and keeps
+//! storage discovery and the discovery walk in the full engine.
 
 use std::path::{Path, PathBuf};
 
@@ -10,12 +15,7 @@ pub mod location;
 pub(crate) mod lock;
 pub(crate) mod manifest;
 
-// Compatibility version of persisted index metadata and storage. Every manifest
-// declares it, including uninitialized and disabled workspaces without an index.
-// Incompatible formats require an explicit rebuild instead of an implicit upgrade.
-// Version 3 adds PDF provenance, including raw rectangles and page dimensions,
-// to canonical entity source ranges.
-pub(crate) const CURRENT_INDEX_VERSION: u32 = 3;
+pub(crate) use zg_store::workspace::CURRENT_INDEX_VERSION;
 
 /// Finds the nearest workspace at or above the given directory.
 pub(crate) fn find_nearest_workspace(
@@ -189,12 +189,12 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_defers_orphan_checks_until_the_writer_releases_storage() {
-        use super::lock::{LockMode, LockWait};
+        use super::lock::{LockMode, lock_wait};
 
         let directory = tempdir().expect("workspace");
         let root = resolve_directory(Some(directory.path())).expect("source root");
         let layout = WorkspaceLayout::new(&root).expect("layout");
-        let writer = LockWait::new(None, None)
+        let writer = lock_wait(None, None)
             .expect("wait")
             .acquire(&root, &layout, LockMode::Exclusive, "index")
             .await

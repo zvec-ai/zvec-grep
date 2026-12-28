@@ -1,13 +1,13 @@
 //! Shared domain types for source content, indexing, and search.
 //!
-//! Content, entity, glob, graph, metadata and source types live in
-//! [`zg_code::domain`]; this module re-exports them and adds the index, model,
-//! resolution and workspace types owned by the full engine.
+//! Content, entity, glob, graph, metadata, model, index and source types live
+//! in [`zg_code::domain`]; workspace metadata lives in
+//! [`zg_store::workspace::domain`]. This module re-exports them for the
+//! full engine.
 
-mod index;
 pub(crate) mod model;
-pub(crate) mod resolution;
-mod workspace;
+#[cfg(test)]
+pub(crate) use zg_code::domain::resolution;
 
 // Content.
 pub use zg_code::domain::Content;
@@ -28,19 +28,22 @@ pub(crate) use zg_code::domain::content_has_value;
 pub use zg_code::domain::GlobRule;
 
 // Indexes.
-pub(crate) use index::ContentIndex;
-pub(crate) use index::IndexDescriptor;
-pub(crate) use index::IndexLayout;
-pub(crate) use index::IndexState;
-pub use index::{CollectionKind, ImageIndexing};
-pub use index::{FtsConfig, FtsConfigUpdate};
+pub use zg_code::domain::{CollectionKind, FtsConfig, FtsConfigUpdate, ImageIndexing};
+pub(crate) use zg_code::domain::{IndexDescriptor, IndexState};
+// IndexLayout moved with the store; kept for tests.
+#[allow(unused_imports)]
+pub(crate) use zg_code::domain::{ContentIndex, IndexLayout};
 
 // Metadata.
 pub use zg_code::domain::CodeMetadata;
 pub use zg_code::domain::EntityMetadata;
+// IndexField moved with the storage collections; kept for tests.
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::IndexField;
 pub use zg_code::domain::Language;
 pub use zg_code::domain::MarkdownMetadata;
+// MemberAlias moved with resolution; kept for tests.
+#[allow(unused_imports)]
 pub use zg_code::domain::MemberAlias;
 pub use zg_code::domain::SymbolType;
 // Visibility has no consumers yet.
@@ -56,16 +59,16 @@ pub(crate) use zg_code::domain::FileGraphResult;
 pub use zg_code::domain::GraphEdgeKind;
 pub(crate) use zg_code::domain::PendingRef;
 pub(crate) use zg_code::domain::PendingRefStatus;
-pub(crate) use zg_code::domain::PreprocessorDirective;
-pub(crate) use zg_code::domain::PreprocessorKind;
 
 // Models.
-pub(crate) use model::EmbeddingMetric;
-pub(crate) use model::EmbeddingModelInfo;
+pub(crate) use zg_code::domain::model::{EmbeddingMetric, EmbeddingModelInfo};
 
 // Sources.
 pub(crate) use zg_code::domain::ByteRange;
+// Directory records moved with the storage collections; kept for tests.
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::DirectoryId;
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::DirectoryRecord;
 pub use zg_code::domain::FileCategory;
 pub use zg_code::domain::FileFormat;
@@ -77,14 +80,11 @@ pub use zg_code::domain::PdfRect;
 pub(crate) use zg_code::domain::Range;
 pub(crate) use zg_code::domain::SourcePath;
 pub(crate) use zg_code::domain::TextRange;
+#[allow(unused_imports)]
 pub(crate) use zg_code::domain::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 // Consumed by the cross-file reference resolver.
-pub(crate) use zg_code::domain::{formats_for_path, reference_compatible_with};
-#[cfg(test)]
-pub(crate) use zg_code::domain::PdfPageLocation;
+pub(crate) use zg_code::domain::formats_for_path;
 
 // Workspaces.
-pub use workspace::ScanRules;
-pub(crate) use workspace::SourceRoot;
-pub(crate) use workspace::Workspace;
-pub(crate) use workspace::WorkspaceLayout;
+pub use zg_store::workspace::domain::ScanRules;
+pub(crate) use zg_store::workspace::domain::{Workspace, WorkspaceLayout};

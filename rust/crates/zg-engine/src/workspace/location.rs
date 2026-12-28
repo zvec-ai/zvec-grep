@@ -1,6 +1,8 @@
 //! Resolve workspace storage and persist explicit choices in the user configuration.
 
 use super::lock::LockWait;
+#[cfg(test)]
+use super::lock::lock_wait;
 use crate::{
     EngineError, EngineResult,
     api::index::IndexOptions,

@@ -11,7 +11,7 @@ use crate::{
         read_session::{ReadSessionCache, ReadSessionLease},
     },
     utils::{directory_exists, resolve_directory},
-    workspace::{find_nearest_workspace, lock::LockWait, manifest::read_workspace_manifest},
+    workspace::{find_nearest_workspace, lock::lock_wait, manifest::read_workspace_manifest},
 };
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
@@ -55,7 +55,7 @@ pub(crate) async fn read_index<T: Send + 'static>(
     validate: impl FnOnce(Option<&IndexDescriptor>) -> EngineResult<()>,
     query: impl FnOnce(&IndexStore) -> EngineResult<T> + Send + 'static,
 ) -> EngineResult<Option<T>> {
-    let wait = LockWait::new(read.signal, read.lock_timeout_ms)?;
+    let wait = lock_wait(read.signal, read.lock_timeout_ms)?;
     wait.check_cancelled()?;
     let requested = resolve_directory(read.root)?;
     // Only an unconfigured index allows a source scan. Propagate incompatible
