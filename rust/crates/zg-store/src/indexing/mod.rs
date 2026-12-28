@@ -8,4 +8,5 @@ pub mod bind;
 pub mod document;
 pub mod fts;
 pub mod graph_assembly;
+pub mod scan;
 pub mod storage;

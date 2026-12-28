@@ -7024,10 +7024,13 @@ dependencies = [
 name = "zg-lite"
 version = "0.0.1"
 dependencies = [
+ "ripgrep",
  "serde_json",
  "tempfile",
+ "uuid",
  "zg-code",
  "zg-pattern",
+ "zg-store",
 ]
 
 [[package]]

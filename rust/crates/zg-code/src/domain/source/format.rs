@@ -175,6 +175,27 @@ impl FileFormat {
     }
 }
 
+/// Whether a format's bytes are directly indexable text documents.
+///
+/// PDF and image bytes need dedicated extraction; code, data, and these
+/// document formats are indexed from decoded text.
+#[must_use]
+pub fn is_text_document(format: FileFormat) -> bool {
+    matches!(
+        format,
+        FileFormat::AsciiDoc
+            | FileFormat::Eml
+            | FileFormat::Markdown
+            | FileFormat::Mhtml
+            | FileFormat::Org
+            | FileFormat::Rst
+            | FileFormat::Rtf
+            | FileFormat::Srt
+            | FileFormat::Text
+            | FileFormat::WebVtt
+    )
+}
+
 /// Formats that could own `path`, resolved with the same file-name rules as
 /// [`FileFormat::from_file_name`].
 ///

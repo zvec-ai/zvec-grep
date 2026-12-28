@@ -1,5 +1,7 @@
 //! Minimal standalone process CLI around the shared pattern and code kernels.
 
+mod index;
+
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -21,7 +23,8 @@ pub use zg_pattern::{
 };
 
 const USAGE: &str = "Usage: zg --rg [OPTIONS] PATTERN [PATH ...]
-       zg --find-definition [OPTIONS] <symbol> [root]";
+       zg --find-definition [OPTIONS] <symbol> [root]
+       zg --index [root] [--graph|--no-graph] [--rebuild]";
 
 /// Maximum length of a symbol query in characters, as in the full CLI.
 const MAX_SYMBOL_CHARS: usize = 1024;
@@ -63,6 +66,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         if arg == "--find-definition" {
             args.remove(i);
             return find_definition(&args);
+        }
+        if arg == "--index" {
+            args.remove(i);
+            return index::run(&args);
         }
         if arg == "--rg" {
             args.remove(i);

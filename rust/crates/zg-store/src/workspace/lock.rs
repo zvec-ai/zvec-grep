@@ -446,7 +446,8 @@ fn check_workspace_parent(storage_dir: &Path, operation: &str) -> Result<(), Eng
     reject_symlink(storage_dir)
 }
 
-/// Test-facing synchronous lock that also drains read caches for writers.
+/// Synchronous lock used by `zg --index` and tests, draining read caches for
+/// writers.
 ///
 /// # Errors
 /// Returns an error when the lock cannot be taken or caches cannot be drained.

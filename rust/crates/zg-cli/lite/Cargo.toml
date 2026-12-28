@@ -17,8 +17,11 @@ required-features = ["cli"]
 cli = []
 
 [dependencies]
+ripgrep.workspace = true
+uuid.workspace = true
 zg-code = { path = "../../zg-code" }
 zg-pattern = { path = "../../zg-engine/pattern" }
+zg-store = { path = "../../zg-store" }
 
 [dev-dependencies]
 serde_json.workspace = true

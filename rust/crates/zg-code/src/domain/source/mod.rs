@@ -16,6 +16,7 @@ pub use file::FileSnapshot;
 pub use format::FileCategory;
 pub use format::FileFormat;
 pub use format::formats_for_path;
+pub use format::is_text_document;
 pub use format::reference_compatible_with;
 pub use path::SourcePath;
 pub use pdf::PdfRect;

@@ -85,7 +85,7 @@ fn only_a_route_flag_selects_rg() -> Result<(), Box<dyn Error>> {
     fs::write(fixture.root.path().join("--rg"), "--rg\n")?;
     for args in [
         &["needle"][..],
-        &["--index"],
+        &["--status"],
         &["-e", "--rg"],
         &["--", "--rg"],
     ] {
@@ -397,4 +397,67 @@ fn find_definition_marks_omitted_matches_beyond_the_limit() -> Result<(), Box<dy
     );
     assert!(output.stderr.is_empty());
     Ok(())
+}
+
+#[test]
+fn index_builds_and_refreshes_a_workspace_index() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.md"), "hello world\n")?;
+    fs::write(
+        root.join("b.rs"),
+        "fn main() {\n    helper();\n}\n\nfn helper() -> u32 {\n    1\n}\n",
+    )?;
+    fs::create_dir(root.join("node_modules"))?;
+    fs::write(root.join("node_modules/pkg.js"), "ignored\n")?;
+
+    let build = fixture.run(ZG, &["--index"], 0);
+    let stdout = String::from_utf8(build.stdout.clone())?;
+    assert!(stdout.starts_with("indexed 2 files"), "{stdout}");
+    assert!(output_has_no_failures(&build));
+    let storage = root.join(".zvec-grep");
+    assert!(storage.join("manifest.json").is_file());
+    assert!(!storage.join("index/graph/graph.sqlite").exists());
+
+    // A refresh sees identical bytes as unchanged and keeps the layout.
+    let refresh = fixture.run(ZG, &["--index"], 0);
+    let stdout = String::from_utf8(refresh.stdout.clone())?;
+    assert!(
+        stdout.starts_with("indexed 0 files") && stdout.contains("2 unchanged"),
+        "{stdout}"
+    );
+    assert!(output_has_no_failures(&refresh));
+
+    // A graph rebuild replaces the index and adds the graph database.
+    let rebuild = fixture.run(ZG, &["--index", "--graph", "--rebuild"], 0);
+    assert!(String::from_utf8(rebuild.stdout.clone())?.starts_with("indexed 2 files"));
+    assert!(output_has_no_failures(&rebuild));
+    assert!(storage.join("index/graph/graph.sqlite").is_file());
+
+    // The graph switch is part of the index identity; only a rebuild can flip it.
+    let flipped = fixture.run(ZG, &["--index", "--no-graph"], 2);
+    assert!(String::from_utf8_lossy(&flipped.stderr).contains("incompatible"));
+    assert!(String::from_utf8_lossy(&flipped.stderr).contains("help: "));
+
+    // Unknown flags and extra roots are rejected.
+    fixture.run(ZG, &["--index", "--bogus"], 2);
+    fixture.run(ZG, &["--index", "a.md", "b.rs"], 2);
+
+    // A modified file is reindexed; a removed one leaves with the sweep.
+    fs::write(root.join("a.md"), "changed bytes\n")?;
+    fs::remove_file(root.join("b.rs"))?;
+    let update = fixture.run(ZG, &["--index"], 0);
+    let stdout = String::from_utf8(update.stdout.clone())?;
+    assert!(
+        stdout.starts_with("indexed 1 files") && stdout.contains("1 deleted"),
+        "{stdout}"
+    );
+    assert!(output_has_no_failures(&update));
+    Ok(())
+}
+
+fn output_has_no_failures(output: &Output) -> bool {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .all(|line| !line.starts_with("failed "))
 }
