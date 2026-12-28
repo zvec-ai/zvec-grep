@@ -994,7 +994,7 @@ impl WorkspaceRuntimeManager {
             info.compatibility
                 .ensure_compatible()
                 .map_err(|error| error.with_workspace_root(&info.root))?;
-            request.ensure_index_types(
+            prepared.ensure_index_types(
                 info.workspace_index
                     .as_ref()
                     .and_then(|index| index.index_types),

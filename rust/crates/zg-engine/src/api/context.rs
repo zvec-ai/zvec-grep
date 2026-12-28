@@ -18,6 +18,17 @@ impl PreparedContext {
         &self.options
     }
 
+    /// Check that the workspace supports the prepared query's search routes.
+    ///
+    /// # Errors
+    /// Returns an error if the workspace does not support those routes.
+    pub fn ensure_index_types(
+        &self,
+        types: Option<crate::api::index::IndexTypes>,
+    ) -> crate::EngineResult<()> {
+        self.request.ensure_index_types(types)
+    }
+
     /// Check the published collections after earlier writers finish and before
     /// scheduling a refresh that might send workspace contents.
     ///
@@ -402,21 +413,6 @@ pub mod options {
                 options: self,
                 request,
             })
-        }
-
-        /// Checks that the selected workspace index supports the requested search routes.
-        ///
-        /// # Errors
-        /// Returns an error for an invalid query or a route the index does not support.
-        pub fn ensure_index_types(
-            &self,
-            types: Option<crate::api::index::IndexTypes>,
-        ) -> crate::EngineResult<()> {
-            if types != Some(crate::api::index::IndexTypes::Graph) {
-                return Ok(());
-            }
-            crate::pipelines::indexed_search::context::normalize_context_request(self)?
-                .ensure_index_types(types)
         }
 
         pub(crate) fn validate_file_selection(&self) -> crate::EngineResult<()> {

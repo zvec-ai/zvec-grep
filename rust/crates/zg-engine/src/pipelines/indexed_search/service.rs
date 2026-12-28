@@ -212,7 +212,14 @@ pub(crate) fn query_targets(
     options: &ContextOptions,
     input: QueryInput,
 ) -> crate::EngineResult<Vec<ContentIndex>> {
-    options.ensure_index_types(Some(descriptor.index_types()))?;
+    let index_types = descriptor.index_types();
+    if index_types == crate::api::index::IndexTypes::Graph {
+        if matches!(input, QueryInput::ImageVector(_)) {
+            return Err(super::context::graph_only_search_error(false));
+        }
+        super::context::normalize_context_request(options)?
+            .ensure_index_types(Some(index_types))?;
+    }
     let enabled = descriptor.content_indexes();
     for kind in &options.target_kinds {
         if !enabled.iter().any(|table| table.kind == *kind) {

@@ -95,14 +95,18 @@ impl NormalizedContextRequest {
                 .iter()
                 .flat_map(|group| &group.routes)
                 .any(|route| route.mode == ContextRouteMode::Fts);
-            return Err(EngineError::unsupported(if uses_fts {
-                "FTS is not enabled for this workspace index"
-            } else {
-                "vector search is not enabled for this workspace index"
-            }));
+            return Err(graph_only_search_error(uses_fts));
         }
         Ok(())
     }
+}
+
+pub(super) fn graph_only_search_error(uses_fts: bool) -> EngineError {
+    EngineError::unsupported(if uses_fts {
+        "FTS is not enabled for this workspace index"
+    } else {
+        "vector search is not enabled for this workspace index"
+    })
 }
 
 #[derive(Debug)]

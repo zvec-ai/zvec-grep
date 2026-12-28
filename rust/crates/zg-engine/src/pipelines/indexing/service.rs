@@ -140,8 +140,9 @@ impl WorkspaceIndexService {
         let previous = existing
             .as_ref()
             .and_then(|workspace| workspace.index().descriptor());
-        let index_types =
-            options.effective_index_types(previous.map(IndexDescriptor::index_types))?;
+        let saved_index_types = previous.map(IndexDescriptor::index_types);
+        let index_types = options.effective_index_types(saved_index_types)?;
+        let changing_index_types = saved_index_types.is_some_and(|saved| saved != index_types);
         let graph_only = index_types == crate::api::index::IndexTypes::Graph;
         if graph_only
             && (options.fts.is_some()
@@ -374,6 +375,7 @@ impl WorkspaceIndexService {
             .run_index(
                 &workspace,
                 rebuilding,
+                changing_index_types,
                 acquired,
                 extractor,
                 &options,
@@ -441,6 +443,7 @@ impl WorkspaceIndexService {
         &self,
         workspace: &Workspace,
         rebuilding: bool,
+        changing_index_types: bool,
         models: IndexModels,
         extractor: crate::extraction::ExtractionService,
         options: &IndexOptions,
@@ -519,7 +522,22 @@ impl WorkspaceIndexService {
             snapshot,
             models.deferred,
         ))
-        .await;
+        .await
+        .and_then(|(indexed, files_indexed)| {
+            if changing_index_types && files_indexed == 0 && indexed.files_failed > 0 {
+                let failure = &indexed.failed_files[0];
+                return Err(EngineError::storage_failure(format!(
+                    "All {} files failed while changing index types. The existing index was kept.",
+                    indexed.files_failed
+                ))
+                .with_help(format!(
+                    "Check the failure in {}. {}",
+                    failure.path.display(),
+                    failure.reason
+                )));
+            }
+            Ok(indexed)
+        });
         // Cross-file resolution runs once per pass, after every file snapshot is
         // durable. A failed sweep degrades to "still pending": unresolved
         // references stay queued for the next pass instead of failing an index

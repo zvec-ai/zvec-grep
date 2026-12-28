@@ -147,7 +147,8 @@ struct IndexOperationState<'a> {
 pub(in crate::pipelines) async fn index_workspace(
     context: &IndexingContext<'_>,
 ) -> Result<IndexResult, EngineError> {
-    index_workspace_with_snapshot(context, None, BTreeMap::new()).await
+    let (result, _) = index_workspace_with_snapshot(context, None, BTreeMap::new()).await?;
+    Ok(result)
 }
 
 /// Discovery reused from workspace analysis still belongs to the first scan.
@@ -160,7 +161,7 @@ pub(super) async fn index_workspace_with_snapshot(
     context: &IndexingContext<'_>,
     snapshot: Option<TimedScan>,
     deferred: BTreeMap<CollectionKind, EngineError>,
-) -> Result<IndexResult, EngineError> {
+) -> Result<(IndexResult, usize), EngineError> {
     validate_context(context, &deferred)?;
     let mut operation = IndexOperationState {
         extraction: context.extractor.start_operation(),
@@ -256,7 +257,8 @@ pub(super) async fn index_workspace_with_snapshot(
             embedding: None,
         },
     );
-    Ok(result)
+    let files_indexed = passes.iter().map(|pass| pass.stats.files_indexed).sum();
+    Ok((result, files_indexed))
 }
 
 pub(crate) async fn get_workspace_index_status(
@@ -3621,7 +3623,7 @@ mod tests {
     async fn reused_discovery_counts_toward_scan_and_total_time() {
         let directory = tempdir().expect("workspace");
         let scanner = RecordingScanner::new();
-        let result = index_workspace_with_snapshot(
+        let (result, _) = index_workspace_with_snapshot(
             &IndexingContext {
                 workspace: &workspace(directory.path()),
                 storage: &MemoryStorage::default(),
@@ -5436,7 +5438,7 @@ mod tests {
                     EngineError::permission_denied("image consent required"),
                 )])
             };
-            let unchanged = index_workspace_with_snapshot(&context, None, denied())
+            let (unchanged, _) = index_workspace_with_snapshot(&context, None, denied())
                 .await
                 .expect("no image consent needed for unchanged files");
             assert_eq!(unchanged.files_unchanged, 3);
@@ -5450,7 +5452,7 @@ mod tests {
             assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
             std::fs::write(&path, b"corrupt").expect("broken image");
             assert!(pending().is_empty(), "corrupt images stay local");
-            let result = index_workspace_with_snapshot(&context, None, denied())
+            let (result, _) = index_workspace_with_snapshot(&context, None, denied())
                 .await
                 .expect("corrupt file is a local failure");
             assert_eq!(result.files_failed, 1);
