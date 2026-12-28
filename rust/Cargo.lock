@@ -6840,6 +6840,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "zg-code"
+version = "0.3.1"
+dependencies = [
+ "base64 0.23.1",
+ "encoding_rs",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-c",
+ "tree-sitter-c-sharp",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-kotlin-ng",
+ "tree-sitter-php",
+ "tree-sitter-python",
+ "tree-sitter-ruby",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "unicode-segmentation",
+ "zg-engine-macros",
+ "zg-pattern",
+]
+
+[[package]]
 name = "zg-daemon"
 version = "0.3.1"
 dependencies = [
@@ -6940,6 +6969,7 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "windows-sys 0.61.2",
+ "zg-code",
  "zg-engine-macros",
  "zg-host-native",
  "zg-llama-native",
@@ -6978,6 +7008,7 @@ version = "0.0.1"
 dependencies = [
  "serde_json",
  "tempfile",
+ "zg-code",
  "zg-pattern",
 ]
 

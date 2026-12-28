@@ -3,7 +3,7 @@ use super::{rust_modules::RustModules, storage::SymbolStorage};
 use crate::{
     EngineError, EngineResult,
     api::symbols::SymbolDefinition,
-    domain::{CodeMetadata, EntityId, EntityMetadata, FileRecord, Language, Range},
+    domain::{CodeMetadata, EntityId, EntityMetadata, FileRecord, Language},
     pipelines::indexed_search::path_filter::resolve_glob_filter,
     storage::{
         ReadView,
@@ -13,27 +13,11 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
-    path::Path,
 };
 
-pub(crate) fn split_symbol(symbol: &str) -> (String, Option<String>) {
-    let (absolute, path) = symbol
-        .strip_prefix("::")
-        .map_or((false, symbol), |rest| (true, rest));
-    let (scope, name) = match path.rsplit_once("::") {
-        Some((scope, name)) => (Some(scope), name),
-        // `::main` names a top-level definition; plain `main` matches any scope.
-        None if absolute => (Some(""), path),
-        None => (None, path),
-    };
-    (name.to_owned(), scope.map(|scope| scope.replace('.', "::")))
-}
-
-pub(crate) fn dotted_symbol(symbol: &str, name: &str) -> Option<(String, Option<String>)> {
-    name.rsplit_once('.')
-        .filter(|(scope, name)| !scope.is_empty() && !name.is_empty())
-        .map(|_| split_symbol(&symbol.replace('.', "::")))
-}
+pub(crate) use zg_code::find::{
+    compare_symbols, describe_symbol, dotted_symbol, lexical_scope, split_symbol,
+};
 
 pub(crate) fn select_exact<T>(
     symbol: &str,
@@ -52,13 +36,6 @@ pub(crate) fn select_exact<T>(
     Ok((name, scope, matches))
 }
 
-pub(crate) fn compare_symbols(a: &SymbolDefinition, b: &SymbolDefinition) -> std::cmp::Ordering {
-    a.file_path
-        .cmp(&b.file_path)
-        .then_with(|| a.start_line.cmp(&b.start_line))
-        .then_with(|| a.name.cmp(&b.name))
-}
-
 pub(crate) fn symbol_filter(
     storage: &impl SymbolStorage,
     globs: &[crate::domain::GlobRule],
@@ -70,10 +47,6 @@ pub(crate) fn symbol_filter(
         false,
         || storage.list_file_paths(),
     )
-}
-
-pub(crate) fn lexical_scope(code: &CodeMetadata) -> String {
-    code.scope.as_deref().unwrap_or("").replace('.', "::")
 }
 
 pub(crate) fn visit_symbols(
@@ -158,27 +131,4 @@ pub(crate) fn describe(stored: &StoredEntity) -> Option<SymbolDefinition> {
         stored.file.relative_path().as_path(),
         &stored.entity.source_range(),
     )
-}
-
-pub(crate) fn describe_symbol(
-    metadata: &CodeMetadata,
-    path: &Path,
-    range: &Range,
-) -> Option<SymbolDefinition> {
-    let name = metadata
-        .symbol_name
-        .as_deref()
-        .filter(|name| !name.is_empty())?;
-    let Range::Text(range) = range else {
-        return None;
-    };
-    Some(SymbolDefinition {
-        name: match metadata.scope.as_deref().filter(|scope| !scope.is_empty()) {
-            Some(scope) => format!("{scope}::{name}"),
-            None => name.to_owned(),
-        },
-        file_path: path.to_path_buf(),
-        start_line: range.start_line(),
-        end_line: range.end_line(),
-    })
 }

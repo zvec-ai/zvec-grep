@@ -14,16 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zg_pattern::selection::{self, ConfigError};
-
-impl From<ConfigError> for EngineError {
-    fn from(error: ConfigError) -> Self {
-        match error {
-            ConfigError::Io(error) => Self::internal(error.to_string()),
-            ConfigError::Invalid(message) => Self::invalid_argument(message),
-        }
-    }
-}
+use zg_pattern::selection;
 
 /// Returns the per-user configuration path, independently of the daemon home.
 /// # Errors
@@ -132,11 +123,11 @@ fn listen_from_config(config: &Value) -> Result<String, EngineError> {
 }
 
 pub(crate) fn read_at(path: &Path) -> Result<Value, EngineError> {
-    parse_global_config(&selection::read_config(path)?)
+    parse_global_config(&selection::read_config(path).map_err(EngineError::from)?)
 }
 
 fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
-    let fields = selection::config_fields(value)?;
+    let fields = selection::config_fields(value).map_err(EngineError::from)?;
     check_known_fields(
         fields,
         &[
@@ -172,7 +163,7 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
             }
         }
     }
-    if let Some(storage) = selection::workspace_storage(fields)? {
+    if let Some(storage) = selection::workspace_storage(fields).map_err(EngineError::from)? {
         parsed.insert(
             "workspaceStorage".to_owned(),
             Value::Object(storage.clone()),

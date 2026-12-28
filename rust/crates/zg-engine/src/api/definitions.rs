@@ -6,20 +6,10 @@ use super::symbols::validate_symbol;
 pub use crate::domain::GlobRule;
 use serde::{Deserialize, Serialize};
 
-/// Default number of source locations returned by a definition lookup.
-pub const DEFAULT_DEFINITION_LIMIT: usize = 10;
-/// Maximum number of source locations returned by a definition lookup.
-pub const MAX_DEFINITION_LIMIT: usize = 50;
-
-/// Controls source output independently of the number of locations.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DefinitionPreview {
-    None,
-    #[default]
-    Short,
-    Full,
-}
+pub use zg_code::find::{
+    DEFAULT_DEFINITION_LIMIT, DefinitionMatch, DefinitionPreview, DefinitionResult,
+    DefinitionSource, MAX_DEFINITION_LIMIT,
+};
 
 /// Locate exact symbols in the index or, when unindexed, by parsing matching source files.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -59,40 +49,14 @@ impl DefinitionOptions {
         }
         Ok(())
     }
-}
 
-/// Source from the same entity as the reported location.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DefinitionSource {
-    Complete(String),
-    /// A prefix ending at a line boundary.
-    Truncated(String),
-    /// The first line or complete entity exceeded its byte budget.
-    Omitted,
-}
-
-/// One exact source location, which can be a body or a declaration.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefinitionMatch {
-    #[serde(flatten)]
-    pub symbol: SymbolDefinition,
-    pub declaration: bool,
-    pub signature: Option<String>,
-    pub source: Option<DefinitionSource>,
-}
-
-/// The exact source locations found for a symbol lookup.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefinitionResult {
-    pub matches: Vec<DefinitionMatch>,
-    /// Locations and source came from the stored snapshot.
-    pub indexed: bool,
-    /// Whether additional matches were omitted by the limit.
-    pub truncated: bool,
-    /// The on-demand scan could not inspect every candidate within its budget.
-    #[serde(default)]
-    pub scan_incomplete: bool,
+    /// The engine-independent options consumed by the shared source scan.
+    pub(crate) fn lookup_options(&self) -> zg_code::find::DefinitionOptions {
+        zg_code::find::DefinitionOptions {
+            symbol: self.symbol.clone(),
+            globs: self.globs.clone(),
+            limit: self.limit,
+            preview: self.preview,
+        }
+    }
 }

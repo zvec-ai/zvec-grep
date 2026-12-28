@@ -5,7 +5,7 @@ pub mod definitions;
 pub mod files;
 pub mod index;
 pub mod info;
-mod native_path;
+pub(crate) use zg_code::find::native_path;
 pub mod paths;
 pub mod pattern;
 pub mod relationships;
