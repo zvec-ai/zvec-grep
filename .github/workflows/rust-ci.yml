@@ -168,7 +168,7 @@ jobs:
         run: |
           cargo tree --locked --color never -p zg-lite --features cli -e normal,build --prefix none > dependencies.txt
           if grep -E '^(zg-[^ ]+|zvec-rust|llama-cpp-2|ort|liteparse|tree-sitter|tokio) ' dependencies.txt |
-              grep -Ev '^zg-(lite|pattern) '; then
+              grep -Ev '^zg-(code|engine-macros|lite|pattern) |^tree-sitter '; then
             echo "::error::Full-only dependency found in zg-lite"
             exit 1
           fi

@@ -1,24 +1,13 @@
 //! Collect typed engine results and diagnostics from the shared Git snapshot.
 
 use super::{CheckedPaths, PatternSearchReply, PatternSearchRequest, check_cancelled, diagnostics};
-use crate::{EngineError, EngineResult};
+use crate::EngineResult;
 use std::{
     ops::ControlFlow,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
-use zg_pattern::revision::{RevisionError, Snapshot};
-
-impl From<RevisionError> for EngineError {
-    fn from(error: RevisionError) -> Self {
-        match error {
-            RevisionError::InvalidArgument(message) => Self::invalid_argument(message),
-            RevisionError::Storage(message) => Self::storage_failure(message),
-            RevisionError::Io(context, error) => Self::from_io(context, &error),
-            RevisionError::Cancelled => Self::cancelled(error.to_string()),
-        }
-    }
-}
+use zg_pattern::revision::Snapshot;
 
 pub(super) fn search(
     root: &Path,
