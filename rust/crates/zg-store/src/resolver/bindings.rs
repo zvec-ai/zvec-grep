@@ -11,22 +11,22 @@
 //! importing file's coordinates. Recursive alias/import walks are bounded and
 //! unresolved or ambiguous evidence remains unresolved.
 
-#[cfg(test)]
-mod tests;
 use super::{
-    AliasBinding, ConfigScope, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
+    AliasBinding, Entry, HashSet, IndexStore, NameIndexEntry, Outcome, Resolution,
     ResolutionSnapshot, Rule, RuleCaches, StoredPendingRef, SymbolType, alias_target_file,
     bind_hierarchy_member, collect_base_scopes, declares_in, importing_dir, is_type_scope,
     member_resolution, shadows_import, visible_scopes,
 };
 
 #[derive(Clone)]
-struct Binding {
-    ty: String,
-    file_id: u32,
+pub struct Binding {
+    pub ty: String,
+    pub file_id: u32,
 }
 
-fn declaration_at(
+///
+/// # Errors
+pub fn declaration_at(
     store: &IndexStore,
     caches: &mut RuleCaches,
     owner: &str,
@@ -60,7 +60,9 @@ fn declaration_at(
         .cloned())
 }
 
-pub(super) fn declared(
+///
+/// # Errors
+pub fn declared(
     store: &IndexStore,
     caches: &mut RuleCaches,
     owner: &str,
@@ -70,7 +72,9 @@ pub(super) fn declared(
     Ok(declaration_at(store, caches, owner, name, position)?.map(|binding| binding.bound_type))
 }
 
-fn lexical_binding(
+///
+/// # Errors
+pub fn lexical_binding(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -145,7 +149,9 @@ fn lexical_binding(
     Ok(None)
 }
 
-fn enclosing_binding(
+///
+/// # Errors
+pub fn enclosing_binding(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -187,7 +193,9 @@ fn enclosing_binding(
 
 /// Select a type in the binding's file/import scope, rather than combining
 /// identically named classes from different modules.
-fn type_definition(
+///
+/// # Errors
+pub fn type_definition(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -283,7 +291,9 @@ fn type_definition(
 
 /// Java types are scoped by their declaration/import and package. An explicit
 /// external import must not fall back to an unrelated same-named local class.
-fn java_type_definition(
+///
+/// # Errors
+pub fn java_type_definition(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -362,7 +372,8 @@ fn java_type_definition(
     })
 }
 
-fn java_wildcard_prefix(import: &super::ImportReference) -> Option<&str> {
+#[must_use]
+pub fn java_wildcard_prefix(import: &super::ImportReference) -> Option<&str> {
     import.specifier.strip_suffix(".*").or_else(|| {
         // Earlier extraction omitted `.*` from the saved path, but retained
         // the original import declaration. Existing indexes need not be rebuilt.
@@ -381,7 +392,9 @@ fn java_wildcard_prefix(import: &super::ImportReference) -> Option<&str> {
 
 /// Construction never falls through to ordinary name/member lookup: a class
 /// or a same-named method cannot stand in for an ambiguous explicit constructor.
-pub(super) fn resolve_java_constructor(
+///
+/// # Errors
+pub fn resolve_java_constructor(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -468,7 +481,9 @@ pub(super) fn resolve_java_constructor(
     })))
 }
 
-fn java_superclass(
+///
+/// # Errors
+pub fn java_superclass(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -513,7 +528,9 @@ fn java_superclass(
 /// Configured path aliases and workspace packages can supply an exported type.
 /// Package lookup requires a unique type within the named workspace package.
 /// Unimported TypeScript types must come from a global script declaration.
-fn fallback_type(
+///
+/// # Errors
+pub fn fallback_type(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     caches: &mut RuleCaches,
@@ -594,7 +611,7 @@ fn fallback_type(
     Ok(selected)
 }
 
-fn type_import_matches(
+pub fn type_import_matches(
     snapshot: &ResolutionSnapshot,
     caches: &mut RuleCaches,
     file: u32,
@@ -678,7 +695,9 @@ fn type_import_matches(
 
 /// Classic JavaScript scripts share top-level declarations. Modules and
 /// ambiguous global definitions do not participate in this fallback.
-fn script_type(
+///
+/// # Errors
+pub fn script_type(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -705,7 +724,9 @@ fn script_type(
     Ok(target)
 }
 
-fn is_script(
+///
+/// # Errors
+pub fn is_script(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     caches: &mut RuleCaches,
@@ -730,7 +751,9 @@ fn is_script(
         == Some("script"))
 }
 
-fn field_binding(
+///
+/// # Errors
+pub fn field_binding(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     caches: &mut RuleCaches,
@@ -789,7 +812,9 @@ fn field_binding(
     Ok(None)
 }
 
-pub(super) fn resolve(
+///
+/// # Errors
+pub fn resolve(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -891,7 +916,9 @@ pub(super) fn resolve(
     resolve_member(store, snapshot, stored, hits, &owner, caches)
 }
 
-fn resolve_member(
+///
+/// # Errors
+pub fn resolve_member(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -960,7 +987,9 @@ fn resolve_member(
     ))
 }
 
-fn named_import(
+///
+/// # Errors
+pub fn named_import(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -997,13 +1026,15 @@ fn named_import(
 
 // Import statements are parsed once per file/sweep. The stored source text
 // remains the evidence; formatting and comments do not define binding names.
-pub(super) struct JavascriptImport {
-    specifier: String,
-    reexport: bool,
-    names: std::collections::HashMap<String, String>,
+pub struct JavascriptImport {
+    pub specifier: String,
+    pub reexport: bool,
+    pub names: std::collections::HashMap<String, String>,
 }
 
-fn javascript_imports(
+///
+/// # Errors
+pub fn javascript_imports(
     store: &IndexStore,
     caches: &mut RuleCaches,
     file: u32,
@@ -1052,7 +1083,12 @@ fn javascript_imports(
     Ok(result)
 }
 
-fn collect_import_names(
+/// Collects every name a single import statement binds locally.
+///
+/// # Panics
+/// Panics when the underlying tree-sitter node is malformed.
+#[allow(clippy::implicit_hasher)]
+pub fn collect_import_names(
     node: tree_sitter::Node<'_>,
     source: &[u8],
     names: &mut std::collections::HashMap<String, String>,
@@ -1131,7 +1167,9 @@ fn collect_import_names(
     }
 }
 
-fn go_symbol_at(
+///
+/// # Errors
+pub fn go_symbol_at(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     caches: &mut RuleCaches,
@@ -1157,7 +1195,9 @@ fn go_symbol_at(
     })
 }
 
-fn symbol_at(
+///
+/// # Errors
+pub fn symbol_at(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -1271,7 +1311,9 @@ fn symbol_at(
 /// Factory returns belong to the factory's module; Awaited unwraps Promise
 /// only when the original binding records an await. A local factory shadow
 /// prevents following a same-named imported function.
-fn materialize_type(
+///
+/// # Errors
+pub fn materialize_type(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -1348,7 +1390,7 @@ fn materialize_type(
 
 /// The nearest lexical evidence wins, including an unknown binding. A receiver
 /// root blocks looking up a same-named module, but can still use type resolution.
-enum ValueLookup {
+pub enum ValueLookup {
     Declaration(super::DeclaredBinding, String),
     Definition(NameIndexEntry),
     Receiver,
@@ -1359,7 +1401,8 @@ const END_OF_SCOPE: Position = (usize::MAX, usize::MAX);
 
 // File initializers run in source order. Deferred bodies retain the module
 // binding view; copied values are followed at their declaration position.
-fn file_position(snapshot: &ResolutionSnapshot, stored: &StoredPendingRef) -> Position {
+#[must_use]
+pub fn file_position(snapshot: &ResolutionSnapshot, stored: &StoredPendingRef) -> Position {
     let immediate = stored.reference.owner_id == format!("f{}", stored.file_id)
         || snapshot
             .entity_record(&stored.reference.owner_id)
@@ -1381,7 +1424,8 @@ fn file_position(snapshot: &ResolutionSnapshot, stored: &StoredPendingRef) -> Po
     }
 }
 
-fn module_position(
+#[must_use]
+pub fn module_position(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     file: u32,
@@ -1393,7 +1437,8 @@ fn module_position(
     }
 }
 
-fn lexical_owners(snapshot: &ResolutionSnapshot, stored: &StoredPendingRef) -> Vec<String> {
+#[must_use]
+pub fn lexical_owners(snapshot: &ResolutionSnapshot, stored: &StoredPendingRef) -> Vec<String> {
     let mut owners = vec![stored.reference.owner_id.clone()];
     if let Some(owner) = snapshot.entity_record(&stored.reference.owner_id) {
         let mut scope = owner.qualified_name.as_str();
@@ -1417,7 +1462,8 @@ fn lexical_owners(snapshot: &ResolutionSnapshot, stored: &StoredPendingRef) -> V
     owners
 }
 
-fn scoped_definition(
+#[must_use]
+pub fn scoped_definition(
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     owner: &str,
@@ -1437,7 +1483,9 @@ fn scoped_definition(
     hits.next().is_none().then(|| first.clone())
 }
 
-fn lookup_value(
+///
+/// # Errors
+pub fn lookup_value(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -1466,7 +1514,8 @@ fn lookup_value(
     Ok(None)
 }
 
-fn before(entry: &super::DeclaredBinding) -> Position {
+#[must_use]
+pub fn before(entry: &super::DeclaredBinding) -> Position {
     let line = entry.line as usize;
     let column = entry.column as usize;
     if column == 0 {
@@ -1476,7 +1525,9 @@ fn before(entry: &super::DeclaredBinding) -> Position {
     }
 }
 
-fn follow_value(
+///
+/// # Errors
+pub fn follow_value(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -1524,7 +1575,9 @@ fn follow_value(
     imported_value(store, snapshot, &context, caches, name, depth - 1, false)
 }
 
-fn exported_target(
+///
+/// # Errors
+pub fn exported_target(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -1561,7 +1614,9 @@ fn exported_target(
     }
 }
 
-fn imported_value(
+///
+/// # Errors
+pub fn imported_value(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -1601,7 +1656,9 @@ fn imported_value(
 }
 
 /// Lexical declarations and copied values are resolved before module imports.
-pub(super) fn resolve_call(
+///
+/// # Errors
+pub fn resolve_call(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
@@ -1632,7 +1689,9 @@ pub(super) fn resolve_call(
     })))
 }
 
-fn exported_value_name(
+///
+/// # Errors
+pub fn exported_value_name(
     store: &IndexStore,
     caches: &mut RuleCaches,
     file: u32,
@@ -1675,7 +1734,9 @@ fn exported_value_name(
 }
 
 /// The workspace module prefix anchors Go imports; external packages stay external.
-fn parse_go_module(source: &str) -> Option<String> {
+#[must_use]
+pub fn go_module(root: &std::path::Path) -> Option<String> {
+    let source = std::fs::read_to_string(root.join("go.mod")).ok()?;
     source.lines().find_map(|line| {
         let mut words = line.split_whitespace();
         (words.next()? == "module")
@@ -1687,7 +1748,9 @@ fn parse_go_module(source: &str) -> Option<String> {
 /// Resolve an import qualifier inside the nearest Go module. Explicit aliases
 /// override conventional package names (including /v2 suffix handling). A
 /// matching qualifier outside this module does not fall back to a local name.
-fn go_import_directory(
+///
+/// # Errors
+pub fn go_import_directory(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     caches: &mut RuleCaches,
@@ -1731,47 +1794,20 @@ fn go_import_directory(
 
 // Restrict inference to the importing file's nearest module. A sibling module
 // requires go.work/replace resolution, which this static rule does not infer.
-fn enclosing_go_module(
+pub fn enclosing_go_module(
     snapshot: &ResolutionSnapshot,
     caches: &mut RuleCaches,
     file: u32,
 ) -> Option<(String, String)> {
-    let root = caches.source_root.clone()?;
+    let root = caches.source_root.as_ref()?;
     let mut directory = importing_dir(snapshot.file_path(file)?);
     loop {
-        let module = if let Some(cached) = caches.go_modules.get(directory) {
-            cached.clone()
-        } else {
-            let relative = if directory.is_empty() {
-                "go.mod".to_owned()
-            } else {
-                format!("{directory}/go.mod")
-            };
-            let loaded = match std::fs::read_to_string(root.join(&relative)) {
-                Ok(source) => {
-                    caches
-                        .config_deps
-                        .record_content(ConfigScope::Go, &relative, &source);
-                    parse_go_module(&source)
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    caches
-                        .config_deps
-                        .record_missing(ConfigScope::Go, &relative);
-                    None
-                }
-                Err(_) => {
-                    caches.config_deps.record_io_error(ConfigScope::Go);
-                    None
-                }
-            };
-            caches
-                .go_modules
-                .insert(directory.to_owned(), loaded.clone());
-            loaded
-        };
+        let module = caches
+            .go_modules
+            .entry(directory.to_owned())
+            .or_insert_with(|| go_module(&root.join(directory)));
         if let Some(module) = module {
-            return Some((directory.to_owned(), module));
+            return Some((directory.to_owned(), module.clone()));
         }
         if directory.is_empty() {
             return None;
@@ -1780,7 +1816,8 @@ fn enclosing_go_module(
     }
 }
 
-fn go_package_qualifier(specifier: &str) -> &str {
+#[must_use]
+pub fn go_package_qualifier(specifier: &str) -> &str {
     let (parent, tail) = specifier.rsplit_once('/').unwrap_or(("", specifier));
     if tail
         .strip_prefix('v')

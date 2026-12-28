@@ -16,11 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::domain::resolution::ResolutionSnapshot;
-use crate::domain::{PreprocessorDirective, PreprocessorKind};
-use crate::storage::IndexStore;
-
-use super::graph_resolver::import_target_file;
+use crate::resolver::import_target_file;
+use crate::store::IndexStore;
+use zg_code::domain::resolution::ResolutionSnapshot;
+use zg_code::domain::{PreprocessorDirective, PreprocessorKind};
 
 /// Deepest include chain the replay follows. Documents this deep are
 /// pathological; stopping keeps the walk bounded.
@@ -70,7 +69,7 @@ fn not(value: Tri) -> Tri {
 /// Events carry the line they take effect on *in the unit that included them*,
 /// so a `#define` in a header takes effect at its `#include`, which is where
 /// the preprocessor puts it too.
-pub(crate) struct MacroTimeline {
+pub struct MacroTimeline {
     events: HashMap<String, Vec<(usize, Support)>>,
 }
 
@@ -80,12 +79,12 @@ impl MacroTimeline {
     /// Only names a bare call in this file still spells are recorded: the
     /// timeline exists to answer those call sites, and a file with none pays
     /// nothing for the walk.
-    pub(crate) fn build(
+    pub fn build(
         store: &IndexStore,
         snapshot: &ResolutionSnapshot,
         language: &str,
         file_id: u32,
-    ) -> crate::EngineResult<Self> {
+    ) -> zg_code::EngineResult<Self> {
         let watched: HashSet<String> = store.pending_call_names(file_id)?.into_iter().collect();
         if watched.is_empty() {
             return Ok(Self {
@@ -118,7 +117,7 @@ impl MacroTimeline {
     }
 
     /// Whether the unit certainly has `name` defined at `line`.
-    pub(crate) fn defined_at(&self, name: &str, line: usize) -> bool {
+    pub fn defined_at(&self, name: &str, line: usize) -> bool {
         let Some(events) = self.events.get(name) else {
             return false;
         };
@@ -165,7 +164,7 @@ impl Replay<'_> {
         file_id: u32,
         origin: Option<usize>,
         inherited: Tri,
-    ) -> crate::EngineResult<()> {
+    ) -> zg_code::EngineResult<()> {
         if self.truncated || self.include_stack.len() >= MAX_INCLUDE_DEPTH {
             return Ok(());
         }
@@ -239,7 +238,7 @@ impl Replay<'_> {
     }
 
     /// The directives of one file, read once per replay.
-    fn directives(&mut self, file_id: u32) -> crate::EngineResult<Vec<PreprocessorDirective>> {
+    fn directives(&mut self, file_id: u32) -> zg_code::EngineResult<Vec<PreprocessorDirective>> {
         if let Some(cached) = self.directives.get(&file_id) {
             return Ok(cached.clone());
         }
@@ -260,7 +259,7 @@ impl Replay<'_> {
         region: Tri,
         line: usize,
         path: Option<&str>,
-    ) -> crate::EngineResult<()> {
+    ) -> zg_code::EngineResult<()> {
         if region == Tri::False {
             return Ok(());
         }

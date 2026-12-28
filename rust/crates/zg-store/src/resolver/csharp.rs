@@ -16,16 +16,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Outcome, Rule, RuleCaches, compatible_candidates, importing_dir, member_resolution};
 use super::{containing_entity, entry_by_id};
-use crate::domain::resolution::{NameIndexEntry, ResolutionSnapshot};
-use crate::domain::{FileFormat, GraphEdgeKind, SymbolType, formats_for_path};
-use crate::storage::IndexStore;
-use crate::storage::graph::{Resolution, StoredPendingRef};
+use crate::graph::{Resolution, StoredPendingRef};
+use crate::store::IndexStore;
+use zg_code::domain::resolution::{NameIndexEntry, ResolutionSnapshot};
+use zg_code::domain::{FileFormat, GraphEdgeKind, SymbolType, formats_for_path};
 
 const PROJECT_LAYOUT_KEY: &str = "csharp_projects";
 
 /// Resolved `.csproj` ownership of a workspace directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum CSharpProject {
+pub enum CSharpProject {
     /// Exactly one `.csproj` file owns the directory (workspace-relative path).
     Single(String),
     /// Multiple `.csproj` files live in the same directory; without `MSBuild`
@@ -56,7 +56,7 @@ struct UsingAlias {
 
 /// Per-sweep C# caches held inside [`RuleCaches`].
 #[derive(Default)]
-pub(super) struct CSharpCaches {
+pub struct CSharpCaches {
     projects: HashMap<String, CSharpProject>,
     using_aliases: HashMap<u32, Vec<UsingAlias>>,
     type_identities: HashMap<String, Vec<(String, u32)>>,
@@ -78,7 +78,7 @@ impl CSharpCaches {
 /// (`Acme.Models::Worker`) into the same `::` form as nested namespaces
 /// (`Acme::Models::Worker`) and qualified type references
 /// (`Acme.Models.Worker` → `Acme::Models::Worker`).
-pub(super) fn canonical_path(path: &str) -> std::borrow::Cow<'_, str> {
+pub fn canonical_path(path: &str) -> std::borrow::Cow<'_, str> {
     if path.contains('.') {
         std::borrow::Cow::Owned(path.replace('.', "::"))
     } else {
@@ -89,12 +89,12 @@ pub(super) fn canonical_path(path: &str) -> std::borrow::Cow<'_, str> {
 /// Detects whether the `.csproj` project layout for indexed C# files changed
 /// since the previous sweep and requeues resolved/failed C# references so
 /// incremental refreshes stay consistent with a full rebuild.
-pub(super) fn sync_project_layout(
+pub fn sync_project_layout(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     caches: &mut RuleCaches,
     signal: Option<&CancellationToken>,
-) -> crate::EngineResult<()> {
+) -> zg_code::EngineResult<()> {
     let Some(root) = caches.source_root.clone() else {
         return Ok(());
     };
@@ -204,12 +204,12 @@ fn project_ownership_changed(previous: &str, layout: &serde_json::Map<String, Va
 /// callable scopes (overloaded methods, constructors, properties, indexers,
 /// operators, destructors, events, nested local functions) via persisted
 /// `Contains` edges, innermost first.
-pub(super) fn enclosing_function_ids(
+pub fn enclosing_function_ids(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Vec<String>> {
+) -> zg_code::EngineResult<Vec<String>> {
     let mut ids = vec![stored.reference.owner_id.clone()];
     let mut current = stored.reference.owner_id.clone();
     for _ in 0..32 {
@@ -236,12 +236,12 @@ pub(super) fn enclosing_function_ids(
 /// Resolves a C# `new Type(...)` construction site before parameter shadowing
 /// and implicit-`this` member lookup run, so `new Item()` never binds to a
 /// same-named method `Item Item()` or gets shadowed by a parameter named `Item`.
-pub(super) fn resolve_constructor(
+pub fn resolve_constructor(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<Outcome>> {
+) -> zg_code::EngineResult<Option<Outcome>> {
     if stored.language != "csharp" || stored.reference.ref_kind != GraphEdgeKind::Calls {
         return Ok(None);
     }
@@ -333,13 +333,13 @@ pub(super) fn resolve_constructor(
     Ok(Some(Outcome::Deferred))
 }
 
-pub(super) fn resolve_call(
+pub fn resolve_call(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Outcome> {
+) -> zg_code::EngineResult<Outcome> {
     let receiver = stored.reference.receiver_name.as_deref();
     let constructed_type = receiver
         .and_then(|receiver| receiver.strip_prefix("[[new:"))
@@ -412,7 +412,7 @@ fn receiver_declaration_context(
     stored: &StoredPendingRef,
     name: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<StoredPendingRef> {
+) -> zg_code::EngineResult<StoredPendingRef> {
     let mut owners = enclosing_function_ids(store, snapshot, stored, caches)?;
     owners.extend(
         enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)?
@@ -449,7 +449,7 @@ fn resolve_value_member_call(
     member: &NameIndexEntry,
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<Resolution>> {
+) -> zg_code::EngineResult<Option<Resolution>> {
     if snapshot.is_conditional(&member.entity_id) {
         return Ok(None);
     }
@@ -478,7 +478,7 @@ fn value_members<'s>(
     stored: &StoredPendingRef,
     name: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Vec<&'s NameIndexEntry>> {
+) -> zg_code::EngineResult<Vec<&'s NameIndexEntry>> {
     let Some(hits) = snapshot.lookup_candidates(name) else {
         return Ok(Vec::new());
     };
@@ -526,7 +526,7 @@ fn resolve_enclosing(
     hits: &[&NameIndexEntry],
     explicit_this: bool,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<Resolution>> {
+) -> zg_code::EngineResult<Option<Resolution>> {
     let mut type_ids = enclosing_type_ids(store, snapshot, &stored.reference.owner_id, caches)?;
     let entry_scope = type_ids.is_empty()
         && !explicit_this
@@ -610,7 +610,7 @@ fn resolve_typed_member(
     bound_type: &str,
     hits: &[&NameIndexEntry],
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<Resolution>> {
+) -> zg_code::EngineResult<Option<Resolution>> {
     let Some(resolved_type) = resolve_type_candidates(store, snapshot, stored, bound_type, caches)?
     else {
         return Ok(None);
@@ -876,7 +876,7 @@ fn resolve_type_candidates<'s>(
     stored: &StoredPendingRef,
     bound_type: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<ResolvedType<'s>>> {
+) -> zg_code::EngineResult<Option<ResolvedType<'s>>> {
     let Some(mut parsed) = parse_type_path(bound_type) else {
         return Ok(None);
     };
@@ -1111,7 +1111,7 @@ fn type_qualifiers_are_visible(
     stored: &StoredPendingRef,
     hit: &NameIndexEntry,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<bool> {
+) -> zg_code::EngineResult<bool> {
     let mut current = Some(hit.entity_id.clone());
     for _ in 0..32 {
         let Some(id) = current else { break };
@@ -1148,7 +1148,7 @@ fn qualifier_matches(
     identity: &[(String, u32)],
     type_id: Option<&str>,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<bool> {
+) -> zg_code::EngineResult<bool> {
     let Some((name, _)) = identity.last() else {
         return Ok(false);
     };
@@ -1204,7 +1204,7 @@ fn type_parameter_scope(
     stored: &StoredPendingRef,
     name: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<(String, String)>> {
+) -> zg_code::EngineResult<Option<(String, String)>> {
     let marker = format!("$type_parameter:{name}");
     let mut current = Some(stored.reference.owner_id.clone());
     for _ in 0..32 {
@@ -1237,7 +1237,7 @@ fn exists_strictly_inside_scope(
     owner_scopes: &[String],
     alias_scope: Option<&str>,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<bool> {
+) -> zg_code::EngineResult<bool> {
     let Some(head) = parsed.segments.first() else {
         return Ok(false);
     };
@@ -1266,7 +1266,7 @@ fn matches_enclosing_type_arities(
     hit: &NameIndexEntry,
     segments: &[(String, u32)],
     caches: &mut RuleCaches,
-) -> crate::EngineResult<bool> {
+) -> zg_code::EngineResult<bool> {
     Ok(type_identity(store, snapshot, &hit.entity_id, caches)?.ends_with(segments))
 }
 
@@ -1277,7 +1277,7 @@ fn type_identity(
     snapshot: &ResolutionSnapshot,
     entity_id: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Vec<(String, u32)>> {
+) -> zg_code::EngineResult<Vec<(String, u32)>> {
     if let Some(cached) = caches.csharp.type_identities.get(entity_id) {
         return Ok(cached.clone());
     }
@@ -1352,7 +1352,7 @@ fn file_using_aliases(
     store: &IndexStore,
     file_id: u32,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Vec<UsingAlias>> {
+) -> zg_code::EngineResult<Vec<UsingAlias>> {
     if let Some(cached) = caches.csharp.using_aliases.get(&file_id) {
         return Ok(cached.clone());
     }
@@ -1404,7 +1404,7 @@ fn narrow_type_hits<'s>(
     segments: &[(String, u32)],
     hits: &[&'s NameIndexEntry],
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Vec<&'s NameIndexEntry>> {
+) -> zg_code::EngineResult<Vec<&'s NameIndexEntry>> {
     let owner_identity = type_identity(store, snapshot, &stored.reference.owner_id, caches)?;
     for scope in owner_scopes
         .iter()
@@ -1447,7 +1447,7 @@ fn scope_declares_head(
     stored: &StoredPendingRef,
     expected: &[(String, u32)],
     caches: &mut RuleCaches,
-) -> crate::EngineResult<bool> {
+) -> zg_code::EngineResult<bool> {
     let Some((head, _)) = expected.last() else {
         return Ok(false);
     };
@@ -1514,7 +1514,7 @@ fn types_have_bases(
     store: &IndexStore,
     owners: &HashSet<String>,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<bool> {
+) -> zg_code::EngineResult<bool> {
     for owner in owners {
         let bindings = match caches.declared_bindings.entry(owner.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -1535,7 +1535,7 @@ fn scope_has_unmodeled_lookup(
     stored: &StoredPendingRef,
     scope: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<bool> {
+) -> zg_code::EngineResult<bool> {
     let site = (stored.reference.line, stored.reference.column);
     if file_using_aliases(store, stored.file_id, caches)?
         .iter()
@@ -1663,7 +1663,7 @@ fn enclosing_type_ids(
     snapshot: &ResolutionSnapshot,
     owner_id: &str,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Vec<String>> {
+) -> zg_code::EngineResult<Vec<String>> {
     let mut types = Vec::new();
     let mut current = owner_id.to_owned();
     for _ in 0..32 {
@@ -1686,7 +1686,7 @@ fn same_type_entity_ids(
     stored: &StoredPendingRef,
     enclosing_entry: &NameIndexEntry,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<HashSet<String>> {
+) -> zg_code::EngineResult<HashSet<String>> {
     let mut ids = HashSet::new();
     ids.insert(enclosing_entry.entity_id.clone());
     if !enclosing_entry.is_partial {

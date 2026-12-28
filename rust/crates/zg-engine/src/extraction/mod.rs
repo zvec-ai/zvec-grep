@@ -39,11 +39,9 @@ pub(crate) use zg_code::extraction::{
 pub(crate) use zg_code::extraction::code_outline;
 
 // File-local graphs and name resolution.
-pub(crate) use zg_code::extraction::{FILE_SCOPE_INDEX, PYTHON_NONE_TYPE, PYTHON_UNBOUND_TYPE, PartitionedGraph};
+pub(crate) use zg_code::extraction::{FILE_SCOPE_INDEX, PartitionedGraph};
 
 // Test support.
-#[cfg(test)]
-pub(crate) use zg_code::extraction::{Constructs, PendingNameRef, ResolvedNameEdge};
 #[cfg(test)]
 pub(crate) use extractors::extract_pdf;
 #[cfg(test)]
@@ -52,3 +50,5 @@ pub(crate) use extractors::pdf::{PdfExtractionError, PdfExtractionPort, PdfMarkd
 pub(crate) use tests::{extract_for_indexing, extract_without_graph};
 #[cfg(test)]
 pub(crate) use tests::{test_content, test_metadata, test_source};
+#[cfg(test)]
+pub(crate) use zg_code::extraction::{Constructs, PendingNameRef, ResolvedNameEdge};

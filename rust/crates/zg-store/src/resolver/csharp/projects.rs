@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
+pub fn references(root: &Path, project: &str) -> BTreeSet<String> {
     let Ok(root) = root.canonicalize() else {
         return BTreeSet::new();
     };
@@ -113,7 +113,7 @@ pub(super) fn references(root: &Path, project: &str) -> BTreeSet<String> {
 }
 
 /// Project identities use the same slash-separated representation as indexed paths.
-pub(super) fn key(path: &Path) -> String {
+pub fn key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 

@@ -41,7 +41,7 @@ enum Type {
 }
 
 #[derive(Default)]
-pub(super) struct TypeCache {
+pub struct TypeCache {
     types: HashMap<(Context, String), Option<Type>>,
 }
 
@@ -49,7 +49,7 @@ fn declarations<'a>(
     store: &IndexStore,
     caches: &'a mut RuleCaches,
     owner: &str,
-) -> crate::EngineResult<&'a [DeclaredBinding]> {
+) -> zg_code::EngineResult<&'a [DeclaredBinding]> {
     if !caches.declared_bindings.contains_key(owner) {
         caches
             .declared_bindings
@@ -63,7 +63,7 @@ fn binding(
     caches: &mut RuleCaches,
     context: &Context,
     name: &str,
-) -> crate::EngineResult<Option<DeclaredBinding>> {
+) -> zg_code::EngineResult<Option<DeclaredBinding>> {
     Ok(declarations(store, caches, &context.owner)?
         .iter()
         .rev()
@@ -131,7 +131,7 @@ fn materialize(
     context: &Context,
     ty: &str,
     remaining: usize,
-) -> crate::EngineResult<Option<Type>> {
+) -> zg_code::EngineResult<Option<Type>> {
     if remaining == 0 {
         return Ok(None);
     }
@@ -152,7 +152,7 @@ fn materialize_inner(
     context: &Context,
     ty: &str,
     remaining: usize,
-) -> crate::EngineResult<Option<Type>> {
+) -> zg_code::EngineResult<Option<Type>> {
     let mut ty = ty.trim();
     while let Some(rest) = ["const ", "volatile ", "typename "]
         .iter()
@@ -218,7 +218,7 @@ fn named_type(
     context: &Context,
     ty: &str,
     remaining: usize,
-) -> crate::EngineResult<Option<Type>> {
+) -> zg_code::EngineResult<Option<Type>> {
     let Some((name, arguments)) = template_name(ty) else {
         return Ok(None);
     };
@@ -301,7 +301,7 @@ fn type_aliases(
     caches: &mut RuleCaches,
     context: &Context,
     qualified: &str,
-) -> crate::EngineResult<Vec<(u32, DeclaredBinding)>> {
+) -> zg_code::EngineResult<Vec<(u32, DeclaredBinding)>> {
     let mut files = vec![context.file];
     if let Some(candidates) =
         snapshot.lookup_candidates(qualified.rsplit("::").next().unwrap_or(qualified))
@@ -342,7 +342,7 @@ fn variable_type(
     context: &Context,
     name: &str,
     remaining: usize,
-) -> crate::EngineResult<Option<Type>> {
+) -> zg_code::EngineResult<Option<Type>> {
     let Some(binding) = binding(store, caches, context, name)? else {
         return Ok(None);
     };
@@ -376,7 +376,7 @@ fn member(
     name: &str,
     arity: Option<usize>,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<NameIndexEntry>> {
+) -> zg_code::EngineResult<Option<NameIndexEntry>> {
     let Some(hits) = snapshot.lookup_candidates(name) else {
         return Ok(None);
     };
@@ -428,7 +428,7 @@ fn return_type(
     caches: &mut RuleCaches,
     function: &NameIndexEntry,
     remaining: usize,
-) -> crate::EngineResult<Option<Type>> {
+) -> zg_code::EngineResult<Option<Type>> {
     let returns = declarations(store, caches, &function.entity_id)?
         .iter()
         .filter(|binding| binding.name == "return")
@@ -461,7 +461,7 @@ fn expression_type(
     node: Node<'_>,
     source: &[u8],
     remaining: usize,
-) -> crate::EngineResult<Option<Type>> {
+) -> zg_code::EngineResult<Option<Type>> {
     if remaining == 0 {
         return Ok(None);
     }
@@ -545,7 +545,7 @@ fn call_type(
     name: &str,
     arity: Option<usize>,
     remaining: usize,
-) -> crate::EngineResult<Option<Type>> {
+) -> zg_code::EngineResult<Option<Type>> {
     if let Some(ty) = materialize(store, snapshot, caches, context, name, remaining - 1)? {
         return Ok(Some(ty));
     }
@@ -591,12 +591,12 @@ fn call_type(
     Ok(None)
 }
 
-pub(super) fn resolve_receiver(
+pub fn resolve_receiver(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<Outcome>> {
+) -> zg_code::EngineResult<Option<Outcome>> {
     if stored.language != "cpp" || stored.reference.ref_kind != GraphEdgeKind::Calls {
         return Ok(None);
     }
@@ -636,12 +636,12 @@ pub(super) fn resolve_receiver(
     })))
 }
 
-pub(super) fn resolve_constructor(
+pub fn resolve_constructor(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,
     caches: &mut RuleCaches,
-) -> crate::EngineResult<Option<Outcome>> {
+) -> zg_code::EngineResult<Option<Outcome>> {
     if stored.language != "cpp" || stored.reference.ref_kind != GraphEdgeKind::Calls {
         return Ok(None);
     }

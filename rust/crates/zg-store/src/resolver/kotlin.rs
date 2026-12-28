@@ -7,7 +7,7 @@ use super::{
     ResolutionSnapshot, Rule, RuleCaches, StoredPendingRef, SymbolType, bindings,
     compatible_candidates, containing_entity, entry_by_id, member_resolution, specifier_package,
 };
-use crate::EngineResult;
+use zg_code::EngineResult;
 
 type Hit<'s> = &'s NameIndexEntry;
 
@@ -118,7 +118,7 @@ struct Lookup<'a, 's> {
     owners: Vec<Hit<'s>>,
 }
 
-pub(super) fn resolve(
+pub fn resolve(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     site: &StoredPendingRef,
