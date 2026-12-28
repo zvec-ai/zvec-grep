@@ -233,6 +233,9 @@ fn suggest_symbols(
     name: &str,
     filter: Option<&StorageSearchFilter>,
 ) -> EngineResult<Vec<StoredEntity>> {
+    if !storage.fts_enabled() {
+        return Ok(Vec::new());
+    }
     let query = name.to_lowercase();
     let hits = storage.search_fts(&query, 100, filter)?;
     let mut seen = HashSet::new();

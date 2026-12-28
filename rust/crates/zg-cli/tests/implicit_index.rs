@@ -108,6 +108,18 @@ impl Fixture {
         );
     }
 
+    fn assert_index_types(&self, mode: &str, expected: &str) {
+        let output = self.status_after_index(mode);
+        let status = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            status.lines().any(|line| line
+                .trim_start()
+                .strip_prefix("Index types")
+                .is_some_and(|value| value.trim() == expected)),
+            "{status}"
+        );
+    }
+
     fn status_after_index(&self, mode: &str) -> Output {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -158,6 +170,299 @@ fn success(output: Output) -> Output {
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+#[test]
+fn graph_only_index_in_direct_mode() {
+    check_graph_only_index("direct");
+}
+
+#[test]
+fn graph_only_index_in_server_mode() {
+    check_graph_only_index("server");
+}
+
+fn check_graph_only_index(mode: &str) {
+    let mut fixture = Fixture::new();
+    let caller = fixture.root.path().join("Caller.java");
+    fs::write(
+        &caller,
+        "class Caller {\n  void run() {\n    Target.harvest();\n  }\n}\n",
+    )
+    .expect("caller");
+    fs::write(
+        fixture.root.path().join("Target.java"),
+        "class Target {\n  static void harvest() {}\n}\n",
+    )
+    .expect("target");
+    fs::write(
+        fixture.root.path().join("notes.md"),
+        "# Unrelated document\n",
+    )
+    .expect("non-code file");
+    if mode == "server" {
+        fixture.start_server();
+    }
+    success(
+        fixture
+            .command(&["--index", "--index-types", "graph", "--mode", mode])
+            .env("ZVEC_GREP_EMBEDDING", "unsupported/model")
+            .output()
+            .expect("build graph"),
+    );
+    let index = fixture.root.path().join(".zvec-grep/index");
+    let schema: serde_json::Value =
+        serde_json::from_slice(&fs::read(index.join("schema.json")).expect("schema"))
+            .expect("schema JSON");
+    assert_eq!(schema["indexes"], json!([]));
+    assert!(index.join("symbols").is_dir());
+    assert!(!index.join("text").exists() && !index.join("image").exists());
+    for flag in ["--graph", "--graph=true"] {
+        fixture.success(&["--index", flag, "--mode", mode]);
+        fixture.assert_index_types(mode, "graph");
+    }
+    for (flag, symbol, target) in [
+        ("--callers", "harvest", "Caller::run"),
+        ("--callees", "run", "Target::harvest"),
+    ] {
+        let result = fixture.success(&[flag, symbol, "--mode", mode]);
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            stdout.contains(target) && stdout.contains("call at Caller.java:3:"),
+            "{stdout}"
+        );
+    }
+    for (flag, message) in [
+        ("--fts", "FTS"),
+        ("--vector", "vector search"),
+        ("--hybrid", "FTS"),
+    ] {
+        let result = fixture
+            .command(&[flag, "harvest", "--refresh", "wait", "--mode", mode])
+            .output()
+            .expect("query");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Error[ZG.ENGINE.UNSUPPORTED]: {message} is not enabled for this workspace index"
+            )),
+            "{stderr}"
+        );
+    }
+    fs::write(&caller, "class Caller {\n  void run() {}\n}\n").expect("remove call site");
+    fixture.success(&["--index", "--mode", mode]);
+    let result = fixture.success(&["--callers", "harvest", "--mode", mode]);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.contains("Target::harvest") && !stdout.contains("Caller::run"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn index_type_switching_in_direct_mode() {
+    check_index_type_switching("direct");
+}
+
+#[test]
+fn index_type_switching_in_server_mode() {
+    check_index_type_switching("server");
+}
+
+fn check_index_type_switching(mode: &str) {
+    let mut fixture = Fixture::new();
+    if mode == "server" {
+        fixture.start_server();
+    }
+    let index = |flags: &[&str]| {
+        let mut args = vec!["--index", "--mode", mode];
+        args.extend_from_slice(flags);
+        fixture.command(&args).output().expect("run index")
+    };
+    let reject = |flags: &[&str], message: &str| {
+        let output = index(flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Error[ZG.ENGINE.INVALID_ARGUMENT]"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(message), "{stderr}");
+    };
+
+    // The empty workspace exercises profile rebuilds without embedding downloads.
+    success(index(&["--embedding", "local/potion-code-16m-v2"]));
+    fixture.assert_index_types(mode, "fts,vector");
+    reject(
+        &["--graph"],
+        "graph indexing would change from disabled to enabled",
+    );
+    success(index(&["--rebuild", "--graph"]));
+    fixture.assert_index_types(mode, "fts,vector,graph");
+    reject(
+        &["--graph=false"],
+        "graph indexing would change from enabled to disabled",
+    );
+    success(index(&["--rebuild", "--graph=false"]));
+    fixture.assert_index_types(mode, "fts,vector");
+    success(index(&["--rebuild", "--index-types", "graph,vector,fts"]));
+    fixture.assert_index_types(mode, "fts,vector,graph");
+    reject(
+        &["--index-types", "graph"],
+        "changing index types requires --rebuild",
+    );
+    success(index(&["--rebuild", "--index-types", "graph"]));
+    success(index(&["--rebuild"]));
+    reject(
+        &["--rebuild", "--graph=false"],
+        "--graph=false would leave no index types",
+    );
+    fixture.assert_index_types(mode, "graph");
+    reject(
+        &["--index-types", "fts,vector"],
+        "changing index types requires --rebuild",
+    );
+    success(index(&[
+        "--rebuild",
+        "--index-types",
+        "fts,vector",
+        "--embedding",
+        "local/potion-code-16m-v2",
+    ]));
+    success(index(&["--index-types", "fts,vector"]));
+    fixture.assert_index_types(mode, "fts,vector");
+    let output = fixture
+        .command(&["--callers", "harvest", "--mode", mode])
+        .output()
+        .expect("query graph");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Error[ZG.ENGINE.UNSUPPORTED]: graph support is disabled"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_index_type_switch_preserves_published_graph() {
+    let embedding = GatedEmbedding::start().await;
+    for mode in ["direct", "server"] {
+        let mut fixture = Fixture::new();
+        fs::write(
+            fixture.root.path().join("Caller.java"),
+            "class Caller { void rejectIndexCaller() { Target.rejectIndexTarget(); } }\n",
+        )
+        .expect("caller");
+        fs::write(
+            fixture.root.path().join("Target.java"),
+            "class Target { static void rejectIndexTarget() {} }\n",
+        )
+        .expect("target");
+        if mode == "server" {
+            fixture.start_server();
+        }
+        fixture.success(&["--index", "--index-types", "graph", "--mode", mode]);
+        let storage = fixture.root.path().join(".zvec-grep");
+        let manifest = storage.join("manifest.json");
+        let published = fs::read_to_string(&manifest).expect("published graph");
+        let before = embedding.authorized_requests.load(Ordering::SeqCst);
+        let output = fixture
+            .command(&[
+                "--index",
+                "--rebuild",
+                "--index-types",
+                "fts,vector",
+                "--embedding",
+                "qwen/text-embedding-v4",
+                "--endpoint",
+                &embedding.endpoint,
+                "--allow-remote",
+                "--api-key",
+                "local-test-key",
+                "--mode",
+                mode,
+            ])
+            .output()
+            .expect("run failing rebuild");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(embedding.authorized_requests.load(Ordering::SeqCst) > before);
+        assert_eq!(output.status.code(), Some(1), "{mode}: {stderr}");
+        assert_eq!(
+            fs::read_to_string(&manifest).expect("active manifest"),
+            published,
+            "{mode}"
+        );
+        assert!(
+            stderr.contains("Error[ZG.ENGINE.STORAGE_FAILURE]: All 2 files failed while changing index types. The existing index was kept."),
+            "{mode}: {stderr}"
+        );
+        assert!(!storage.join("temp/new").exists(), "{mode}");
+        fixture.assert_index_types(mode, "graph");
+        let callers = fixture.success(&["--callers", "rejectIndexTarget", "--mode", mode]);
+        assert!(String::from_utf8_lossy(&callers.stdout).contains("Caller::rejectIndexCaller"));
+    }
+}
+
+#[tokio::test]
+async fn waiting_graph_only_query_uses_prepared_image() {
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4,
+        0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5,
+        1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    for mode in ["direct", "server"] {
+        let mut fixture = Fixture::new();
+        fixture.success(&["--index", "--index-types", "graph", "--mode", "direct"]);
+        if mode == "server" {
+            fixture.start_server();
+        }
+        let image = fixture.user.path().join("query.png");
+        fs::write(&image, PNG).expect("query image");
+        let locks = fixture.root.path().join(".zvec-grep/locks");
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(locks.join("home"))
+            .expect("workspace lock");
+        writer.try_lock().expect("hold workspace lock");
+        let intent = locks.join("write-intent");
+        fs::remove_file(&intent).expect("reset admission marker in isolated workspace");
+        let mut query = spawn_cli(fixture.command(&[
+            "--input",
+            image.to_str().expect("image path"),
+            "--refresh",
+            "wait",
+            "--mode",
+            mode,
+        ]))
+        .expect("start waiting image query");
+        // This reader creates the intent file after preparing the image and before waiting on home.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !intent.exists() {
+            assert!(
+                query.try_wait().expect("query status").is_none(),
+                "{mode}: query exited before admission"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{mode}: query never reached admission"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        fs::remove_file(image).expect("remove the prepared image");
+        drop(writer);
+        let output = tokio::time::timeout(Duration::from_secs(15), query.wait_with_output())
+            .await
+            .expect("query completed")
+            .expect("query output");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{mode}: {stderr}");
+        assert!(
+            stderr.contains("Error[ZG.ENGINE.UNSUPPORTED]: vector search is not enabled for this workspace index"),
+            "{mode}: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -639,6 +944,16 @@ async fn respond_embedding(
         serde_json::from_slice(&bytes[body_start..body_start + body_length])?;
     authorized_requests.fetch_add(1, Ordering::SeqCst);
     let inputs = request["input"].as_array().expect("text inputs");
+    if inputs
+        .iter()
+        .any(|input| input.as_str().expect("text").contains("rejectIndex"))
+    {
+        return stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+    }
     if inputs
         .iter()
         .any(|input| input.as_str().expect("text").contains("hold-index"))

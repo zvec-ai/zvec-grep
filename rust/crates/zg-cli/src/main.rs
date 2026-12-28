@@ -1293,10 +1293,11 @@ async fn resolve_cli_index_embedding(
         return Ok(());
     }
     let engine = ZvecGrep::new();
-    let selection = engine.resolve_index_embedding(request.clone()).await;
+    let selection = engine.resolve_index_build_embedding(request.clone()).await;
     engine.close();
-    let selection = selection?;
-    if selection.source != EmbeddingSelectionSource::ExistingIndex {
+    if let Some(selection) = selection?
+        && selection.source != EmbeddingSelectionSource::ExistingIndex
+    {
         // Keep defaults distinct from explicit overrides. Another writer may
         // publish an index after preflight; its saved model must still win.
         request.embedding_default = Some(selection);
@@ -1696,6 +1697,7 @@ mod status_diagnostics_tests {
                 root: "/workspace".into(),
                 scan: zg_engine::api::index::options::ScanRules::default(),
                 policy: WorkspaceIndexPolicy::Enabled,
+                index_types: None,
                 embedding: Some(WorkspaceIndexEmbedding {
                     provider: "local".into(),
                     model: "potion-code-16m-v2".into(),

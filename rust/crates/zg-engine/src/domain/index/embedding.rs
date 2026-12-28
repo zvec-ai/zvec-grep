@@ -10,7 +10,9 @@ use super::{ImageIndexing, IndexDescriptor};
 
 impl IndexDescriptor {
     pub(super) fn configured_models(&self) -> impl Iterator<Item = &EmbeddingModelInfo> {
-        std::iter::once(&self.default_embedding_model).chain(self.embedding_routes.values())
+        self.default_embedding_model
+            .iter()
+            .chain(self.embedding_routes.values())
     }
 
     pub(super) fn validate_embedding_config(&self) -> EngineResult<()> {

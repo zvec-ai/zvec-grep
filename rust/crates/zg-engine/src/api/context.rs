@@ -18,6 +18,17 @@ impl PreparedContext {
         &self.options
     }
 
+    /// Check that the workspace supports the prepared query's search routes.
+    ///
+    /// # Errors
+    /// Returns an error if the workspace does not support those routes.
+    pub fn ensure_index_types(
+        &self,
+        types: Option<crate::api::index::IndexTypes>,
+    ) -> crate::EngineResult<()> {
+        self.request.ensure_index_types(types)
+    }
+
     /// Check the published collections after earlier writers finish and before
     /// scheduling a refresh that might send workspace contents.
     ///

@@ -4,6 +4,41 @@ pub use crate::domain::{FtsConfig, FtsConfigUpdate};
 pub use options::IndexOptions;
 pub use result::IndexResult;
 
+/// Explicit selection of the indexes to build for a workspace.
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexTypes {
+    Graph,
+    #[default]
+    #[serde(rename = "fts,vector")]
+    FtsVector,
+    #[serde(rename = "fts,vector,graph")]
+    FtsVectorGraph,
+}
+
+impl IndexTypes {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Graph => "graph",
+            Self::FtsVector => "fts,vector",
+            Self::FtsVectorGraph => "fts,vector,graph",
+        }
+    }
+
+    pub(crate) const fn with_search(graph: bool) -> Self {
+        if graph {
+            Self::FtsVectorGraph
+        } else {
+            Self::FtsVector
+        }
+    }
+
+    pub(crate) const fn has_graph(self) -> bool {
+        !matches!(self, Self::FtsVector)
+    }
+}
+
 /// Read-only model choices for interactive index creation.
 pub mod setup;
 
@@ -20,6 +55,7 @@ pub mod options {
     use serde::{Deserialize, Serialize};
     use tokio_util::sync::CancellationToken;
 
+    use super::IndexTypes;
     use super::progress::IndexProgressReporter;
     #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -35,6 +71,9 @@ pub mod options {
         pub expected_index_dir: Option<PathBuf>,
         /// Build from empty storage and replace the active index only after success.
         pub rebuild: bool,
+        /// Selects the indexes to build. Omitted requests keep the saved selection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub index_types: Option<IndexTypes>,
         /// Explicit workspace analysis overrides. Changes require a rebuild.
         #[serde(
             default,
@@ -140,6 +179,61 @@ pub mod options {
         /// serialized across the daemon protocol.
         #[serde(skip)]
         pub signal: Option<CancellationToken>,
+    }
+
+    impl IndexOptions {
+        pub(crate) fn effective_index_types(
+            &self,
+            saved: Option<IndexTypes>,
+        ) -> crate::EngineResult<IndexTypes> {
+            use crate::EngineError;
+
+            let current = saved.unwrap_or_default();
+            let requested = match (self.index_types, self.graph_indexing, current) {
+                (Some(_), Some(_), _) => {
+                    return Err(EngineError::invalid_argument(
+                        "--index-types conflicts with --graph",
+                    ));
+                }
+                (Some(types), None, _) => types,
+                (None, Some(false), IndexTypes::Graph) => {
+                    return Err(EngineError::invalid_argument(
+                        "--graph=false would leave no index types",
+                    )
+                    .with_help(
+                        "Use `zg --index --rebuild --index-types fts,vector` to enable search.",
+                    ));
+                }
+                (None, Some(enabled), IndexTypes::FtsVector | IndexTypes::FtsVectorGraph) => {
+                    IndexTypes::with_search(enabled)
+                }
+                (None, None, _) | (None, Some(true), IndexTypes::Graph) => current,
+            };
+            if saved.is_some() && current != requested && !self.rebuild {
+                if self.index_types.is_some() {
+                    return Err(EngineError::invalid_argument(
+                        "changing index types requires --rebuild",
+                    )
+                    .with_help(format!(
+                        "Rebuild the index with `zg --index --rebuild --index-types {}`.",
+                        requested.as_str()
+                    )));
+                }
+                let error = if requested.has_graph() {
+                    EngineError::invalid_argument(
+                        "graph indexing would change from disabled to enabled",
+                    )
+                    .with_help("Rebuild the index with `zg --index --rebuild --graph`.")
+                } else {
+                    EngineError::invalid_argument(
+                        "graph indexing would change from enabled to disabled",
+                    )
+                    .with_help("Rebuild the index with `zg --index --rebuild --graph=false`.")
+                };
+                return Err(error);
+            }
+            Ok(requested)
+        }
     }
 
     // Omission uses the field default. A present value must be an update object.

@@ -90,6 +90,8 @@ struct SchemaRecord {
     path_encoding: PathEncoding,
     indexes: Vec<ContentIndex>,
     fts: crate::domain::FtsConfig,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    symbols_only: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,10 +106,27 @@ impl SchemaRecord {
             path_encoding: PathEncoding::Components,
             indexes: indexes.to_vec(),
             fts,
+            symbols_only: false,
+        }
+    }
+
+    fn graph_only() -> Self {
+        Self {
+            symbols_only: true,
+            ..Self::new(&[], crate::domain::FtsConfig::default())
         }
     }
 
     fn validate(self) -> EngineResult<Self> {
+        if self.symbols_only {
+            return if self.indexes.is_empty() {
+                Ok(self)
+            } else {
+                Err(EngineError::storage_failure(
+                    "graph-only storage has embedding metadata",
+                ))
+            };
+        }
         validate_indexes(&self.indexes).map_err(|error| {
             EngineError::storage_failure(format!(
                 "invalid stored embedding model information: {error}"
@@ -412,7 +431,13 @@ impl IndexStore {
     }
 
     pub(crate) fn count_fragments(&self) -> EngineResult<u64> {
-        self.read(|state| state.fragments.count())
+        self.read(|state| {
+            if state.fragments.fts_enabled() {
+                state.fragments.count()
+            } else {
+                Ok(0)
+            }
+        })
     }
 
     pub(crate) fn list_file_paths(&self) -> EngineResult<Vec<(FileId, PathBuf)>> {
@@ -792,7 +817,13 @@ fn replace_file(
     let directories = state.directories.ensure(file.relative_path())?;
     // Encode every projection before removing any of the previous file's data.
     let entity_docs = Entities::prepare(entities)?;
-    let fragment_docs = Fragments::prepare(file, entities, entries, &directories)?;
+    let fragment_docs = if state.fragments.fts_enabled() {
+        Fragments::prepare(file, entities, entries, &directories)?
+    } else {
+        state
+            .fragments
+            .prepare_symbols(file, entities, &directories)?
+    };
     let old_ids = invalidation_entity_ids(state, file.id())?;
     let mut unfinished = file.clone();
     unfinished.set_index_status(FileIndexStatus::NotIndexed)?;
@@ -972,6 +1003,14 @@ fn validate_batch(
             }
         }
     }
+    if schema.is_empty() {
+        if !entries.is_empty() {
+            return Err(EngineError::invalid_argument(
+                "graph-only storage cannot write search fragments",
+            ));
+        }
+        return Ok(());
+    }
     fragments::validate_projections(entities, entries)?;
     for entry in entries {
         let model = model_schema(schema, kinds[&entry.entity_id])?;
@@ -1023,6 +1062,14 @@ fn load_schema(
                 ))
             })?
             .validate()?;
+        if !options.is_read_only()
+            && schema.symbols_only
+                != matches!(options, WorkspaceIndexStorageOptions::WriteGraph { .. })
+        {
+            return Err(EngineError::invalid_argument(
+                "index types changed; rebuild the index",
+            ));
+        }
         if let WorkspaceIndexStorageOptions::ReadWrite { indexes, fts, .. } = &options {
             schema.fts.ensure_index_compatible(fts).map_err(|error| {
                 error.with_help("Rebuild the index with `zg --index --rebuild`.")
@@ -1074,12 +1121,17 @@ fn load_schema(
             "existing workspace storage is missing its schema; rebuild the index",
         ));
     }
-    let WorkspaceIndexStorageOptions::ReadWrite { indexes, fts, .. } = options else {
-        return Err(EngineError::not_found(
-            "workspace storage schema does not exist",
-        ));
+    let schema = match options {
+        WorkspaceIndexStorageOptions::ReadWrite { indexes, fts, .. } => {
+            SchemaRecord::new(&indexes, fts)
+        }
+        WorkspaceIndexStorageOptions::WriteGraph { .. } => SchemaRecord::graph_only(),
+        WorkspaceIndexStorageOptions::ReadOnly { .. } => {
+            return Err(EngineError::not_found(
+                "workspace storage schema does not exist",
+            ));
+        }
     };
-    let schema = SchemaRecord::new(&indexes, fts);
     write_record(
         &descriptor,
         &serde_json::to_vec(&schema).map_err(|error| json_error(&error))?,

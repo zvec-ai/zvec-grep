@@ -637,7 +637,8 @@ fn finish_job(inner: &Arc<SchedulerInner>, job: &Arc<ScheduledJob>) {
 
 fn has_model_update(options: &IndexOptions) -> bool {
     // Model and policy updates can change the set of indexed files.
-    options.embedding.is_some()
+    options.index_types.is_some()
+        || options.embedding.is_some()
         || options.text_embedding.is_some()
         || options.image_embedding.is_some()
         || options.image_indexing.is_some()

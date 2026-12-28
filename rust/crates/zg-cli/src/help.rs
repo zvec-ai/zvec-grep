@@ -270,6 +270,7 @@ Index options:
   --index-dir <DIR>                 Save the full workspace storage directory
   --rebuild                         Rebuild the existing index
   --graph[=true|false]               Enable or disable graph indexing; omitted keeps saved setting
+  --index-types <list>              Set the full list: graph, fts,vector, or fts,vector,graph
   --fts-lang <name>                  Expand an FTS language preset; explicit FTS fields override it
   --fts-tokenizer <name>             Native tokenizer name for this workspace
   --fts-filter <filters>             Ordered comma-separated native filters before auto detection
@@ -280,8 +281,13 @@ Index options:
   --mode <direct|server|auto>       Select indexing transport
   --color <auto|always|never>       Color output (default: auto)
 
-Graph indexing defaults to disabled for new indexes. Changing it on an existing
-index requires --rebuild, for example: zg --index --rebuild --graph.
+New indexes default to fts,vector. Existing indexes keep their saved types
+unless a flag overrides them. Changing index types requires --rebuild.
+--graph updates only the graph setting. It conflicts with --index-types.
+Use --index-types graph for graph-only indexing and --index-types fts,vector
+to switch a graph-only workspace to search. An empty index list is invalid.
+Switching back to search uses the current defaults for embedding, FTS, and
+image indexing. Pass options again to restore custom settings.
 
 Dropping an index runs immediately without a confirmation prompt.
 
@@ -295,7 +301,7 @@ FTS settings apply to the whole workspace index. Without FTS options or global
 FTS defaults, a new workspace uses standard + lowercase with no extra parameters.
 Explicit fields override the selected preset and global defaults. Setting only
 filters or extra parameters inherits the global tokenizer, which defaults to standard.
-Rebuilds of compatible indexes start from the saved analysis.
+Rebuilds of compatible search indexes start from the saved analysis.
 Initial builds and rebuilds prepend code to the resolved filters in code-dominant
 workspaces unless code is already present or --no-auto-code-filter is set.
 Use --fts-filter '' --no-auto-code-filter to disable all filters. Refreshes reuse
@@ -410,7 +416,8 @@ CLI searches wait for the complete index, including in --mode server.
 Non-interactive searches never create an index; run zg --index first.
 Model changes require --rebuild. Failed files are recorded; successful files
 remain searchable after a rebuild. Rebuilding a compatible index keeps saved
-settings unless you override them. After an index version mismatch, run
+settings for indexes that stay enabled unless you override them.
+After an index version mismatch, run
 zg --index --rebuild with the options you want. It uses new-index defaults
 for omitted settings.
 
@@ -435,7 +442,8 @@ const STATUS_HELP: &str = r"Usage:
   zg --status [root] [--mode <direct|server|auto>] [--check-ready]
 
 Shows Coverage and Index dir for the nearest workspace.
-Text lists the embedding model and FTS settings shared by documents and code.
+Index types shows the saved list of enabled indexes.
+Text lists the embedding model and FTS settings when search indexing is enabled.
 Image lists its embedding model when image indexing is enabled.
 Image also shows the saved policy for --image=true or --image=false.
 Coverage includes file counts and any non-ready state. Missing statistics
@@ -518,6 +526,9 @@ const SERVER_HELP: &str = r"Usage:
   zg --server off [--token-file <path>]
   zg --server status [--check-ready]
   zg --server run [--listen 127.0.0.1:7999] [--token-file <path>] [--mcp-toolset <agent|full>]
+
+Run zg --server on to upgrade a v4 daemon to v5. If the v4 daemon was started
+with --listen or --mcp-toolset, pass those options again with the same values.
 
 --stdio is the MCP client bootstrap transport. It safely starts or reuses the
 shared daemon, proxies MCP over stdin/stdout, and leaves the daemon running

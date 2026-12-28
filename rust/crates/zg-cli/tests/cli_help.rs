@@ -173,6 +173,7 @@ fn index_help_uses_root_paths_without_workspace_names() {
 #[test]
 fn index_help_distinguishes_explicit_indexing_from_automatic_search_indexing() {
     let help = stdout(&["--help", "index"]);
+    assert!(help.contains("Switching back to search uses the current defaults"));
     for option in [
         "text=<model|default>",
         "image=<model|default>",

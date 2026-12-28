@@ -3110,6 +3110,7 @@ mod tests {
                 root,
                 scan: super::ScanRules::default(),
                 policy: super::WorkspaceIndexPolicy::Enabled,
+                index_types: None,
                 embedding: None,
                 fts: Some(zg_engine::api::info::result::WorkspaceIndexFts {
                     extra_params: serde_json::Map::from_iter([(
@@ -3559,6 +3560,7 @@ mod tests {
                 root,
                 scan,
                 policy: super::WorkspaceIndexPolicy::Enabled,
+                index_types: None,
                 embedding: None,
                 fts: None,
                 index_version: Some(2),
@@ -3684,6 +3686,7 @@ mod tests {
                         path: home,
                         scan: super::ScanRules::default(),
                         policy: super::WorkspaceIndexPolicy::Enabled,
+                        index_types: None,
                         embedding: None,
                         fts: None,
                         index_version: Some(2),

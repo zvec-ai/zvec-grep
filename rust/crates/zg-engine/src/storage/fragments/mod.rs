@@ -32,9 +32,11 @@ use crate::{
 };
 
 const MAX_TOP_K: usize = 100_000;
+const SYMBOLS: &str = "symbols";
 
 pub(super) struct Fragments {
     indexes: BTreeMap<CollectionKind, Collection>,
+    symbols_only: bool,
 }
 
 impl Fragments {
@@ -45,6 +47,15 @@ impl Fragments {
         read_only: bool,
     ) -> EngineResult<Self> {
         let mut indexes = BTreeMap::new();
+        let symbols_only = routes.is_empty();
+        if symbols_only {
+            let symbols = open_collection(
+                &layout.symbols_dir(),
+                &retrieval_schema(SYMBOLS)?,
+                read_only,
+            )?;
+            indexes.insert(CollectionKind::Text, symbols);
+        }
         for route in routes {
             let embedding = &route.embedding;
             let dimension = u32::try_from(embedding.dimension())
@@ -69,7 +80,10 @@ impl Fragments {
                 return Err(EngineError::invalid_argument("duplicate collection kind"));
             }
         }
-        Ok(Self { indexes })
+        Ok(Self {
+            indexes,
+            symbols_only,
+        })
     }
 
     /// Encode the entire replacement before any stored rows are changed.
@@ -82,15 +96,7 @@ impl Fragments {
         let owners = entities
             .iter()
             .map(|entity| {
-                let fields = entity
-                    .metadata()
-                    .map(|metadata| {
-                        let value = serde_json::to_value(metadata)
-                            .map_err(|error| corrupt(format!("encode entity metadata: {error}")))?;
-                        encode_metadata_fields(&value)
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
+                let fields = project_metadata(entity)?;
                 Ok((entity.id(), (entity, fields)))
             })
             .collect::<EngineResult<HashMap<_, _>>>()?;
@@ -122,6 +128,31 @@ impl Fragments {
             projections.entry(kind).or_default().push(doc);
         }
         Ok(projections)
+    }
+
+    pub(super) fn prepare_symbols(
+        &self,
+        file: &FileRecord,
+        entities: &[Entity],
+        directories: &[DirectoryId],
+    ) -> EngineResult<BTreeMap<CollectionKind, Vec<Doc>>> {
+        let mut documents = Vec::new();
+        let mut keys = Vec::new();
+        for entity in entities {
+            if matches!(entity.metadata(), Some(EntityMetadata::Code(code)) if code.symbol_name.is_some())
+            {
+                let fragment = &entity.fragments()[0];
+                let fields = project_metadata(entity)?;
+                documents.push(fragment_doc(entity, fragment, file, directories, &fields)?);
+                keys.push(fragment.id.as_str().to_owned());
+            }
+        }
+        reject_foreign_ids(self.index(CollectionKind::Text)?, &keys, file.id())?;
+        Ok(BTreeMap::from([(CollectionKind::Text, documents)]))
+    }
+
+    pub(super) fn fts_enabled(&self) -> bool {
+        !self.symbols_only
     }
 
     pub(super) fn write(
@@ -221,6 +252,11 @@ impl Fragments {
         limit: usize,
         filter: Option<&str>,
     ) -> EngineResult<Vec<StorageSearchHit>> {
+        if !self.fts_enabled() {
+            return Err(EngineError::unsupported(
+                "FTS is not enabled for this workspace index",
+            ));
+        }
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -337,6 +373,15 @@ impl Fragments {
     pub(super) fn collection(&self, kind: CollectionKind) -> EngineResult<&Collection> {
         self.index(kind)
     }
+}
+
+fn project_metadata(entity: &Entity) -> EngineResult<Vec<(IndexField, String)>> {
+    let Some(metadata) = entity.metadata() else {
+        return Ok(Vec::new());
+    };
+    let value = serde_json::to_value(metadata)
+        .map_err(|error| corrupt(format!("encode entity metadata: {error}")))?;
+    encode_metadata_fields(&value)
 }
 
 fn primary_key(namespace: &str, value: &str) -> String {

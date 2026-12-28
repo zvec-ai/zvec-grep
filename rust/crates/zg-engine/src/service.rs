@@ -123,12 +123,12 @@ impl EngineService {
         self.indexing.index(&self.models, options).await
     }
 
-    pub(crate) async fn resolve_index_embedding(
+    pub(crate) async fn resolve_index_build_embedding(
         &self,
         options: IndexOptions,
-    ) -> Result<crate::api::index::embedding::EmbeddingSelection, EngineError> {
+    ) -> Result<Option<crate::api::index::embedding::EmbeddingSelection>, EngineError> {
         self.ensure_open()?;
-        crate::pipelines::indexing::service::resolve_index_embedding(options).await
+        crate::pipelines::indexing::service::resolve_index_build_embedding(options).await
     }
 
     pub(crate) async fn paths(

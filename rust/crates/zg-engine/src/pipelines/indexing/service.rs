@@ -137,13 +137,38 @@ impl WorkspaceIndexService {
         // Check the on-disk version before any recovery or storage mutation.
         let manifest = inspect_workspace_manifest(&requested_root, &layout)?;
         let existing = index_workspace_from_manifest(&requested_root, manifest, &options)?;
-        let previous_fts = existing
+        let previous = existing
             .as_ref()
-            .and_then(|workspace| workspace.index().descriptor())
+            .and_then(|workspace| workspace.index().descriptor());
+        let saved_index_types = previous.map(IndexDescriptor::index_types);
+        let index_types = options.effective_index_types(saved_index_types)?;
+        let changing_index_types = saved_index_types.is_some_and(|saved| saved != index_types);
+        let graph_only = index_types == crate::api::index::IndexTypes::Graph;
+        if graph_only
+            && (options.fts.is_some()
+                || options.auto_code_filter.is_some()
+                || options.embedding.is_some()
+                || options.text_embedding.is_some()
+                || options.image_embedding.is_some()
+                || options.image_indexing.is_some()
+                || options.embedding_concurrency.is_some()
+                || options.api_key.is_some()
+                || options.endpoint.is_some()
+                || options.device.is_some()
+                || options.model_cache.is_some()
+                || options.allow_remote)
+        {
+            return Err(EngineError::invalid_argument(
+                "FTS and embedding options are unavailable with --index-types graph",
+            ));
+        }
+        let previous_fts = previous
+            .filter(|saved| saved.fts_enabled())
             .map(IndexDescriptor::fts);
         let has_previous_fts = previous_fts.is_some();
         let base_fts = match previous_fts {
             Some(config) => config,
+            None if graph_only => crate::domain::FtsConfig::default(),
             None => crate::config::fts_defaults()?,
         };
         let mut fts = match &options.fts {
@@ -158,32 +183,43 @@ impl WorkspaceIndexService {
                 .fts
                 .as_ref()
                 .is_some_and(FtsConfigUpdate::specifies_filters);
-        let auto_code =
-            resolve_filters && options.auto_code_filter != Some(false) && !fts.has_code_filter();
+        let auto_code = !graph_only
+            && resolve_filters
+            && options.auto_code_filter != Some(false)
+            && !fts.has_code_filter();
         // Validate selection before recovery, storage, or model mutations.
         options.scan.normalize_ignore_paths(&requested_root)?;
         let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
         crate::file_selection::ScanPolicy::new(&requested_root, &scan)?;
-        let (selection, mut snapshot) = embedding_policy::select_for_index(
-            self.scanner.as_ref(),
-            &requested_root,
-            &scan,
-            existing.as_ref(),
-            &options,
-        )
-        .await?;
-        let collections = resolve_collections(existing.as_ref(), &options, Some(&selection.model))?;
+        let (selection, collections, mut snapshot) = if graph_only {
+            (None, None, None)
+        } else {
+            let (selection, snapshot) = embedding_policy::select_for_index(
+                self.scanner.as_ref(),
+                &requested_root,
+                &scan,
+                existing.as_ref(),
+                &options,
+            )
+            .await?;
+            let collections =
+                resolve_collections(existing.as_ref(), &options, Some(&selection.model))?;
+            (Some(selection), Some(collections), snapshot)
+        };
         let mut code_warning = None;
         if auto_code {
             // Interactive setup can choose a different model without changing
             // the workspace that was analyzed for the recommendation.
-            let analysis = selection.analysis.as_ref().or_else(|| {
-                options
-                    .embedding_default
-                    .as_ref()
-                    .filter(|_| existing.is_none())
-                    .and_then(|choice| choice.analysis.as_ref())
-            });
+            let analysis = selection
+                .as_ref()
+                .and_then(|choice| choice.analysis.as_ref())
+                .or_else(|| {
+                    options
+                        .embedding_default
+                        .as_ref()
+                        .filter(|_| existing.is_none())
+                        .and_then(|choice| choice.analysis.as_ref())
+                });
             let scene = if let Some(analysis) = analysis {
                 analysis.scene
             } else {
@@ -193,7 +229,9 @@ impl WorkspaceIndexService {
                     self.scanner.as_ref(),
                     &requested_root,
                     &scan,
-                    collections.image.is_some(),
+                    collections
+                        .as_ref()
+                        .is_some_and(|collections| collections.image.is_some()),
                     options.signal.clone(),
                 )
                 .await?;
@@ -213,7 +251,7 @@ impl WorkspaceIndexService {
                 error.with_help("Repeat the FTS options with `zg --index --rebuild` to change the workspace analysis.")
             })?;
         }
-        if rebuilding || options.fts.is_some() {
+        if !graph_only && (rebuilding || options.fts.is_some()) {
             crate::storage::validate_fts(&fts)?;
         }
         if options.rebuild {
@@ -226,20 +264,20 @@ impl WorkspaceIndexService {
                 read_workspace_manifest(&requested_root, &layout)?;
             }
         }
-        // One workspace setting drives extraction, assembly, and storage. A
-        // flipped switch is a configuration change like a different embedding
-        // model: it is applied only by an explicit rebuild, and a plain refresh
-        // is rejected by the descriptor compatibility check below.
-        let graph = resolve_graph_indexing(existing.as_ref(), &options);
+        let graph = index_types.has_graph();
         if options.reset_paths || options.scan != ScanRulesUpdate::default() {
             // A changed selection can admit files outside a watcher's narrow change scope.
             options.changes.clear();
         }
-        if (options.embedding.is_none() || code_warning.is_some())
+        if let Some(selection) = &selection
+            && (options.embedding.is_none() || code_warning.is_some())
             && let Some(reporter) = options.on_progress.take()
         {
-            let explanation = (options.embedding.is_none() && collections.text_override.is_none())
-                .then(|| selection.clone());
+            let explanation = (options.embedding.is_none()
+                && collections
+                    .as_ref()
+                    .is_some_and(|collections| collections.text_override.is_none()))
+            .then(|| selection.clone());
             let warning = code_warning.as_deref().map(Arc::<str>::from);
             // Daemon clients consume coalesced snapshots. Keep setup decisions on
             // every event, including completion, rather than a lossy one-off event.
@@ -254,7 +292,9 @@ impl WorkspaceIndexService {
             reporter.report(IndexProgress::scanning());
             options.on_progress = Some(reporter);
         }
-        if options.embedding.is_none() {
+        if let Some(selection) = selection
+            && options.embedding.is_none()
+        {
             // Freeze this operation's choice before acquiring models. Auto device
             // and absent runtime overrides preserve the saved workspace settings.
             options.embedding = Some(EmbeddingModelSpec {
@@ -265,33 +305,31 @@ impl WorkspaceIndexService {
                 device: Device::Auto,
             });
         }
-        // Keep llama.cpp context parallelism out of the other backend's batch
-        // settings. A local model resolves its own context limit at acquisition.
-        let text = collections.text.as_deref().expect("selected model");
-        let batch_model = collections
-            .image
-            .as_deref()
-            .filter(|reference| {
-                !matches!(
-                    crate::models::get_embedding_model_catalog_entry(reference),
-                    Some(crate::models::EmbeddingCatalogEntry::LlamaCpp(_))
-                )
-            })
-            .unwrap_or(text);
-        options.embedding_concurrency =
-            resolve_index_concurrency(batch_model, options.embedding_concurrency)
-                .map_err(ModelError::into_engine_error)?;
-        // Extraction models are local even when embeddings use an HTTP backend.
-        let extraction_cache =
-            index_model_cache(&crate::config::read()?, existing.as_ref(), &options);
-        let acquired = acquire_index_models(
-            models,
-            existing.as_ref(),
-            &options,
-            &collections,
-            fts,
-            graph,
-        )?;
+        let acquired = if let Some(collections) = &collections {
+            // Keep llama.cpp context parallelism out of the other backend's batch
+            // settings. A local model resolves its own context limit at acquisition.
+            let text = collections.text.as_deref().expect("selected model");
+            let batch_model = collections
+                .image
+                .as_deref()
+                .filter(|reference| {
+                    !matches!(
+                        crate::models::get_embedding_model_catalog_entry(reference),
+                        Some(crate::models::EmbeddingCatalogEntry::LlamaCpp(_))
+                    )
+                })
+                .unwrap_or(text);
+            options.embedding_concurrency =
+                resolve_index_concurrency(batch_model, options.embedding_concurrency)
+                    .map_err(ModelError::into_engine_error)?;
+            acquire_index_models(models, existing.as_ref(), &options, collections, fts, graph)?
+        } else {
+            IndexModels {
+                runtimes: Vec::new(),
+                deferred: BTreeMap::new(),
+                descriptor: IndexDescriptor::graph_only(),
+            }
+        };
         let descriptor = &acquired.descriptor;
         if !rebuilding
             && let Some(previous) = existing
@@ -308,6 +346,12 @@ impl WorkspaceIndexService {
                     })
                 })?;
         }
+        let extraction_cache = if graph_only {
+            None
+        } else {
+            // Extraction models are local even when embeddings use an HTTP backend.
+            index_model_cache(&crate::config::read()?, existing.as_ref(), &options)
+        };
         let mut workspace = index_workspace_state(
             &requested_root,
             &layout,
@@ -331,6 +375,7 @@ impl WorkspaceIndexService {
             .run_index(
                 &workspace,
                 rebuilding,
+                changing_index_types,
                 acquired,
                 extractor,
                 &options,
@@ -398,6 +443,7 @@ impl WorkspaceIndexService {
         &self,
         workspace: &Workspace,
         rebuilding: bool,
+        changing_index_types: bool,
         models: IndexModels,
         extractor: crate::extraction::ExtractionService,
         options: &IndexOptions,
@@ -410,13 +456,18 @@ impl WorkspaceIndexService {
             workspace.layout().index_dir()
         };
         let descriptor = workspace.index().descriptor().expect("indexed workspace");
-        let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
-            graph_enabled: descriptor.graph(),
-            storage_path: storage_path.to_path_buf(),
-            indexes: descriptor.content_indexes(),
-            fts: descriptor.fts(),
-        })
-        .map_err(|mut error| {
+        let storage_path = storage_path.to_path_buf();
+        let storage_options = if descriptor.fts_enabled() {
+            WorkspaceIndexStorageOptions::ReadWrite {
+                graph_enabled: descriptor.graph(),
+                storage_path,
+                indexes: descriptor.content_indexes(),
+                fts: descriptor.fts(),
+            }
+        } else {
+            WorkspaceIndexStorageOptions::WriteGraph { storage_path }
+        };
+        let storage = IndexStore::open(storage_options).map_err(|mut error| {
             if let Some(help) = error.help() {
                 let help = format!(
                     "{help} Run this command in workspace '{}'.",
@@ -471,7 +522,22 @@ impl WorkspaceIndexService {
             snapshot,
             models.deferred,
         ))
-        .await;
+        .await
+        .and_then(|(indexed, files_indexed)| {
+            if changing_index_types && files_indexed == 0 && indexed.files_failed > 0 {
+                let failure = &indexed.failed_files[0];
+                return Err(EngineError::storage_failure(format!(
+                    "All {} files failed while changing index types. The existing index was kept.",
+                    indexed.files_failed
+                ))
+                .with_help(format!(
+                    "Check the failure in {}. {}",
+                    failure.path.display(),
+                    failure.reason
+                )));
+            }
+            Ok(indexed)
+        });
         // Cross-file resolution runs once per pass, after every file snapshot is
         // durable. A failed sweep degrades to "still pending": unresolved
         // references stay queued for the next pass instead of failing an index
@@ -567,6 +633,15 @@ impl WorkspaceIndexService {
             return Ok(false);
         };
         if !workspace.index_enabled() {
+            return Ok(false);
+        }
+        if workspace
+            .index()
+            .descriptor()
+            .map(IndexDescriptor::index_types)
+            == Some(crate::api::index::IndexTypes::Graph)
+        {
+            // This is a search-triggered refresh. Graph-only workspaces have no search routes.
             return Ok(false);
         }
         let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadOnly {
@@ -806,19 +881,23 @@ fn validate_index_rules(
     existing: Option<&Workspace>,
     options: &mut IndexOptions,
 ) -> Result<(crate::domain::FtsConfig, crate::domain::ScanRules), EngineError> {
-    let previous_fts = existing
-        .and_then(|workspace| workspace.index().descriptor())
+    let saved = existing.and_then(|workspace| workspace.index().descriptor());
+    let graph_only = options.effective_index_types(saved.map(IndexDescriptor::index_types))?
+        == crate::api::index::IndexTypes::Graph;
+    let previous_fts = saved
+        .filter(|index| index.fts_enabled())
         .map(IndexDescriptor::fts);
     let has_previous_fts = previous_fts.is_some();
     let base_fts = match previous_fts {
         Some(config) => config,
+        None if graph_only => crate::domain::FtsConfig::default(),
         None => crate::config::fts_defaults()?,
     };
     let fts = match &options.fts {
         Some(update) => update.apply(&base_fts)?,
         None => base_fts.clone(),
     };
-    if options.rebuild || !has_previous_fts || options.fts.is_some() {
+    if !graph_only && (options.rebuild || !has_previous_fts || options.fts.is_some()) {
         crate::storage::validate_fts(&fts)?;
     }
     // Effective filter compatibility is checked after automatic code analysis at writer admission.
@@ -829,17 +908,28 @@ fn validate_index_rules(
     Ok((fts, scan))
 }
 
-pub(crate) async fn resolve_index_embedding(
+pub(crate) async fn resolve_index_build_embedding(
     mut options: IndexOptions,
-) -> Result<crate::api::index::embedding::EmbeddingSelection, EngineError> {
+) -> Result<Option<crate::api::index::embedding::EmbeddingSelection>, EngineError> {
     let root = resolve_directory(options.root.as_deref())?;
     let layout = crate::workspace::location::candidate(&root, options.index_dir.as_deref())?;
     let manifest = inspect_workspace_manifest(&root, &layout)?;
     let existing = index_workspace_from_manifest(&root, manifest, &options)?;
+    if options.effective_index_types(
+        existing
+            .as_ref()
+            .and_then(|workspace| workspace.index().descriptor())
+            .map(IndexDescriptor::index_types),
+    )? == crate::api::index::IndexTypes::Graph
+    {
+        return Ok(None);
+    }
     options.scan.normalize_ignore_paths(&root)?;
     let scan = resolve_scan(existing.as_ref().map(Workspace::scan), &options)?;
     crate::file_selection::ScanPolicy::new(&root, &scan)?;
-    embedding_policy::select(&root, &scan, existing.as_ref(), &options).await
+    embedding_policy::select(&root, &scan, existing.as_ref(), &options)
+        .await
+        .map(Some)
 }
 
 fn index_workspace_from_manifest(
@@ -862,15 +952,6 @@ fn missing_refresh_index(root: &Path) -> EngineError {
     ))
 }
 
-/// A saved workspace graph setting applies unless the request overrides it.
-fn resolve_graph_indexing(existing: Option<&Workspace>, options: &IndexOptions) -> bool {
-    options.graph_indexing.unwrap_or_else(|| {
-        existing
-            .and_then(|workspace| workspace.index().descriptor())
-            .is_some_and(IndexDescriptor::graph)
-    })
-}
-
 fn index_workspace_state(
     source_root: &Path,
     layout: &WorkspaceLayout,
@@ -889,21 +970,24 @@ fn index_workspace_state(
             .to_owned()
     };
     let now = epoch_millis();
-    // Persist the selected destinations and overrides independently of which
-    // runtimes were authorized for this refresh.
-    let mut configs = descriptor.embedding_configs().clone();
-    for model in descriptor.embeddings() {
-        let settings = saved_embedding_config(layout, descriptor, options, model)?;
-        configs.insert(model.model().reference(), settings);
-    }
-    let descriptor = IndexDescriptor::new(
-        descriptor.fts(),
-        configs,
-        descriptor.embedding_routes().clone(),
-        descriptor.default_embedding_model().clone(),
-        descriptor.graph(),
-        descriptor.image_indexing(),
-    )?;
+    let descriptor = if let Some(model) = descriptor.default_embedding_model() {
+        // Persist destinations and overrides independently of this refresh's runtime leases.
+        let mut configs = descriptor.embedding_configs().clone();
+        for embedding in descriptor.embeddings() {
+            let settings = saved_embedding_config(layout, descriptor, options, embedding)?;
+            configs.insert(embedding.model().reference(), settings);
+        }
+        IndexDescriptor::new(
+            descriptor.fts(),
+            configs,
+            descriptor.embedding_routes().clone(),
+            model.clone(),
+            descriptor.graph(),
+            descriptor.image_indexing(),
+        )?
+    } else {
+        descriptor.clone()
+    };
     Workspace::new(
         source_root,
         layout.clone(),
@@ -1121,7 +1205,11 @@ fn acquire_index_models(
 ) -> Result<IndexModels, EngineError> {
     let config = crate::config::read()?;
     let descriptor = index_descriptor(&config, existing, options, collections, fts, graph)?;
-    let text = descriptor.text_embedding_model().model().reference();
+    let text = descriptor
+        .text_embedding_model()
+        .expect("selected text model")
+        .model()
+        .reference();
     let mut runtimes = Vec::new();
     let mut deferred = BTreeMap::new();
     for index in descriptor.content_indexes() {
@@ -1488,6 +1576,18 @@ pub(super) fn resolve_collections(
     default: Option<&str>,
 ) -> Result<EffectiveModels, EngineError> {
     let saved = existing.and_then(|workspace| workspace.index().descriptor());
+    if options.effective_index_types(saved.map(IndexDescriptor::index_types))?
+        == crate::api::index::IndexTypes::Graph
+    {
+        return Ok(EffectiveModels {
+            text: None,
+            image: None,
+            text_override: None,
+            image_override: None,
+            image_indexing: ImageIndexing::Disabled,
+        });
+    }
+    let saved = saved.filter(|index| index.fts_enabled());
     let route = |kind, binding: Option<&str>| match binding {
         Some("default") => None,
         Some(reference) => Some(reference.to_owned()),
@@ -1667,11 +1767,15 @@ fn workspace_index_info(
     if options.include_status
         && options.include_counts
         && indexed
-        && let (Some(embedding), Some(descriptor)) =
-            (&mut info.embedding, workspace.index().descriptor())
+        && let (Some(embedding), Some(model)) = (
+            &mut info.embedding,
+            workspace
+                .index()
+                .descriptor()
+                .and_then(IndexDescriptor::text_embedding_model),
+        )
     {
-        embedding.input_budget =
-            embedding_input_budget(descriptor.text_embedding_model().max_input_tokens());
+        embedding.input_budget = embedding_input_budget(model.max_input_tokens());
     }
     info
 }
@@ -2904,14 +3008,17 @@ mod tests {
         .expect("workspace");
         target = {
             let index = target.index().descriptor().expect("index");
-            let reference = index.default_embedding_model().model().reference();
+            let model = index
+                .default_embedding_model()
+                .expect("embedding descriptor");
+            let reference = model.model().reference();
             let mut config = index.embedding_config(&reference).expect("runtime").clone();
             config.endpoint = Some("https://abandoned.test/embeddings".into());
             let index = crate::domain::IndexDescriptor::new(
                 index.fts(),
                 std::collections::BTreeMap::from([(reference, config)]),
                 index.embedding_routes().clone(),
-                index.default_embedding_model().clone(),
+                model.clone(),
                 index.graph(),
                 index.image_indexing(),
             )
@@ -3490,12 +3597,13 @@ mod tests {
             }
             if preflight {
                 options.embedding_default = Some(
-                    super::resolve_index_embedding(IndexOptions {
+                    super::resolve_index_build_embedding(IndexOptions {
                         embedding: None,
                         ..options.clone()
                     })
                     .await
-                    .expect("preflight"),
+                    .expect("preflight")
+                    .expect("embedding selection"),
                 );
             }
             let result = service.index(&models, options).await.expect("build");
@@ -3738,7 +3846,10 @@ mod tests {
                 .expect("manifest")
                 .expect("workspace");
             let descriptor = workspace.index().descriptor().expect("descriptor");
-            let model_info = descriptor.default_embedding_model().clone();
+            let model_info = descriptor
+                .default_embedding_model()
+                .expect("embedding descriptor")
+                .clone();
             let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
                 fts: descriptor.fts(),
                 graph_enabled: false,
@@ -4061,7 +4172,7 @@ mod tests {
             indexed
                 .index()
                 .descriptor()
-                .map(crate::domain::IndexDescriptor::default_embedding_model)
+                .and_then(crate::domain::IndexDescriptor::default_embedding_model)
                 .expect("child model")
                 .model()
                 .reference(),
@@ -4476,7 +4587,7 @@ mod tests {
         );
         assert_eq!(
             error.help(),
-            Some("Rebuild the index with `zg --index --rebuild`.")
+            Some("Rebuild the index with `zg --index --rebuild --graph=false`.")
         );
         let still_enabled = published(&layout);
         assert!(
@@ -5046,7 +5157,11 @@ mod tests {
             crate::config::fts_defaults().expect("defaults")
         );
         assert_eq!(
-            descriptor.default_embedding_model().model().reference(),
+            descriptor
+                .default_embedding_model()
+                .expect("embedding descriptor")
+                .model()
+                .reference(),
             "local/all-minilm-l6-v2"
         );
         assert_eq!(

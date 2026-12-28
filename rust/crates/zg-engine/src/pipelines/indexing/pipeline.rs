@@ -34,7 +34,7 @@ use crate::{
     domain::{
         CollectionKind, Content, ContentKind, Entity, EntityFragment, EntityId, EntityMetadata,
         FileCategory, FileFormat, FileGraphResult, FileId, FileIndexStatus, FileRecord,
-        FileSnapshot, FragmentId, IndexDescriptor, Range, SourcePath, Workspace, content_has_value,
+        FileSnapshot, FragmentId, Range, SourcePath, Workspace, content_has_value,
         model::{EmbeddingModelInfo, EmbeddingPurpose, EmbeddingResult},
     },
     extraction::{
@@ -147,7 +147,8 @@ struct IndexOperationState<'a> {
 pub(in crate::pipelines) async fn index_workspace(
     context: &IndexingContext<'_>,
 ) -> Result<IndexResult, EngineError> {
-    index_workspace_with_snapshot(context, None, BTreeMap::new()).await
+    let (result, _) = index_workspace_with_snapshot(context, None, BTreeMap::new()).await?;
+    Ok(result)
 }
 
 /// Discovery reused from workspace analysis still belongs to the first scan.
@@ -160,7 +161,7 @@ pub(super) async fn index_workspace_with_snapshot(
     context: &IndexingContext<'_>,
     snapshot: Option<TimedScan>,
     deferred: BTreeMap<CollectionKind, EngineError>,
-) -> Result<IndexResult, EngineError> {
+) -> Result<(IndexResult, usize), EngineError> {
     validate_context(context, &deferred)?;
     let mut operation = IndexOperationState {
         extraction: context.extractor.start_operation(),
@@ -256,7 +257,8 @@ pub(super) async fn index_workspace_with_snapshot(
             embedding: None,
         },
     );
-    Ok(result)
+    let files_indexed = passes.iter().map(|pass| pass.stats.files_indexed).sum();
+    Ok((result, files_indexed))
 }
 
 pub(crate) async fn get_workspace_index_status(
@@ -1137,20 +1139,24 @@ async fn extract_candidate(
     };
     // The model is read after preparation, so a path with no text leaves the
     // index even when no embedding model is ready yet.
-    let kind = if image {
-        ContentKind::Image
-    } else {
-        ContentKind::Text
-    };
-    let model = model_for_content(context, kind)?;
-    let options = index_chunk_options(model.max_input_tokens(), source.text());
-    let graph = context
+    let descriptor = context
         .workspace
         .index()
         .descriptor()
-        .is_some_and(IndexDescriptor::graph);
+        .expect("indexed workspace");
+    let options = if descriptor.fts_enabled() {
+        let kind = if image {
+            ContentKind::Image
+        } else {
+            ContentKind::Text
+        };
+        let model = model_for_content(context, kind)?;
+        index_chunk_options(model.max_input_tokens(), source.text())
+    } else {
+        crate::extraction::ChunkOptions::default()
+    };
     Ok(CandidateExtraction::Extracted {
-        extracted: source.extract(path, formats, options, graph)?,
+        extracted: source.extract(path, formats, options, descriptor.graph())?,
         chunk_options: options,
     })
 }
@@ -1211,32 +1217,12 @@ async fn prepare_candidate(
         }
     };
     let bound = bind_indexed_entities(&file, extracted.fragments)?;
-    let owners = bound
-        .entities
-        .iter()
-        .map(|entity| {
-            Ok((
-                entity.id().clone(),
-                model_for_content(context, entity.content().kind())?
-                    .model()
-                    .reference(),
-            ))
-        })
-        .collect::<Result<HashMap<_, _>, EngineError>>()?;
-    let mut fragments = prepare_fragments(
+    let fragments = prepare_search_fragments(
+        context,
+        &file,
         &bound.entities,
-        file.relative_path().as_path(),
         chunk_options.max_chunk_chars,
-        context
-            .workspace
-            .index()
-            .descriptor()
-            .expect("enabled workspace")
-            .fts_tokenizer(),
     )?;
-    for fragment in &mut fragments {
-        fragment.model = owners[&fragment.entity_id].clone();
-    }
     // A store without graph storage rejects any non-empty graph write, so the
     // walk-time graph is only assembled when the store would accept it.
     let graph = if context.storage.graph_enabled() {
@@ -1261,6 +1247,43 @@ async fn prepare_candidate(
         fragments,
         graph,
     })))
+}
+
+fn prepare_search_fragments(
+    context: &IndexingContext<'_>,
+    file: &FileRecord,
+    entities: &[Entity],
+    max_chars: Option<usize>,
+) -> Result<Vec<PreparedFragment>, EngineError> {
+    let descriptor = context
+        .workspace
+        .index()
+        .descriptor()
+        .expect("enabled workspace");
+    if !descriptor.fts_enabled() {
+        return Ok(Vec::new());
+    }
+    let owners = entities
+        .iter()
+        .map(|entity| {
+            Ok((
+                entity.id().clone(),
+                model_for_content(context, entity.content().kind())?
+                    .model()
+                    .reference(),
+            ))
+        })
+        .collect::<Result<HashMap<_, _>, EngineError>>()?;
+    let mut fragments = prepare_fragments(
+        entities,
+        file.relative_path().as_path(),
+        max_chars,
+        descriptor.fts_tokenizer(),
+    )?;
+    for fragment in &mut fragments {
+        fragment.model = owners[&fragment.entity_id].clone();
+    }
+    Ok(fragments)
 }
 
 /// Picks the language that owns walk-time graph collection for a source path.
@@ -2376,7 +2399,7 @@ fn preview_diff(
     let files = scanned_files(
         root,
         scan.max_file_size_bytes(),
-        image_model.map(image_byte_limit),
+        ScanFormats::Search(image_model.map(image_byte_limit)),
         snapshot.files,
         stored,
         &mut Vec::new(),
@@ -2430,15 +2453,20 @@ async fn classify_files(
     let signal = control.cancellation.clone();
     tokio::task::spawn_blocking(move || {
         let mut skipped = Vec::new();
-        let image_limit = workspace
-            .index()
-            .descriptor()
-            .and_then(|index| index.embedding_model_for(ContentKind::Image))
-            .map(image_byte_limit);
+        let descriptor = workspace.index().descriptor();
+        let formats = if descriptor.is_some_and(|index| !index.fts_enabled()) {
+            ScanFormats::Graph
+        } else {
+            ScanFormats::Search(
+                descriptor
+                    .and_then(|index| index.embedding_model_for(ContentKind::Image))
+                    .map(image_byte_limit),
+            )
+        };
         let files = scanned_files(
             workspace.source_root(),
             workspace.scan().max_file_size_bytes(),
-            image_limit,
+            formats,
             files,
             &stored,
             &mut skipped,
@@ -2450,10 +2478,16 @@ async fn classify_files(
     .map_err(|error| EngineError::internal(format!("file classification worker failed: {error}")))?
 }
 
+#[derive(Clone, Copy)]
+enum ScanFormats {
+    Search(Option<u64>),
+    Graph,
+}
+
 fn scanned_files(
     root: &Path,
     explicit_maximum: Option<u64>,
-    image_limit: Option<u64>,
+    scan_formats: ScanFormats,
     files: Vec<DiscoveredFile>,
     stored: &[FileRecord],
     skipped: &mut Vec<SkippedFile>,
@@ -2464,6 +2498,10 @@ fn scanned_files(
         .map(|file| (file.relative_path(), file))
         .collect::<HashMap<_, _>>();
     let mut scanned = Vec::with_capacity(files.len());
+    let image_limit = match scan_formats {
+        ScanFormats::Search(limit) => limit,
+        ScanFormats::Graph => None,
+    };
     throw_if_cancelled(Some(signal))?;
     for discovered in files {
         throw_if_cancelled(Some(signal))?;
@@ -2513,7 +2551,10 @@ fn scanned_files(
         if image && let Some(limit) = image_limit {
             maximum = maximum.min(limit);
         }
-        let supported = (!image || image_limit.is_some()) && crate::extraction::supports(&formats);
+        let supported = (!matches!(scan_formats, ScanFormats::Graph)
+            || FileCategory::Code.matches_any(&formats))
+            && (!image || image_limit.is_some())
+            && crate::extraction::supports(&formats);
         let reason = if !supported {
             Some(if FileCategory::Binary.matches_any(&formats) {
                 SkippedFileReason::Binary
@@ -3582,7 +3623,7 @@ mod tests {
     async fn reused_discovery_counts_toward_scan_and_total_time() {
         let directory = tempdir().expect("workspace");
         let scanner = RecordingScanner::new();
-        let result = index_workspace_with_snapshot(
+        let (result, _) = index_workspace_with_snapshot(
             &IndexingContext {
                 workspace: &workspace(directory.path()),
                 storage: &MemoryStorage::default(),
@@ -5397,7 +5438,7 @@ mod tests {
                     EngineError::permission_denied("image consent required"),
                 )])
             };
-            let unchanged = index_workspace_with_snapshot(&context, None, denied())
+            let (unchanged, _) = index_workspace_with_snapshot(&context, None, denied())
                 .await
                 .expect("no image consent needed for unchanged files");
             assert_eq!(unchanged.files_unchanged, 3);
@@ -5411,7 +5452,7 @@ mod tests {
             assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
             std::fs::write(&path, b"corrupt").expect("broken image");
             assert!(pending().is_empty(), "corrupt images stay local");
-            let result = index_workspace_with_snapshot(&context, None, denied())
+            let (result, _) = index_workspace_with_snapshot(&context, None, denied())
                 .await
                 .expect("corrupt file is a local failure");
             assert_eq!(result.files_failed, 1);

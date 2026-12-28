@@ -84,6 +84,29 @@ impl NormalizedContextRequest {
     pub(super) fn uses_vectors(&self) -> bool {
         self.groups.iter().any(NormalizedContextGroup::uses_vectors)
     }
+
+    pub(crate) fn ensure_index_types(
+        &self,
+        index_types: Option<crate::api::index::IndexTypes>,
+    ) -> Result<(), EngineError> {
+        if index_types == Some(crate::api::index::IndexTypes::Graph) {
+            let uses_fts = self
+                .groups
+                .iter()
+                .flat_map(|group| &group.routes)
+                .any(|route| route.mode == ContextRouteMode::Fts);
+            return Err(graph_only_search_error(uses_fts));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn graph_only_search_error(uses_fts: bool) -> EngineError {
+    EngineError::unsupported(if uses_fts {
+        "FTS is not enabled for this workspace index"
+    } else {
+        "vector search is not enabled for this workspace index"
+    })
 }
 
 #[derive(Debug)]

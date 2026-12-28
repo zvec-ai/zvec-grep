@@ -35,10 +35,15 @@ pub(crate) fn configured_selection(
     existing: Option<&Workspace>,
     options: &IndexOptions,
 ) -> Result<Option<EmbeddingSelection>, EngineError> {
+    let descriptor = existing.and_then(|workspace| workspace.index().descriptor());
+    if options.effective_index_types(descriptor.map(IndexDescriptor::index_types))?
+        == crate::api::index::IndexTypes::Graph
+    {
+        return Ok(None);
+    }
     let config = config::read()?;
-    let existing = existing
-        .and_then(|workspace| workspace.index().descriptor())
-        .map(IndexDescriptor::default_embedding_model)
+    let existing = descriptor
+        .and_then(IndexDescriptor::default_embedding_model)
         .map(|model| model.model().reference());
     if options.embedding.is_none()
         && existing.is_none()

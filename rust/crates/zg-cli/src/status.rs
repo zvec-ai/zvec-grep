@@ -143,6 +143,12 @@ fn write_collections(
     index: Option<&WorkspaceIndexInfo>,
     terminal: bool,
 ) -> io::Result<()> {
+    if let Some(types) = index.and_then(|index| index.index_types) {
+        write_status_field(writer, theme, "Index types", &[types.as_str().into()])?;
+        if types == zg_engine::api::index::IndexTypes::Graph {
+            return Ok(());
+        }
+    }
     let describe = |embedding: &WorkspaceIndexEmbedding| {
         vec![
             format!(
@@ -283,6 +289,7 @@ mod tests {
                 root: "/workspace".into(),
                 scan: ScanRules::default(),
                 policy: WorkspaceIndexPolicy::Enabled,
+                index_types: None,
                 embedding: Some(WorkspaceIndexEmbedding {
                     provider: "qwen".into(),
                     model: "text-embedding-v4".into(),

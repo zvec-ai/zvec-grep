@@ -117,12 +117,10 @@ pub(crate) async fn context(
             source_root.display()
         )));
     }
-    if !workspace.index_enabled() {
-        return Err(workspace_index_unavailable(
-            &source_root,
-            "workspace index has not been built",
-        ));
-    }
+    let descriptor = workspace.index().descriptor().ok_or_else(|| {
+        workspace_index_unavailable(&source_root, "workspace index has not been built")
+    })?;
+    request.ensure_index_types(Some(descriptor.index_types()))?;
     if !directory_exists(workspace.layout().index_dir())? {
         return Err(workspace_index_unavailable(
             &source_root,
@@ -214,6 +212,14 @@ pub(crate) fn query_targets(
     options: &ContextOptions,
     input: QueryInput,
 ) -> crate::EngineResult<Vec<ContentIndex>> {
+    let index_types = descriptor.index_types();
+    if index_types == crate::api::index::IndexTypes::Graph {
+        if matches!(input, QueryInput::ImageVector(_)) {
+            return Err(super::context::graph_only_search_error(false));
+        }
+        super::context::normalize_context_request(options)?
+            .ensure_index_types(Some(index_types))?;
+    }
     let enabled = descriptor.content_indexes();
     for kind in &options.target_kinds {
         if !enabled.iter().any(|table| table.kind == *kind) {
@@ -517,7 +523,7 @@ pub(in crate::pipelines) fn acquire_search_model(
     let schema = workspace
         .index()
         .descriptor()
-        .map(IndexDescriptor::text_embedding_model)
+        .and_then(IndexDescriptor::text_embedding_model)
         .ok_or_else(|| {
             workspace_index_unavailable(
                 workspace.layout().storage_dir(),
