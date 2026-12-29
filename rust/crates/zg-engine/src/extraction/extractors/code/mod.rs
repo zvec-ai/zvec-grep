@@ -301,12 +301,8 @@ fn assemble_output(
     (max_chars, overlap_chars): (usize, usize),
 ) -> ExtractionOutput {
     let mut output = Vec::new();
-    let mut entity_heads = Vec::with_capacity(entities.len());
     let package = source_package(tree.root_node(), source.text.as_bytes(), code_format);
     for entity in entities {
-        // Fragments are appended contiguously in walk order, so the output
-        // length before each append is that entity's head fragment index.
-        entity_heads.push(output.len());
         append_entity(
             source,
             entity,
@@ -326,27 +322,20 @@ fn assemble_output(
         overlap_chars,
         &mut output,
     );
+    let partitioned = graph_context
+        .is_collecting()
+        .then(|| partition_walk(graph_context, entities.len()));
     if output.is_empty() {
         // A file that declares no entity the walk could bound still describes
         // its translation units when it carries preprocessor directives — a
         // header of nothing but `#define`s and `#include`s is exactly that, and
         // the resolver needs those directives to read the includer's macro
         // state. The graph is therefore kept when the scan recorded one.
-        let partitioned = graph_context
-            .is_collecting()
-            .then(|| partition_walk(graph_context, entity_heads))
-            .filter(|graph| !graph.directives.is_empty());
         return ExtractionOutput {
             fragments: extract_plain_code_entities(source, max_chars, overlap_chars),
-            graph: partitioned,
+            graph: partitioned.filter(|graph| !graph.directives.is_empty()),
         };
     }
-    // The symbol table is complete now, so partitioning resolves forward
-    // references as readily as backward ones. A walk that recorded nothing
-    // produces no graph at all, so assembly skips it.
-    let partitioned = graph_context
-        .is_collecting()
-        .then(|| partition_walk(graph_context, entity_heads));
     ExtractionOutput {
         fragments: output,
         graph: partitioned,
@@ -503,7 +492,6 @@ fn walk_entity_node<'tree>(
     format: FileFormat,
 ) -> Option<usize> {
     let start_index = out.len();
-    let mut first_entity_index = None;
     let mut scope_entity_index = None;
     // The facts below describe references the resolver follows, and nothing
     // retrieval reads, so a walk that records no graph leaves them at their
@@ -515,21 +503,66 @@ fn walk_entity_node<'tree>(
         .then(|| ObjectLiteral::read(child, source))
         .flatten();
     for entity in adapter.resolve_entities(child, source) {
-        let entity_index = graph_context.next_entity_index();
-        first_entity_index.get_or_insert(entity_index);
-        scope_entity_index = Some(entity_index);
         let name = adapter.extract_name(entity, source);
         let entity_breadcrumb = adapter.scope_breadcrumb(entity, source, breadcrumb);
         let symbol_type = adapter.classify(entity);
+        let alias_of = collecting
+            .then(|| alias_target_of(entity, source, format))
+            .flatten()
+            .filter(|(aliased, _)| name.as_deref() == Some(aliased.as_str()))
+            .map(|(_, target)| target);
+        let object_members = object_literal
+            .as_ref()
+            .filter(|literal| literal.declares(entity))
+            .map(|literal| {
+                literal
+                    .aliases()
+                    .iter()
+                    .map(|(name, target)| MemberAlias {
+                        name: name.clone(),
+                        target: target.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_conditional = format == FileFormat::CSharp
+            && (csharp_preprocessor::activity(entity, source).is_none()
+                || breadcrumb.iter().any(|scope| scope == "<conditional>"));
+        let entity_index = out.len();
+        out.push(CodeEntity {
+            node: entity,
+            end_node: cpp_shared_body(entity, &graph_context.cpp_shared_bodies).unwrap_or(entity),
+            language: adapter.language(),
+            name,
+            symbol_type,
+            breadcrumb: entity_breadcrumb,
+            signature: adapter.extract_signature(entity, source),
+            documentation: adapter.extract_doc(entity, source),
+            arity: adapter.extract_arity(entity, source),
+            is_exported: adapter.is_exported(entity, !breadcrumb.is_empty()),
+            format,
+            is_declaration: adapter.is_declaration(entity, source),
+            is_conditional,
+            has_internal_linkage: collecting && adapter.has_internal_linkage(entity, source),
+            declares_type: collecting && declares_type(entity),
+            alias_of,
+            object_members,
+            overwritten_by: object_literal
+                .as_ref()
+                .and_then(|literal| literal.overwritten_by(entity, source)),
+            exported_as: Vec::new(),
+        });
+        scope_entity_index = Some(entity_index);
+        let code = &out[entity_index];
         // Declarations stay out of the in-file symbol table: an in-file call
         // must not bind to a bodyless prototype when a definition exists
         // anywhere in the workspace, and the resolver's name index applies that
         // preference globally.
         // Kotlin package members and explicit imports compete even with a
         // same-file declaration. Only the resolver sees the full candidate set.
-        if format != FileFormat::Kotlin && !adapter.is_declaration(entity, source) {
-            graph_context.register_symbol(name.as_deref(), entity_index);
-            graph_context.register_scoped_symbol(name.as_deref(), entity_index);
+        if format != FileFormat::Kotlin && !code.is_declaration {
+            graph_context.register_symbol(code.name.as_deref(), entity_index);
+            graph_context.register_scoped_symbol(code.name.as_deref(), entity_index);
             // A module puts the items it declares in bare scope for every body
             // inside it, and a function does the same for the bodies nested in
             // it (`fn outer() { fn save() {} }` answers `inner`'s `save()`),
@@ -612,30 +645,6 @@ fn walk_entity_node<'tree>(
             entity.start_position().row + 1,
             entity.start_position().column,
         );
-        // The alias belongs to this entity's own name, so it is read before the
-        // name moves into the record.
-        let alias_of = collecting
-            .then(|| alias_target_of(entity, source, format))
-            .flatten()
-            .filter(|(aliased, _)| name.as_deref() == Some(aliased.as_str()))
-            .map(|(_, target)| target);
-        let object_members = object_literal
-            .as_ref()
-            .filter(|literal| literal.declares(entity))
-            .map(|literal| {
-                literal
-                    .aliases()
-                    .iter()
-                    .map(|(name, target)| MemberAlias {
-                        name: name.clone(),
-                        target: target.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let is_conditional = format == FileFormat::CSharp
-            && (csharp_preprocessor::activity(entity, source).is_none()
-                || breadcrumb.iter().any(|scope| scope == "<conditional>"));
         if is_conditional {
             graph_context.conditional_entities.insert(entity_index);
             // A conditionally declared local function still blocks an outer
@@ -643,7 +652,7 @@ fn walk_entity_node<'tree>(
             if entity.kind() == "local_function_statement"
                 && let (Some(owner), Some(name), Some(block)) = (
                     graph_context.current_scope_index(),
-                    name.as_deref(),
+                    code.name.as_deref(),
                     std::iter::successors(entity.parent(), Node::parent)
                         .find(|node| matches!(node.kind(), "block" | "compilation_unit")),
                 )
@@ -661,34 +670,10 @@ fn walk_entity_node<'tree>(
                 graph_context.mark_last_type_binding();
             }
         }
-        out.push(CodeEntity {
-            node: entity,
-            end_node: cpp_shared_body(entity, &graph_context.cpp_shared_bodies).unwrap_or(entity),
-            language: adapter.language(),
-            name,
-            symbol_type,
-            breadcrumb: entity_breadcrumb,
-            signature: adapter.extract_signature(entity, source),
-            documentation: adapter.extract_doc(entity, source),
-            arity: adapter.extract_arity(entity, source),
-            is_exported: adapter.is_exported(entity, !breadcrumb.is_empty()),
-            format,
-            is_declaration: adapter.is_declaration(entity, source),
-            is_conditional,
-            has_internal_linkage: collecting && adapter.has_internal_linkage(entity, source),
-            declares_type: collecting && declares_type(entity),
-            alias_of,
-            object_members,
-            overwritten_by: object_literal
-                .as_ref()
-                .and_then(|literal| literal.overwritten_by(entity, source)),
-            exported_as: Vec::new(),
-        });
     }
     // A declaration can emit several object members. Each member owns its
     // calls and nested definitions, independently of its siblings.
-    for (ordinal, entity) in out.iter().enumerate().skip(start_index) {
-        let entity_index = first_entity_index.expect("entity ordinal") + ordinal - start_index;
+    for (entity_index, entity) in out.iter().enumerate().skip(start_index) {
         let entity_scope = adapter.is_scope(entity.node);
         let member_owned = |node: Node<'_>| adapter.is_entity(node) || adapter.is_scope(node);
         let local_type = |node: Node<'_>| {
@@ -718,18 +703,15 @@ fn walk_entity_node<'tree>(
     }
     // Synthetic members have no separate declaration walk. Descend their
     // scopes here; ordinary scope nodes are handled by the caller.
-    let member_scopes: Vec<_> = out[start_index..]
+    let member_scopes: Vec<_> = out
         .iter()
         .enumerate()
+        .skip(start_index)
         .filter(|(_, entity)| entity.node.id() != child.id() && adapter.is_scope(entity.node))
-        .map(|(offset, entity)| {
+        .map(|(owner, entity)| {
             let mut scope = entity.breadcrumb.clone();
             scope.extend(entity.name.clone());
-            (
-                first_entity_index.expect("entity ordinal") + offset,
-                entity.node,
-                scope,
-            )
+            (owner, entity.node, scope)
         })
         .collect();
     for (owner, member, scope) in member_scopes {
@@ -870,9 +852,7 @@ fn add_script_entry<'tree>(
     let (Some(&first), Some(&last)) = (statements.first(), statements.last()) else {
         return;
     };
-    let owner = context.next_entity_index();
-    context.script_entry = Some(owner);
-    context.register_function_scope(owner);
+    let owner = out.len();
     out.push(CodeEntity {
         node: first,
         end_node: last,
@@ -894,6 +874,8 @@ fn add_script_entry<'tree>(
         overwritten_by: None,
         exported_as: Vec::new(),
     });
+    context.script_entry = Some(owner);
+    context.register_function_scope(owner);
 }
 
 /// Outcome of walking a top-level C# node for `file_scoped_namespace_declaration`

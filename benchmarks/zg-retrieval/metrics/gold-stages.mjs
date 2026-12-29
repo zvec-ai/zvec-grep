@@ -269,6 +269,7 @@ function scoreTarget(capture, target, level, useBytes, sourceOffset) {
 
 export function scoreGoldStages({
   capture,
+  rawSha256,
   pair,
   items,
   taskId,
@@ -341,6 +342,7 @@ export function scoreGoldStages({
     task_id: taskId,
     mode,
     repetition,
+    raw_sha256: rawSha256,
     qualification,
     state,
     error,

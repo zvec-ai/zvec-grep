@@ -12,7 +12,7 @@ mod store;
 pub(crate) mod types;
 mod zvec;
 
-pub(crate) use store::{IndexStore, IndexedSourceFile, ReadView};
+pub(crate) use store::{IndexStore, IndexedSourceFile, ReadView, files_watermark_digest};
 pub(crate) use zvec::validate_fts;
 
 #[cfg(test)]

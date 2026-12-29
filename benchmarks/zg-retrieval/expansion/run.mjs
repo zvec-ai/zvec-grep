@@ -24,7 +24,12 @@ import {
   summarizeRepeatedQuality,
 } from "../metrics/repetitions.mjs";
 import { summarizeQaRetrieval } from "../metrics/entities.mjs";
-import { QA_ENTITY_METRICS, qaPercentCell } from "../reports/zg.mjs";
+import {
+  QA_ENTITY_METRICS,
+  qaPercentCell,
+  evidenceMarkdown,
+} from "../reports/zg.mjs";
+import { reviewedEvidence } from "../metrics/evidence-roles.mjs";
 import {
   indexedSourceOffsets,
   pilotQaTargets,
@@ -52,6 +57,7 @@ import {
 } from "./config.mjs";
 import {
   loadPilot,
+  originalTargetsForTask,
   pilotCorpusIds,
   prepareBeirDataset,
   prepareDuRetrieval,
@@ -97,6 +103,69 @@ function measuredCallLatencies(row) {
     .map((call) => call.latency_ms);
 }
 
+// Published File metrics retain suffix matching. Entity matches always use exact paths.
+export function additionalPilotScores(pilot, task, calls) {
+  const { tasks, originalTasks } = pilot.gold;
+  const roles = reviewedEvidence(
+    calls,
+    task.id,
+    pilotQaTargets(tasks[task.id]),
+  );
+  const scores = roles ? { evidence_roles: roles } : {};
+  const original = originalTasks?.[task.id];
+  if (original) {
+    const targets = originalTargetsForTask(pilot, task);
+    scores.original = {
+      quality_mean: summarizeRepeatedQuality(calls, targets, {
+        includeFileRecall: true,
+      }),
+      qa_quality_mean: summarizePilotEntity(calls, original, pilot.name),
+    };
+  }
+  return scores;
+}
+
+const successful = (row) => row.status === "success";
+const hasQaScores = (row) => Boolean(row.qa_quality_mean);
+const mean = (values) =>
+  values.length
+    ? values.reduce((sum, value) => sum + value, 0) / values.length
+    : null;
+
+function summarizeMeasurements(rows) {
+  const completed = rows.filter(successful);
+  const latencies = rows.flatMap(measuredCallLatencies);
+  return {
+    completed: completed.length,
+    ranking_repeatable_cases: completed.filter(
+      (row) => row.quality_mean.ranking_repeatable,
+    ).length,
+    measurements: {
+      output_bytes_mean: mean(completed.map((row) => row.output_bytes)),
+      output_sample_count: completed.length,
+      latency_ms_mean: mean(latencies),
+      latency_ms_p50: median(latencies),
+      latency_sample_count: latencies.length,
+    },
+  };
+}
+
+function summarizeQuality(rows, hasQa = rows.some(hasQaScores)) {
+  const scores = rows.filter(successful).map((row) => row.quality_mean);
+  const fileMean = (metric) => mean(scores.map(({ file }) => file[metric]));
+  const metrics = {
+    file_hit_at_1: fileMean("hit_at_1"),
+    file_hit_at_5: fileMean("hit_at_5"),
+    file_hit_at_10: fileMean("hit_at_10"),
+    file_mrr_at_10: fileMean("rr_at_10"),
+    ndcg_at_10: mean(scores.map((score) => score.ndcg_at_10)),
+  };
+  if (!hasQa) return { metrics };
+  for (const metric of PILOT_FILE_RECALL_METRICS)
+    metrics[metric] = fileMean(metric.slice("file_".length));
+  return { metrics, qa_retrieval: summarizeQaRetrieval(rows) };
+}
+
 export function summarizePilotRows(
   rows,
   modes = ["hybrid", "fts", "vector"],
@@ -104,48 +173,23 @@ export function summarizePilotRows(
 ) {
   return modes.map((mode) => {
     const selected = rows.filter((row) => row.mode === mode);
-    const valid = selected.filter((row) => row.status === "success");
-    const average = (select) =>
-      valid.length
-        ? valid.reduce((sum, row) => sum + select(row), 0) / valid.length
-        : null;
-    const latencies = selected.flatMap(measuredCallLatencies);
-    const hasQa = selected.some((row) => row.qa_quality_mean);
-    return {
-      mode,
-      completed: valid.length,
-      planned,
-      metrics: {
-        file_hit_at_1: average((row) => row.quality_mean.file.hit_at_1),
-        file_hit_at_5: average((row) => row.quality_mean.file.hit_at_5),
-        file_hit_at_10: average((row) => row.quality_mean.file.hit_at_10),
-        file_mrr_at_10: average((row) => row.quality_mean.file.rr_at_10),
-        ndcg_at_10: average((row) => row.quality_mean.ndcg_at_10),
-        ...(hasQa
-          ? Object.fromEntries(
-              PILOT_FILE_RECALL_METRICS.map((metric) => [
-                metric,
-                average(
-                  (row) => row.quality_mean.file[metric.slice("file_".length)],
-                ),
-              ]),
-            )
-          : {}),
-      },
-      ...(hasQa ? { qa_retrieval: summarizeQaRetrieval(selected) } : {}),
-      ranking_repeatable_cases: valid.filter(
-        (row) => row.quality_mean.ranking_repeatable,
-      ).length,
-      measurements: {
-        output_bytes_mean: average((row) => row.output_bytes),
-        output_sample_count: valid.length,
-        latency_ms_mean: latencies.length
-          ? latencies.reduce((sum, value) => sum + value, 0) / latencies.length
-          : null,
-        latency_ms_p50: median(latencies),
-        latency_sample_count: latencies.length,
-      },
+    const { completed, ...stats } = summarizeMeasurements(selected);
+    const scope = { mode, completed, planned };
+    const eligible = selected.filter((row) => !row.dispute);
+    // A group can have QA data even when every question is disputed.
+    const summary = {
+      ...scope,
+      ...summarizeQuality(eligible, selected.some(hasQaScores)),
     };
+    if (selected.some((row) => row.original)) {
+      const published = selected.map(({ task_id, status, original }) => ({
+        task_id,
+        status,
+        ...original,
+      }));
+      summary.original = { ...scope, ...summarizeQuality(published), ...stats };
+    }
+    return { ...summary, ...stats };
   });
 }
 
@@ -167,12 +211,51 @@ export function summarizePilotBreakdown(pilot, rows) {
   });
 }
 
-function formatNumber(value, places = 4) {
-  return Number.isFinite(value) ? value.toFixed(places) : "—";
+function formatNumber(value, places = 4, missing = "—") {
+  return Number.isFinite(value) ? value.toFixed(places) : missing;
 }
+
+const percent = (value, places = 2, missing = "N/A") =>
+  Number.isFinite(value) ? `${(value * 100).toFixed(places)}%` : missing;
 
 const tableCell = (value) =>
   String(value).replaceAll("|", "\\|").replaceAll(/\r?\n/g, " ");
+
+function summaryRow(row, group) {
+  const {
+    mode,
+    completed,
+    planned,
+    ranking_repeatable_cases,
+    metrics,
+    measurements,
+  } = row;
+  const missing = completed ? "N/A" : "—";
+  const cells = [
+    ...(group === undefined ? [] : [tableCell(group)]),
+    `zg-${mode}`,
+    `${completed}/${planned}`,
+    `${ranking_repeatable_cases}/${completed}`,
+    ...[1, 5, 10].map((k) => percent(metrics[`file_hit_at_${k}`], 1, missing)),
+    formatNumber(metrics.file_mrr_at_10, 4, missing),
+    formatNumber(metrics.ndcg_at_10, 4, missing),
+    formatNumber(
+      measurements.output_bytes_mean == null
+        ? null
+        : measurements.output_bytes_mean / 1024,
+      2,
+    ),
+    formatNumber(measurements.latency_ms_mean, 2),
+    formatNumber(measurements.latency_ms_p50, 2),
+  ];
+  return `| ${cells.join(" | ")} |`;
+}
+
+function queryStatus(row) {
+  if (row.status !== "success")
+    return `❌ ${tableCell(row.reason ?? row.calls.find((call) => call.error)?.error ?? "failed")}`;
+  return row.dispute ? "Disputed (excluded)" : "✅ Scored";
+}
 
 function fillMissingRows(pilot, report) {
   for (const task of pilot.lock.tasks) {
@@ -192,6 +275,8 @@ function fillMissingRows(pilot, report) {
         };
         report.rows.push(row);
       }
+      const dispute = pilot.gold.tasks[task.id].dispute;
+      if (dispute) row.dispute = dispute;
       if (row.status === "pending") row.status = "failed";
       if (row.status === "failed" && row.calls.length < REPETITIONS)
         row.reason =
@@ -213,6 +298,8 @@ export function invalidateGroupRows(rows, reason) {
     delete row.items;
     delete row.quality_mean;
     delete row.qa_quality_mean;
+    delete row.evidence_roles;
+    delete row.original;
   }
 }
 
@@ -232,21 +319,15 @@ export function markdownPilotReport(report) {
     "| Mode | Completed | Stable Top 10 | File Hit@1 | File Hit@5 | File Hit@10 | File MRR@10 | nDCG@10 | Mean output (KiB) | Avg RT (ms) | P50 RT (ms) |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
   ];
-  for (const row of report.summary) {
-    const hit = (cutoff) => {
-      const value = row.metrics[`file_hit_at_${cutoff}`];
-      return Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "—";
-    };
-    lines.push(
-      `| zg-${row.mode} | ${row.completed}/${row.planned} | ${row.ranking_repeatable_cases}/${row.completed} | ${hit(1)} | ${hit(5)} | ${hit(10)} | ${formatNumber(row.metrics.file_mrr_at_10)} | ${formatNumber(row.metrics.ndcg_at_10)} | ${formatNumber(row.measurements.output_bytes_mean == null ? null : row.measurements.output_bytes_mean / 1024, 2)} | ${formatNumber(row.measurements.latency_ms_mean, 2)} | ${formatNumber(row.measurements.latency_ms_p50, 2)} |`,
-    );
-  }
+  for (const row of report.summary) lines.push(summaryRow(row));
   if (report.qa_gold) {
     lines.push(
       "",
       "### File Recall and Entity diagnostics",
       "",
-      "File Recall uses the original positive paths. Entity metrics use verified source ranges. N/A means the score could not be established.",
+      report.schema_version >= 4
+        ? "File Recall requires the full relative path. Entity metrics use verified source ranges. N/A means the score could not be established."
+        : "File Recall uses the original positive paths. Entity metrics use verified source ranges. N/A means the score could not be established.",
       "",
       `| Mode | Level | ${QA_ENTITY_METRICS.map(([label]) => label).join(" | ")} |`,
       `| --- | --- | ${QA_ENTITY_METRICS.map(() => "---:").join(" | ")} |`,
@@ -262,7 +343,7 @@ export function markdownPilotReport(report) {
       const group = row.qa_retrieval?.diagnostic;
       const fileScores = QA_ENTITY_METRICS.map(([, metric]) => {
         const score = row.metrics[fileMetricNames[metric] ?? `file_${metric}`];
-        return Number.isFinite(score) ? `${(score * 100).toFixed(2)}%` : "N/A";
+        return percent(score);
       });
       const entityScores = QA_ENTITY_METRICS.map(([, metric]) =>
         qaPercentCell(group?.entity, metric, group?.eligible_tasks),
@@ -273,6 +354,35 @@ export function markdownPilotReport(report) {
       );
     }
   }
+  lines.push(...evidenceMarkdown(report.rows));
+  if (report.original_qa_gold) {
+    lines.push(
+      "",
+      "### Published labels vs. reviewed labels",
+      "",
+      `Published (\`${report.original_qa_gold.id}\`) includes all queries. Reviewed (\`${report.qa_gold.id}\`) excludes disputes from quality means. Only Published File scores allow suffix matching. Entity scores always require exact paths. Completion and latency cover all queries.`,
+      "",
+      "| Mode | Labels | File Hit@1 | Entity Hit@1 | Entity Recall@10 |",
+      "| --- | --- | ---: | ---: | ---: |",
+    );
+    for (const row of report.summary)
+      for (const [label, result] of [
+        ["Published", row.original],
+        ["Reviewed", row],
+      ]) {
+        const group = result?.qa_retrieval?.diagnostic;
+        lines.push(
+          `| zg-${row.mode} | ${label} | ${percent(result?.metrics.file_hit_at_1)} | ${percent(group?.entity.hit_at_1)} | ${percent(group?.entity.recall_at_10)} |`,
+        );
+      }
+    lines.push("");
+    for (const [id, reason] of new Map(
+      report.rows
+        .filter((row) => row.dispute)
+        .map((row) => [row.task_id, row.dispute]),
+    ))
+      lines.push(`- Disputed \`${id}\` — ${reason}`);
+  }
   if (report.breakdown?.length) {
     lines.push(
       "",
@@ -282,19 +392,14 @@ export function markdownPilotReport(report) {
       "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     );
     for (const group of report.breakdown)
-      for (const row of group.summary) {
-        const hit = (cutoff) => {
-          const value = row.metrics[`file_hit_at_${cutoff}`];
-          return Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "—";
-        };
-        lines.push(
-          `| ${tableCell(group.name)} | zg-${row.mode} | ${row.completed}/${row.planned} | ${row.ranking_repeatable_cases}/${row.completed} | ${hit(1)} | ${hit(5)} | ${hit(10)} | ${formatNumber(row.metrics.file_mrr_at_10)} | ${formatNumber(row.metrics.ndcg_at_10)} | ${formatNumber(row.measurements.output_bytes_mean == null ? null : row.measurements.output_bytes_mean / 1024, 2)} | ${formatNumber(row.measurements.latency_ms_mean, 2)} | ${formatNumber(row.measurements.latency_ms_p50, 2)} |`,
-        );
-      }
+      for (const row of group.summary) lines.push(summaryRow(row, group.name));
   }
   lines.push(
     "",
-    config.report.note,
+    config.baseGoldVersion && !report.original_qa_gold
+      ? (config.legacyNote ??
+          "Historical report with published labels and legacy File matching.")
+      : config.report.note,
     "",
     "Each completed query/mode averages five call-level quality scores. Stable Top 10 means all five ordered public result locations match exactly. Incomplete queries are listed below and are never silently scored as zero. Output is public MCP text bytes from the fifth call; Avg RT and P50 RT cover successful calls from integrity-verified groups and exclude indexing.",
   );
@@ -310,15 +415,25 @@ export function markdownPilotReport(report) {
     (a, b) =>
       a.task_id.localeCompare(b.task_id) || a.mode.localeCompare(b.mode),
   )) {
-    const callLatencies = measuredCallLatencies(row);
-    const latency = median(callLatencies);
-    const latencyMean = callLatencies.length
-      ? callLatencies.reduce((sum, value) => sum + value, 0) /
-        callLatencies.length
-      : null;
-    lines.push(
-      `| ${tableCell(row.task_id)} | zg-${row.mode} | ${row.status === "success" ? "✅ Scored" : `❌ ${tableCell(row.reason ?? row.calls.find((call) => call.error)?.error ?? "failed")}`} | ${row.quality_mean ? (row.quality_mean.ranking_repeatable ? "Yes" : "No") : "—"} | ${row.quality_mean ? `${row.quality_mean.hit_at_10_calls}/5` : "—"} | ${formatNumber(row.quality_mean?.file.hit_at_1)} | ${formatNumber(row.quality_mean?.file.hit_at_5)} | ${formatNumber(row.quality_mean?.file.hit_at_10)} | ${formatNumber(row.quality_mean?.file.rr_at_10)} | ${formatNumber(row.quality_mean?.ndcg_at_10)} | ${formatNumber(row.output_bytes == null ? null : row.output_bytes / 1024, 2)} | ${formatNumber(latencyMean, 2)} | ${formatNumber(latency, 2)} |`,
-    );
+    const latencies = measuredCallLatencies(row);
+    const scores = row.quality_mean;
+    const cells = [
+      tableCell(row.task_id),
+      `zg-${row.mode}`,
+      queryStatus(row),
+      scores ? (scores.ranking_repeatable ? "Yes" : "No") : "—",
+      scores ? `${scores.hit_at_10_calls}/5` : "—",
+      ...[1, 5, 10].map((k) => formatNumber(scores?.file[`hit_at_${k}`])),
+      formatNumber(scores?.file.rr_at_10),
+      formatNumber(scores?.ndcg_at_10),
+      formatNumber(
+        row.output_bytes == null ? null : row.output_bytes / 1024,
+        2,
+      ),
+      formatNumber(mean(latencies), 2),
+      formatNumber(median(latencies), 2),
+    ];
+    lines.push(`| ${cells.join(" | ")} |`);
   }
   lines.push("", "</details>");
   if (report.failures.length) {
@@ -328,7 +443,7 @@ export function markdownPilotReport(report) {
         `- \`${String(failure.task_id).replaceAll("`", "")}\`: ${String(failure.reason).replaceAll(/\r?\n/g, " ")}`,
       );
   }
-  lines.push(...goldStagesMarkdown(report.gold_stages, report.qa_scoring));
+  lines.push(...goldStagesMarkdown(report));
   return `${lines.join("\n")}\n`;
 }
 
@@ -521,6 +636,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
           let response;
           let error = null;
           let parsedItems = null;
+          let outputBytes;
           try {
             response = await client.callTool(
               { name: "zvec_grep_search", arguments: args },
@@ -541,10 +657,15 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
                   item.range_unverified_reason = "full_entity_range_unverified";
               }
             }
+            outputBytes = Buffer.byteLength(parsed.text, "utf8");
             if (repetition === REPETITIONS) {
-              row.file = scoreFileRetrieval(parsed.items, task.targets);
-              row.ndcg = scoreNdcg(parsed.items, task.targets);
-              row.output_bytes = Buffer.byteLength(parsed.text, "utf8");
+              row.file = scoreFileRetrieval(parsed.items, task.targets, {
+                exactPaths: true,
+              });
+              row.ndcg = scoreNdcg(parsed.items, task.targets, {
+                exactPaths: true,
+              });
+              row.output_bytes = outputBytes;
               row.items = parsedItems;
             }
           } catch (failure) {
@@ -574,6 +695,7 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
             status: error ? "failed" : "success",
             latency_ms: latency,
             items: parsedItems,
+            visible_output_bytes: outputBytes,
             raw_sha256: await fileHash(raw),
             error,
           });
@@ -595,12 +717,14 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
         if (row.status === "success") {
           row.quality_mean = summarizeRepeatedQuality(row.calls, task.targets, {
             includeFileRecall: true,
+            exactPaths: true,
           });
           row.qa_quality_mean = summarizePilotEntity(
             row.calls,
             pilot.gold.tasks[task.id],
             pilot.name,
           );
+          Object.assign(row, additionalPilotScores(pilot, task, row.calls));
         }
       }
     }
@@ -656,6 +780,36 @@ async function runGroup(pilot, group, candidate, options, report, mcp) {
   }
 }
 
+export function pilotStageCalls(report, goldTasks, captures) {
+  const calls = [];
+  for (const row of report.rows) {
+    const { task_id: taskId, mode } = row;
+    const pair = pilotQaTargets(goldTasks[taskId]);
+    for (let repetition = 1; repetition <= REPETITIONS; repetition++) {
+      const call = row.calls.find((item) => item.repetition === repetition);
+      const capture =
+        row.group_integrity === "verified" && call?.status === "success"
+          ? captures.get(`${taskId}/${mode}/${repetition}`)
+          : null;
+      calls.push(
+        scoreGoldStages({
+          capture,
+          rawSha256: call?.raw_sha256,
+          pair,
+          items: call?.items ?? [],
+          taskId,
+          mode,
+          repetition,
+          qualification: row.dispute ? "unavailable" : "diagnostic",
+          useBytes: report.qa_scoring.range === "source_bytes",
+          sourceOffsets: report.gold_stage_source_offsets[row.corpus_id],
+        }),
+      );
+    }
+  }
+  return calls;
+}
+
 export async function main(args = process.argv.slice(2)) {
   const { values } = parseArgs({
     args,
@@ -683,7 +837,10 @@ export async function main(args = process.argv.slice(2)) {
   };
   await mkdir(options.modelCache, { recursive: true });
   const report = {
-    schema_version: 3,
+    schema_version: 4,
+    ...(pilot.gold.originalIdentity
+      ? { original_qa_gold: pilot.gold.originalIdentity }
+      : {}),
     protocol: PILOT_PROTOCOL,
     preview: PILOT_PREVIEW,
     quality_aggregation: "mean_of_five",
@@ -785,37 +942,12 @@ export async function main(args = process.argv.slice(2)) {
   }
   fillMissingRows(pilot, report);
   if (options.goldStages) {
-    const calls = [];
-    for (const row of report.rows) {
-      const pair = pilotQaTargets(pilot.gold.tasks[row.task_id]);
-      for (let repetition = 1; repetition <= REPETITIONS; repetition++) {
-        const call = row.calls.find((item) => item.repetition === repetition);
-        const capture =
-          row.group_integrity === "verified" && call?.status === "success"
-            ? options.stageCaptures.get(
-                `${row.task_id}/${row.mode}/${repetition}`,
-              )
-            : null;
-        calls.push(
-          scoreGoldStages({
-            capture,
-            pair,
-            items: call?.items ?? [],
-            taskId: row.task_id,
-            mode: row.mode,
-            repetition,
-            qualification: "diagnostic",
-            useBytes: pilotUsesBytes(pilot.name),
-            sourceOffsets: report.gold_stage_source_offsets[row.corpus_id],
-          }),
-        );
-      }
-    }
-    report.gold_stages = await writeGoldStages(
-      output,
-      calls,
-      report.qa_scoring,
+    const calls = pilotStageCalls(
+      report,
+      pilot.gold.tasks,
+      options.stageCaptures,
     );
+    report.gold_stages = await writeGoldStages(output, calls, report);
   }
   await writeReport(output, report, pilot);
   console.log(`Report: ${join(output, "report.md")}`);

@@ -1,0 +1,35 @@
+{
+  "suite": "duretrieval10",
+  "version": 2,
+  "base_gold_sha256": "57c887463da363ffbd4e3ac19e39bb76dc52ce2cc7268a4c80d679232136676d",
+  "review": "Targeted AI review of the original passages plus an unjudged answer found in saved search results. Retain every original File judgment and require in-passage attribution for the school address.",
+  "tasks": {
+    "0014452c4edd2dee9b40b0f78bfaf8e4": {
+      "unresolve": {
+        "source_id": "a2635150b429b5f2e7f6a19161e5cd48",
+        "reason": "The passage gives a mailing address but never identifies the school, so it cannot establish the location of 长春光华学院."
+      }
+    },
+    "e8221a1951cf82d67fa29bbd4ac9b367": {
+      "add_files": [
+        {
+          "path": "docs/1daf29056ab6714e5739ea5cbb06b937.md",
+          "sha256": "8929930dbf0f30e1f5eebfe91a7267a2bd7e68ed0a419dfa094f52bfc29b16a6",
+          "bytes": 819
+        }
+      ],
+      "add_targets": [
+        {
+          "source_id": "1daf29056ab6714e5739ea5cbb06b937",
+          "path": "docs/1daf29056ab6714e5739ea5cbb06b937.md",
+          "start_line": 1,
+          "end_line": 1,
+          "start_byte": 277,
+          "end_byte": 347,
+          "sha256": "95ee8fd6c76529152327b3e4d0c476188dc5a92909ea0eddc386b8656da8cf05",
+          "reason": "Defines both damage terms in one sentence, distinguishing an increase (黄字) from additional damage (白字)."
+        }
+      ]
+    }
+  }
+}

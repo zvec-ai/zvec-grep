@@ -1,0 +1,3 @@
+echo "zvec-grep Lite: npm did not install the native zg executable." >&2
+echo "Reinstall with --include=optional --allow-scripts=@zvec/zvec-grep-lite and without --ignore-scripts." >&2
+exit 1

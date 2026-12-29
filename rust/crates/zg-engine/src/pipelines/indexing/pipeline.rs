@@ -156,11 +156,22 @@ pub(super) struct TimedScan {
     pub elapsed: Duration,
 }
 
+#[cfg(test)]
 pub(super) async fn index_workspace_with_snapshot(
     context: &IndexingContext<'_>,
     snapshot: Option<TimedScan>,
     deferred: BTreeMap<CollectionKind, EngineError>,
 ) -> Result<IndexResult, EngineError> {
+    index_workspace_with_snapshot_and_files_digest(context, snapshot, deferred)
+        .await
+        .map(|(result, _)| result)
+}
+
+pub(super) async fn index_workspace_with_snapshot_and_files_digest(
+    context: &IndexingContext<'_>,
+    snapshot: Option<TimedScan>,
+    deferred: BTreeMap<CollectionKind, EngineError>,
+) -> Result<(IndexResult, Option<String>), EngineError> {
     validate_context(context, &deferred)?;
     let mut operation = IndexOperationState {
         extraction: context.extractor.start_operation(),
@@ -256,7 +267,10 @@ pub(super) async fn index_workspace_with_snapshot(
             embedding: None,
         },
     );
-    Ok(result)
+    let unchanged_files_digest = (passes.len() == 1)
+        .then(|| passes[0].unchanged_files_digest.clone())
+        .flatten();
+    Ok((result, unchanged_files_digest))
 }
 
 pub(crate) async fn get_workspace_index_status(
@@ -361,6 +375,7 @@ struct IndexPassResult {
     stats: IndexWriteStats,
     skipped: Vec<SkippedFile>,
     skipped_counts: std::collections::BTreeMap<String, usize>,
+    unchanged_files_digest: Option<String>,
 }
 
 #[derive(Default)]
@@ -520,6 +535,8 @@ async fn run_index_pass(
         diff.deleted.len(),
     );
 
+    let unchanged_files_digest = unchanged_files_watermark(context, &diff, &all_stored)?;
+
     // Preparation-time skips join the samples the scan already collected.
     skipped.append(&mut stats.skipped);
     skipped.truncate(MAX_SKIPPED_FILE_SAMPLES);
@@ -532,7 +549,26 @@ async fn run_index_pass(
         stats,
         skipped,
         skipped_counts,
+        unchanged_files_digest,
     })
+}
+
+/// Computes the canonical file-store watermark only when graph resolution is
+/// enabled and no content or deletion mutations remain (mtime-only snapshot
+/// refreshes preserve id, path, status, entity count, and content hash).
+fn unchanged_files_watermark(
+    context: &IndexingContext<'_>,
+    diff: &DiffPlan,
+    all_stored: &[FileRecord],
+) -> Result<Option<String>, EngineError> {
+    if context.storage.graph_enabled() && diff.pending_count() == 0 && diff.deleted.is_empty() {
+        Ok(Some(crate::storage::files_watermark_digest(
+            all_stored,
+            context.signal.as_ref(),
+        )?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn delete_stale_files(
@@ -3283,7 +3319,7 @@ mod tests {
     }
 
     #[test]
-    fn entities_without_indexable_content_leave_their_ordinal_behind() {
+    fn graph_ordinals_skip_empty_entities_and_exclude_trailing_retrieval_chunks() {
         let file_id = FileId::new(42);
         let blank = ExtractedEntity {
             source_range: Range::Full,
@@ -3299,14 +3335,18 @@ mod tests {
             fragments: vec![Range::Full],
             source_map: None,
         };
-        let bound = bind_entities(file_id, vec![blank, kept]).expect("blank entity is not fatal");
-        assert_eq!(bound.entities.len(), 1);
+        let gap = ExtractedEntity {
+            content: Content::Code("register(callback);".into()),
+            ..kept.clone()
+        };
+        let bound = bind_entities(file_id, vec![blank, kept, gap]).expect("bind entities");
+        assert_eq!(bound.entities.len(), 2);
         assert!(bound.get(0).is_none());
         let kept_id = bound.get(1).expect("kept entity").id().as_str().to_owned();
         // The graph addresses entities by extraction ordinal, so the surviving
         // entity must still answer for ordinal 1 after ordinal 0 left.
         let graph = crate::extraction::PartitionedGraph {
-            head_fragment_indices: vec![0, 1],
+            entity_count: 2,
             ..crate::extraction::PartitionedGraph::default()
         };
         let assembled = graph_assembly::assemble_file_graph(
@@ -3343,6 +3383,7 @@ mod tests {
             },
             skipped: Vec::new(),
             skipped_counts: std::collections::BTreeMap::default(),
+            unchanged_files_digest: None,
         };
         let retry = IndexPassResult {
             files_scanned: 1,
@@ -3353,6 +3394,7 @@ mod tests {
                 SkippedFileReason::Binary,
             )],
             skipped_counts: [("binary".to_owned(), 1)].into_iter().collect(),
+            unchanged_files_digest: None,
         };
 
         let result =
@@ -3386,6 +3428,7 @@ mod tests {
                 skipped_counts: [(skip_reason_key(reason).to_owned(), count)]
                     .into_iter()
                     .collect(),
+                unchanged_files_digest: None,
             };
         let passes = vec![
             pass(
