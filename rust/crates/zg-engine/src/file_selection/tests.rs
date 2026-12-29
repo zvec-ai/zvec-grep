@@ -847,3 +847,40 @@ async fn fixed_index_and_its_symlink_aliases_are_never_source_files() {
             .is_empty()
     );
 }
+
+#[test]
+fn excluded_ancestor_short_circuits_before_reading_nested_ignore_files() {
+    let temporary = tempfile::tempdir().expect("fixture");
+    let root = temporary.path();
+    fs::create_dir_all(root.join("node_modules/pkg/sub")).expect("node_modules");
+    fs::write(root.join("node_modules/.rgignore"), [0xff, 0xfe, 0x00]).expect("invalid ignore");
+    let output = root.join("node_modules/pkg/sub/output.js");
+    fs::write(&output, "export const x = 1;\n").expect("output");
+
+    let policy = make_policy(root, &[], &ScanRules::default()).expect("policy");
+    assert!(
+        !policy
+            .can_descend(&root.join("node_modules/pkg/sub"))
+            .expect("descend")
+    );
+    assert!(!policy.includes_file(&output).expect("file"));
+}
+
+#[test]
+fn implicit_control_files_respect_use_default_ignores() {
+    let temporary = tempfile::tempdir().expect("fixture");
+    let root = temporary.path();
+    let enabled = make_policy(root, &[], &ScanRules::default()).expect("default policy");
+    assert!(enabled.is_implicit_control_file(&root.join("src/.gitignore")));
+    assert!(!enabled.is_implicit_control_file(&root.join("src/main.rs")));
+    assert!(!enabled.is_implicit_control_file(&PathBuf::from("/outside/.gitignore")));
+
+    let disabled_rules = ScanRulesUpdate {
+        use_default_ignores: Some(false),
+        ..Default::default()
+    }
+    .apply(&ScanRules::default())
+    .expect("disabled rules");
+    let disabled = make_policy(root, &[], &disabled_rules).expect("disabled policy");
+    assert!(!disabled.is_implicit_control_file(&root.join("src/.gitignore")));
+}

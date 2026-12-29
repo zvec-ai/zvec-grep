@@ -53,6 +53,13 @@ pub trait PathPolicy: Send + Sync + fmt::Debug {
         Vec::new()
     }
 
+    /// Whether `absolute_path` is an automatically discovered rule file (such
+    /// as `.gitignore`) whose symlink target must be observed even when
+    /// ordinary symlinks are unfollowed.
+    fn is_implicit_control_file(&self, _absolute_path: &Path) -> bool {
+        false
+    }
+
     /// Discard cached rules when event loss or reconciliation requires a fresh view.
     ///
     /// # Errors

@@ -162,14 +162,15 @@ impl ScanPolicy {
         {
             return Ok(false);
         }
-        if let Ancestors::Unchecked = ancestors {
-            for parent in relative
-                .parent()
-                .into_iter()
-                .flat_map(Path::ancestors)
-                .take_while(|parent| !parent.as_os_str().is_empty())
-            {
-                if !self.selected_entry(&self.root.join(parent), true)? {
+        if let Ancestors::Unchecked = ancestors
+            && let Some(parent) = relative.parent()
+        {
+            // Check ancestors top-down so an excluded directory (such as
+            // node_modules) stops evaluation before reading ignore files inside it.
+            let mut ancestor = self.root.clone();
+            for component in parent.components() {
+                ancestor.push(component);
+                if !self.selected_entry(&ancestor, true)? {
                     return Ok(false);
                 }
             }
@@ -312,6 +313,15 @@ impl ScanPolicy {
         }
         repositories.insert(directory.to_path_buf(), nested);
         Ok(nested)
+    }
+
+    fn is_local_ignore_file(&self, absolute_path: &Path) -> bool {
+        self.options.use_default_ignores()
+            && absolute_path.strip_prefix(&self.root).is_ok()
+            && absolute_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| IGNORE_NAMES.contains(&name))
     }
 
     fn load_explicit_rules(&self) -> Result<(), HostError> {
@@ -459,13 +469,7 @@ impl PathPolicy for ScanPolicy {
                 .iter()
                 .any(|file| file.file_name() == absolute_path.file_name())
                 && controls.contains(&control_alias(absolute_path)));
-        let scoped = absolute_path.strip_prefix(&self.root).ok();
-        let local = self.options.use_default_ignores()
-            && scoped.is_some()
-            && absolute_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| IGNORE_NAMES.contains(&name));
+        let local = self.is_local_ignore_file(absolute_path);
         if !explicit && !local {
             return Ok(None);
         }
@@ -490,6 +494,10 @@ impl PathPolicy for ScanPolicy {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn is_implicit_control_file(&self, absolute_path: &Path) -> bool {
+        self.is_local_ignore_file(absolute_path)
     }
 
     fn invalidate(&self) -> Result<(), HostError> {
