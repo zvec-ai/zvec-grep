@@ -1576,11 +1576,13 @@ fn fused_exact_symbol_lookup_checks_non_test_matches_per_query() {
                 id: "fts0".into(),
                 mode: ContextRouteMode::Fts,
                 query: "RouterTest".into(),
+                original_group_id: None,
             },
             ResolvedSearchRoute {
                 id: "fts1".into(),
                 mode: ContextRouteMode::Fts,
                 query: "Diagnostics".into(),
+                original_group_id: None,
             },
         ],
         &QueryFilter::default(),
