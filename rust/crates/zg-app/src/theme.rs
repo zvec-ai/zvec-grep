@@ -75,6 +75,20 @@ impl StatusTheme {
     pub fn muted(self, value: &str) -> String {
         self.paint(value, "2")
     }
+
+    #[must_use]
+    pub fn group_heading(self, title: &str) -> String {
+        let width = columns().saturating_sub(title.len() + 2).min(22);
+        let title = self.paint(title, "1;38;2;175;203;213");
+        if width == 0 {
+            return title;
+        }
+        let rule = if unicode_supported() { "─" } else { "-" };
+        format!(
+            "{title}  {}",
+            self.paint(&rule.repeat(width), "38;2;98;105;112")
+        )
+    }
 }
 
 #[must_use]
@@ -124,11 +138,28 @@ pub fn write_status_field(
     label: &str,
     values: &[String],
 ) -> io::Result<()> {
+    write_status_field_at(writer, theme, "  ", label, values)
+}
+
+/// Writes an indented status field, aligning continuation lines with its value.
+/// # Errors
+/// Returns the underlying writer error.
+pub fn write_status_field_at(
+    writer: &mut impl Write,
+    theme: StatusTheme,
+    indent: &str,
+    label: &str,
+    values: &[String],
+) -> io::Result<()> {
     for (index, value) in values.iter().enumerate() {
         if index == 0 {
-            writeln!(writer, "  {}{value}", theme.label(&format!("{label:<12}")))?;
+            writeln!(
+                writer,
+                "{indent}{}{value}",
+                theme.label(&format!("{label:<12}"))
+            )?;
         } else {
-            writeln!(writer, "              {value}")?;
+            writeln!(writer, "{indent}            {value}")?;
         }
     }
     Ok(())

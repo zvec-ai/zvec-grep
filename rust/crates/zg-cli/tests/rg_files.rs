@@ -99,8 +99,8 @@ fn size_limited_scans_exclude_storage_unless_files_are_named() -> Result<(), Box
     ];
     let directories = ["keep.txt", ".git", ".zvec-grep", "registered-storage"];
     let cases: &[(&[&str], &[&str])] = &[
-        (&[], &["keep.txt"]),
-        (&directories, &["keep.txt"]),
+        (&[], &[".git/private.txt", "keep.txt"]),
+        (&directories, &[".git/private.txt", "keep.txt"]),
         (&explicit, &explicit),
     ];
     for &(inputs, expected) in cases {
@@ -145,27 +145,27 @@ fn recursive_search_prunes_aliases_of_internal_directories() -> Result<(), Box<d
 
     let root = TempDir::new()?;
     fs::write(root.path().join("public.txt"), "needle")?;
-    for (name, alias) in [(".git", "vcs"), (".zvec-grep", "index")] {
-        let dir = root.path().join(name);
-        fs::create_dir_all(dir.join("nested"))?;
-        fs::write(dir.join("private.txt"), "needle")?;
-        fs::write(dir.join("nested/doc"), "needle")?;
-        symlink(name, root.path().join(alias))?;
-        for threads in ["-j1", "-j4"] {
-            for (base, input) in [(root.path(), alias), (dir.as_path(), ".")] {
-                let output = list_files(base, &["-uu", threads, input]);
-                assert_eq!(output.status.code(), Some(1), "{input:?}: {output:?}");
-                assert!(output.stdout.is_empty() && output.stderr.is_empty());
-            }
-            let upper = name.to_ascii_uppercase();
-            if root.path().join(&upper).is_dir() {
-                let output = list_files(root.path(), &["-uu", threads, &upper]);
-                assert_eq!(output.status.code(), Some(1), "{upper}: {output:?}");
-            }
+    let name = ".zvec-grep";
+    let alias = "index";
+    let dir = root.path().join(name);
+    fs::create_dir_all(dir.join("nested"))?;
+    fs::write(dir.join("private.txt"), "needle")?;
+    fs::write(dir.join("nested/doc"), "needle")?;
+    symlink(name, root.path().join(alias))?;
+    for threads in ["-j1", "-j4"] {
+        for (base, input) in [(root.path(), alias), (dir.as_path(), ".")] {
+            let output = list_files(base, &["-uu", threads, input]);
+            assert_eq!(output.status.code(), Some(1), "{input:?}: {output:?}");
+            assert!(output.stdout.is_empty() && output.stderr.is_empty());
         }
-        let explicit = format!("{alias}/private.txt");
-        assert_files(&list_files(root.path(), &[&explicit]), &[&explicit]);
+        let upper = name.to_ascii_uppercase();
+        if root.path().join(&upper).is_dir() {
+            let output = list_files(root.path(), &["-uu", threads, &upper]);
+            assert_eq!(output.status.code(), Some(1), "{upper}: {output:?}");
+        }
     }
+    let explicit = format!("{alias}/private.txt");
+    assert_files(&list_files(root.path(), &[&explicit]), &[&explicit]);
     assert_files(&list_files(root.path(), &["-uuL"]), &["public.txt"]);
     Ok(())
 }

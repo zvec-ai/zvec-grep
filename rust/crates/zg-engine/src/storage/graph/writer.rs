@@ -151,6 +151,14 @@ impl SqliteGraphStorage {
             graph.nodes.iter().filter_map(|node| node.name.as_deref()),
         )?;
         super::invalidation::replace_csharp_dependencies(&tx, file_id, language, graph)?;
+        super::invalidation::replace_kotlin_dependencies(&tx, file_id, language, graph)?;
+        // Any graph write invalidates the previous sweep-completion marker
+        // atomically so a pass that aborts before sweeping still reconciles on
+        // the next open.
+        tx.execute(
+            "DELETE FROM zg_resolver_state WHERE key = ?1",
+            [super::invalidation::SWEEP_COMPLETE_KEY],
+        )?;
         tx.commit()?;
         Ok(())
     }

@@ -1,8 +1,16 @@
 //! Shared source freshness checks for indexed and extracted searches.
-use crate::{api::context::result::ContextItemStatus, domain::FileRecord, utils::sha256_hex};
+use crate::{
+    api::context::result::ContextItemStatus,
+    domain::{ContentKind, FileRecord},
+    utils::sha256_hex,
+};
 use std::{fs, path::Path};
 
-pub(super) fn file_freshness_status(workspace_root: &Path, file: &FileRecord) -> ContextItemStatus {
+pub(super) fn file_freshness_status(
+    workspace_root: &Path,
+    file: &FileRecord,
+    kind: ContentKind,
+) -> ContextItemStatus {
     let absolute_path = workspace_root.join(file.relative_path());
     let metadata = match fs::metadata(&absolute_path) {
         Ok(metadata) => metadata,
@@ -32,7 +40,9 @@ pub(super) fn file_freshness_status(workspace_root: &Path, file: &FileRecord) ->
     {
         return ContextItemStatus::Fresh;
     }
-    if let Some(expected) = &file.snapshot().content_hash
+    // Image hits use metadata alone, even if the source was replaced after indexing.
+    if kind != ContentKind::Image
+        && let Some(expected) = &file.snapshot().content_hash
         && let Ok(bytes) = fs::read(&absolute_path)
     {
         return if sha256_hex(&bytes) == *expected {

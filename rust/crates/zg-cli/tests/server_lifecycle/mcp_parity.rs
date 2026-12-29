@@ -3,6 +3,9 @@ use super::*;
 #[path = "embedding_policy.rs"]
 mod embedding_policy;
 
+#[path = "image_retrieval.rs"]
+mod image_retrieval;
+
 #[path = "fts_languages.rs"]
 mod fts_languages;
 
@@ -104,7 +107,8 @@ fn claude_receives_compact_instructions_on_http_and_stdio() -> Result<(), Box<dy
         assert_eq!(stdio_init["result"]["protocolVersion"], "2025-11-25");
         if name == "claude-code" {
             assert!(instructions.encode_utf16().count() <= 2_048);
-            assert!(instructions.contains("Use zvec_grep_rg for exact-only lookups"));
+            assert!(instructions.contains("Use zvec_grep_find_definition"));
+            assert!(instructions.contains("Use zvec_grep_rg for other exact-only lookups"));
             assert!(instructions.contains("Require explicit user authorization"));
             claude_instructions = Some(instructions.to_owned());
         } else {
@@ -167,7 +171,7 @@ fn modern_http_discovery_tools_errors_and_remote_continuation() -> Result<(), Bo
             "# Sample\nconsent fixture\n",
         )?;
         let (mut guard, _) = start_server(&binary, &home, toolset, None, |command| {
-            command.env("ZVEC_GREP_API_KEY", "test-key");
+            command.envs(qwen_env(&home, &embedding));
         })?;
         let port = guard.listen.parse::<SocketAddr>()?.port();
         for method in ["server/discover", "tools/list"] {
@@ -186,7 +190,7 @@ fn modern_http_discovery_tools_errors_and_remote_continuation() -> Result<(), Bo
                         .as_array()
                         .expect("valid test fixture")
                         .len(),
-                    if toolset == "agent" { 3 } else { 8 }
+                    if toolset == "agent" { 4 } else { 9 }
                 );
                 let search = result["result"]["tools"]
                     .as_array()
@@ -249,6 +253,52 @@ fn modern_http_discovery_tools_errors_and_remote_continuation() -> Result<(), Bo
         }
         assert_command_success(&guard.stop()?);
     }
+    Ok(())
+}
+
+#[test]
+fn modern_http_definition_previews_match_direct() -> Result<(), Box<dyn Error>> {
+    let _permit = server_test_permit();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_zg"));
+    let home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let body = "    work();\n".repeat(25);
+    std::fs::write(
+        workspace.path().join("lib.rs"),
+        format!("fn run() {{\n{body}}}\n"),
+    )?;
+    let (mut guard, _) = start_server(&binary, &home, "agent", None, |_| {})?;
+    let port = guard.listen.parse::<SocketAddr>()?.port();
+    for preview in ["none", "short", "full"] {
+        let direct = Command::new(&binary)
+            .current_dir(workspace.path())
+            .env("ZVEC_GREP_HOME", home.path())
+            .args([
+                "--find-definition",
+                "run",
+                "--mode",
+                "direct",
+                "--preview",
+                preview,
+            ])
+            .output()?;
+        assert_command_success(&direct);
+        let reply = rpc(&modern_post(
+            port,
+            "tools/call",
+            json!({
+                "name": "zvec_grep_find_definition",
+                "arguments": {"root":workspace.path(), "symbol":"run", "preview":preview}
+            }),
+            "",
+        )?);
+        let text = String::from_utf8(direct.stdout)?;
+        assert_eq!(reply["result"]["content"][0]["text"], text, "{reply}");
+        assert_eq!(text.contains("work();"), preview != "none");
+        assert_eq!(text.contains("lines 25-27 omitted"), preview == "short");
+        assert_eq!(text.contains("27 | }"), preview == "full");
+    }
+    assert_command_success(&guard.stop()?);
     Ok(())
 }
 

@@ -37,6 +37,10 @@ export const PDF_SCORING = Object.freeze({
     readFileSync(new URL("../metrics/files.mjs", import.meta.url)),
   ),
 });
+// The optional strict path mode changed files.mjs without changing its PDF
+// defaults. Preserve the exact source identity when replaying earlier runs.
+const LEGACY_PDF_FILE_SCORER =
+  "055ad3204d69605fd5ae4437261b1e24f826ca2c3affc50059c3cfeb6e1987c4";
 const trustedBytes = (name) =>
   readFileSync(new URL(`../pdf/hr/${name}`, import.meta.url));
 const lockBytes = trustedBytes("source.lock.json");
@@ -162,6 +166,79 @@ function sameScore(actual, expected, label) {
     `PDF ${label} differs from saved ranks`,
   );
 }
+
+// Independent of the frozen queries, qrels and official score. These two
+// judgments do not establish the measure requested in the question.
+const PDF_REVIEW = Object.freeze({
+  201: "Joint Employment Report 2025, PDF p. 24 gives growth in total hours (0.9%) and the part-time employment share (17.1%). Neither measures growth in part-time hours.",
+  206: "Annual Report on Intra-EU Labour Mobility, PDF pp. 146–147, Table 23 reports HU counts in thousands. The question asks for a mobility rate. Page 53 concerns labour participation.",
+});
+const excludedIds = Object.keys(PDF_REVIEW);
+
+/** Derive only from complete, validated rows. Never resample a partial run. */
+export function pdfReviewDiagnostic(report, mode) {
+  if (report.status !== "success") return null;
+  const rows = report.rows.filter((row) => row.mode === mode);
+  const scores = new Map(
+    rows.map((row) => [row.task_id, row.calls[0].metrics.page_recall_at_10]),
+  );
+  const { queries } = getPdfProfile(report.profile);
+  assert.ok(
+    rows.length === queries.length && queries.every(({ id }) => scores.has(id)),
+    "Incomplete PDF review population",
+  );
+  const kept = queries.filter(({ id }) => !Object.hasOwn(PDF_REVIEW, id));
+  return {
+    version: 1,
+    queries: kept.length,
+    excluded: Object.fromEntries(excludedIds.map((id) => [id, scores.get(id)])),
+    page_recall_at_10: mean(kept.map(({ id }) => scores.get(id))),
+  };
+}
+
+/** Reconcile the PR diagnostic with the official mean and each excluded score. */
+export function validatePdfReview(review, profile, official) {
+  const { gold, queries } = getPdfProfile(profile);
+  const count = queries.length - excludedIds.length;
+  assert.equal(review?.version, 1, "Unknown PDF review version");
+  assert.equal(review.queries, count, "Incorrect PDF review denominator");
+  assert.deepEqual(Object.keys(review.excluded), excludedIds);
+  let total = official * queries.length;
+  for (const id of excludedIds) {
+    const score = review.excluded[id];
+    assert.ok(
+      finiteScore(score) && Number.isInteger(score * gold.get(id).length),
+      "Invalid excluded PDF score",
+    );
+    total -= score;
+  }
+  sameScore(review.page_recall_at_10, total / count, "review mean");
+  return {
+    version: 1,
+    queries: count,
+    excluded: { ...review.excluded },
+    page_recall_at_10: review.page_recall_at_10,
+  };
+}
+
+export function markdownPdfReview(total, rows) {
+  return [
+    "",
+    "**Page Recall@10 review v1 (diagnostic only)**",
+    "",
+    `| Mode | Official (${total} queries) | Excluding queries ${excludedIds.join(" and ")} (${total - excludedIds.length} queries) |`,
+    "| --- | ---: | ---: |",
+    ...rows.map(
+      ({ mode, official, reviewed }) =>
+        `| ${mode} | ${official} | ${reviewed} |`,
+    ),
+    "",
+    ...Object.entries(PDF_REVIEW).map(
+      ([id, reason]) => `- Query ${id} · ${reason}`,
+    ),
+  ];
+}
+
 function checkEvidence(evidence) {
   assert.ok(
     typeof evidence?.path === "string" &&
@@ -231,7 +308,9 @@ export function validatePdfIdentity(value) {
   checksum(value.scoring.file_scorer_sha256, "file scorer");
   assert.deepEqual(
     value.scoring,
-    PDF_SCORING,
+    value.scoring.file_scorer_sha256 === LEGACY_PDF_FILE_SCORER
+      ? { ...PDF_SCORING, file_scorer_sha256: LEGACY_PDF_FILE_SCORER }
+      : PDF_SCORING,
     "PDF scorer source differs from this harness",
   );
   assert.ok(
@@ -591,6 +670,19 @@ export function markdownPdfReport(report) {
     "",
     "PDF CLI detail is distinct from the other suites' MCP full presentation. Latency includes CLI/process startup and excludes indexing. Internal retrieval stages are unavailable; the shared trace shows the observed native-to-page projection. Raw responses, commands and hashes are in the PDF evidence artifact.",
   );
+  if (report.status === "success")
+    lines.push(
+      ...markdownPdfReview(
+        corpus.queries,
+        report.summary.map(({ mode, metrics }) => ({
+          mode,
+          official: percent(metrics.page_recall_at_10),
+          reviewed: percent(
+            pdfReviewDiagnostic(report, mode).page_recall_at_10,
+          ),
+        })),
+      ),
+    );
   for (const failure of report.failures ?? [])
     lines.push(
       `- ${cell(typeof failure === "string" ? failure : JSON.stringify(failure))}`,

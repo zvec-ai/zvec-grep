@@ -25,6 +25,8 @@ zg-engine = { path = "../zg-engine" }
 
 [dev-dependencies]
 jsonschema.workspace = true
+# Consent tests reorder JSON keys to exercise request binding.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile.workspace = true
 zg-testkit = { path = "../zg-testkit" }
 rmcp = { workspace = true, features = ["client", "transport-io"] }

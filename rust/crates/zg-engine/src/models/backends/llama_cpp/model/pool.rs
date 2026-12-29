@@ -393,7 +393,7 @@ impl LlamaContextPool {
     }
 }
 
-async fn cancelled(signal: Option<&CancellationToken>) {
+pub(super) async fn cancelled(signal: Option<&CancellationToken>) {
     match signal {
         Some(signal) => signal.cancelled().await,
         None => std::future::pending().await,

@@ -36,11 +36,9 @@ Usage queries disable definition bonuses. Queries asking for implementations
 do not boost the interface/trait declaration itself. Static name/definition/path/lexical
 bonuses are capped at 1.35 in the normalized RRF scale.
 
-Path roles use workspace-relative components and explicit filename patterns
-(including Java/C#/Solidity test conventions such as `*Test`, `*Tests`, `Test*`,
-`*.t.sol`, `testcases/`, and `*.tests/`). Test files carry a 0.55 prior unless
-test intent (including integration tests) or narrowly targeted include globs waive it.
-A common dependency penalty is neutralized when all code candidates
+Path roles use workspace-relative components and explicit filename patterns.
+Test/example/dependency intent and narrowly targeted include globs can waive a
+role penalty. A common dependency penalty is neutralized when all code candidates
 are dependency code. Neither `dist/` nor `.d.ts` alone implies generated code.
 
 Code selection is greedy. The default same-file divisor starts at 1, increases

@@ -53,8 +53,15 @@ file-name lookup and its literal-source fallback without creating an index.
 
 Indexing coordinates the native scanner, source extraction, model runtimes,
 and zvec storage. Scan rules belong to the persisted workspace; query filters
-narrow retrieval without rewriting those rules. Text and code share one
-embedding model per workspace; images are currently skipped.
+narrow retrieval without rewriting those rules. Text and code share the `text`
+collection, BM25 statistics and embedding model.
+The [image indexing policy](crates/zg-engine/README.md#embedding-models) and
+model capabilities determine whether to create a vector-only `image` collection. Standalone
+images use the path in the file record. Their entities store the detected
+format and byte count. The engine uses the encoded bytes for identity and
+embedding, then discards them. When both collections use one model, the engine
+embeds the query once and merges the two vector rankings before fusion.
+Different models produce independent result groups.
 
 The workspace layer owns manifests, portable paths, credentials, locks,
 and recoverable index publication under `.zvec-grep/`. See the

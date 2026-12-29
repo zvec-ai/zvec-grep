@@ -194,3 +194,159 @@ async fn check_context_limits(loaded: &LoadedLlamaModel, config: LlamaCppConfig)
     assert_eq!(prepared.truncated, [0]);
     assert!(prepared.inputs[0].tokens.len() <= 8_192);
 }
+
+fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> crate::domain::ImageContent {
+    let image = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .expect("encode PNG");
+    crate::domain::ImageContent::new(bytes.into_inner(), crate::domain::FileFormat::Png)
+        .expect("valid image")
+}
+
+#[test]
+fn vision_applies_exif_orientation_to_local_pixels() {
+    use crate::domain::{FileFormat, ImageContent};
+    use image::{
+        ImageEncoder,
+        codecs::{jpeg::JpegEncoder, webp::WebPEncoder},
+    };
+
+    fn encode(mut encoder: impl ImageEncoder, exif: &[u8]) {
+        encoder.set_exif_metadata(exif.to_vec()).expect("EXIF");
+        encoder
+            .write_image(&[100; 32 * 20 * 3], 32, 20, image::ExtendedColorType::Rgb8)
+            .expect("photo");
+    }
+
+    // Little-endian TIFF with a single Orientation tag (6 = rotate 90° clockwise).
+    let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    for format in [FileFormat::Jpeg, FileFormat::Webp] {
+        let mut bytes = Vec::new();
+        if format == FileFormat::Jpeg {
+            encode(JpegEncoder::new(&mut bytes), exif);
+        } else {
+            encode(WebPEncoder::new_lossless(&mut bytes), exif);
+        }
+        let input = ImageContent::new(bytes, format).expect("image");
+        assert_eq!(
+            vision::prepare_rgb(&input)
+                .expect("oriented RGB")
+                .dimensions(),
+            (20, 32)
+        );
+    }
+}
+
+#[test]
+fn vision_decodes_rgb_without_modifying_originals_and_bounds_extreme_shapes() {
+    for (source, expected) in [
+        ((16, 12), (16, 12)),
+        ((16_384, 1), (16_384, 64)),
+        ((1, 16_384), (64, 16_384)),
+    ] {
+        let image = solid_png(source.0, source.1, [11, 22, 33]);
+        let rgb = vision::prepare_rgb(&image).expect("decode");
+        assert_eq!(rgb.dimensions(), expected);
+        assert_eq!(rgb.get_pixel(0, 0).0, [11, 22, 33]);
+        assert_eq!(
+            image::load_from_memory(image.data())
+                .expect("original")
+                .width(),
+            source.0
+        );
+    }
+    let corrupt = crate::domain::ImageContent::new(vec![1], crate::domain::FileFormat::Png)
+        .expect("non-empty");
+    let error = vision::prepare_rgb(&corrupt).expect_err("invalid PNG");
+    assert_eq!(error.code(), crate::EngineError::INVALID_ARGUMENT);
+    assert!(!error.should_fail_fast());
+}
+
+#[tokio::test]
+async fn cancelled_image_batch_never_acquires_either_weight() {
+    let cache = tempfile::tempdir().expect("cache");
+    let model = LlamaCppEmbeddingModel::new(
+        entry(REFERENCE),
+        Some(cache.path().to_owned()),
+        Some(Device::Cpu),
+        ModelComputeRuntime::for_test(1),
+        test_resources(1),
+    );
+    let signal = CancellationToken::new();
+    signal.cancel();
+    let error = model
+        .embed(
+            &[vec![Content::Image(solid_png(32, 32, [255, 0, 0]))]],
+            EmbeddingOptions {
+                signal: Some(signal),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("cancelled");
+    assert_eq!(error.code(), crate::EngineError::CANCELLED);
+    assert!(model.state.lock().await.is_none());
+    assert_eq!(std::fs::read_dir(cache.path()).expect("cache").count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires ZVEC_GREP_TEST_MODEL_CACHE with both pinned EmbeddingGemma 2 Q8_0 GGUF files"]
+async fn cached_embeddinggemma2_shares_text_weights_and_retrieves_images() {
+    let cache = PathBuf::from(env::var_os("ZVEC_GREP_TEST_MODEL_CACHE").expect("model cache"));
+    let config = entry(REFERENCE);
+    assert!(cache.join(config.cache_file).is_file());
+    assert!(
+        cache
+            .join(config.projector.expect("projector").cache_file)
+            .is_file()
+    );
+    let model = LlamaCppEmbeddingModel::new(
+        config,
+        Some(cache),
+        Some(Device::Cpu),
+        ModelComputeRuntime::shared(),
+        test_resources(1),
+    );
+    let loaded = model
+        .ensure_loaded(None, None, None)
+        .await
+        .expect("text model");
+    let text = vec![Content::Text("a solid red square".into())];
+    let query = EmbeddingOptions {
+        purpose: EmbeddingPurpose::Query,
+        ..Default::default()
+    };
+    let reference = model
+        .embed(std::slice::from_ref(&text), query.clone())
+        .await
+        .expect("text query");
+    assert!(loaded.vision.lock().await.is_none());
+    let red = vec![Content::Image(solid_png(224, 224, [255, 0, 0]))];
+    let blue = vec![Content::Image(solid_png(224, 224, [0, 0, 255]))];
+    let batch = model
+        .embed(&[blue, text, red.clone()], query)
+        .await
+        .expect("mixed inputs");
+    assert!(loaded.vision.lock().await.is_some());
+    assert!(batch.truncated.is_empty());
+    assert_embedding_close(&batch.vectors[1], &reference.vectors[0]);
+    let dot = |idx: usize| {
+        batch.vectors[1]
+            .iter()
+            .zip(&batch.vectors[idx])
+            .map(|(x, y)| x * y)
+            .sum::<f32>()
+    };
+    assert!(dot(2) > dot(0), "red query should prefer red over blue");
+    let again = model
+        .embed(&[red], EmbeddingOptions::default())
+        .await
+        .expect("reused vision");
+    assert_embedding_close(&batch.vectors[2], &again.vectors[0]);
+    assert!(Arc::ptr_eq(
+        &loaded,
+        model.state.lock().await.as_ref().expect("model")
+    ));
+}

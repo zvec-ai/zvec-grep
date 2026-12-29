@@ -201,8 +201,8 @@ class InstallZvecGrepTests(unittest.IsolatedAsyncioTestCase):
     def test_remote_index_uses_workspace_authorization(self) -> None:
         self.assertEqual(
             ZvecGrepMixin._authorization_command("qwen/text-embedding-v4"),
-            "zg --auth grant --capability embedding --scope workspace "
-            "--embedding qwen/text-embedding-v4",
+            "ZVEC_GREP_EMBEDDING=qwen/text-embedding-v4 "
+            "zg --auth grant --capability embedding --scope workspace",
         )
         index_command = ZvecGrepMixin._index_command("qwen/text-embedding-v4")
         self.assertEqual(

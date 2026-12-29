@@ -7,6 +7,7 @@ pub(super) mod pdf;
 mod plain_text;
 
 pub(super) use image::extract as extract_image;
+pub(crate) use markdown::MAX_SECTION_ENTITY_CHARS;
 pub(crate) use pdf::extract as extract_pdf;
 
 use super::{ChunkOptions, ExtractedEntity, ExtractionOutput, TextSource, types::validate_formats};

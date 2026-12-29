@@ -26,10 +26,11 @@ On Unix the build invokes `python3`; on Windows it invokes `python` and
 another name.
 
 The first build needs network access to download the pinned Rust toolchain,
-Cargo dependencies and native SDK/runtime archives. Matching builds use prebuilt
-llama.cpp and zvec SDKs. Rust dependencies still compile C/C++ code, so the
-compiler and linker above are required. A GPU and CUDA Toolkit are not needed
-for this default build.
+Cargo dependencies, native runtime archives and pinned llama.cpp sources.
+Matching builds use prebuilt llama.cpp and zvec SDKs. The build compiles the
+matching mtmd library for image embeddings with the C++ compiler above and
+links it into the CLI. The default build requires neither a GPU nor a CUDA
+Toolkit.
 
 ## 2. Enter the Rust workspace
 
@@ -163,6 +164,12 @@ Leave them unset for your first build.
 | zvec | The locked `zvec-rust` and `zvec-rust-build` dependencies acquire and stage the storage library. | Use the dependency's build diagnostics when SDK acquisition or source fallback fails. |
 | ONNX Runtime | The engine build script downloads, verifies and stages the pinned runtime, including for engine tests. | See the ONNX controls below. |
 | PDFium | LiteParse's bindings download the matching patched SDK; `zg-pdfium` stages its shared library and notices for parsing and rendering. | For offline builds, cache the SDK or set `PDFIUM_LIB_PATH` and `PDFIUM_INCLUDE_PATH` to its `lib/` and `include/` directories. Use LiteParse's matching SDK, not a stock PDFium build. |
+
+For mtmd, SDK builds cache the verified source archive in
+`$CARGO_HOME/llama-cpp-sources` or `LLAMA_CPP_SOURCE_CACHE`. An offline build
+can also use `LLAMA_CPP_SOURCE_ARCHIVE` for the pinned tarball or
+`LLAMA_CPP_SOURCE_DIR` for a trusted matching source tree. Source builds
+reuse the tree verified by `llama-cpp-sys-2`.
 
 Custom native source configurations require additional tools, including CMake,
 Ninja and libclang, plus the relevant backend SDK. They are not needed for the

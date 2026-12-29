@@ -2,6 +2,7 @@ mod support;
 
 use std::{
     collections::BTreeSet,
+    fmt::Write,
     fs,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
@@ -22,7 +23,11 @@ use zg_engine::{
             options::{ContextRoute, ContextRouteMode, QueryFilter, RefreshPolicy, SymbolType},
             result::{ContextItem, ContextItemStatus, EntityMetadata},
         },
-        index::{FtsConfigUpdate, IndexOptions, options::WorkspaceChange},
+        definitions::{DefinitionOptions, DefinitionPreview, DefinitionSource},
+        index::{
+            FtsConfigUpdate, IndexOptions,
+            options::{ImageIndexing, WorkspaceChange},
+        },
         info::InfoOptions,
         relationships::RelationshipOptions,
     },
@@ -282,6 +287,438 @@ async fn unowned_callback_content_survives_reopen_for_fts_and_vector_search() ->
             }
             engine.close();
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn find_definition_ranks_bodies_and_types_before_truncating() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    fs::write(root.join("a.h"), "int compute(int x);\n")?;
+    fs::write(root.join("z.c"), "int compute(int x) { return x; }\n")?;
+    let mut source = String::from(
+        "impl<T> From<Vec<T>> for Client { fn from(_: Vec<T>) -> Self { Client } }\npub struct Client;\n",
+    );
+    source.push_str(&"impl Client {}\n".repeat(20));
+    fs::write(root.join("client.rs"), source)?;
+    let engine = ZvecGrep::new();
+    let request = |symbol: &str| DefinitionOptions {
+        root: Some(root.into()),
+        symbol: symbol.into(),
+        limit: Some(1),
+        ..DefinitionOptions::default()
+    };
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
+            configure_remote_model(root, server.address)?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
+        }
+        let function = engine.find_definition(request("compute")).await?;
+        assert!(function.truncated);
+        assert_eq!(function.matches[0].symbol.file_path, Path::new("z.c"));
+        let both = engine
+            .find_definition(DefinitionOptions {
+                limit: Some(2),
+                ..request("compute")
+            })
+            .await?;
+        assert!(!both.truncated);
+        assert!(!both.matches[0].declaration);
+        assert!(both.matches[1].declaration);
+        assert_eq!(both.indexed, graph.is_some());
+        assert_eq!(
+            both.matches[0].source,
+            Some(DefinitionSource::Complete(
+                "int compute(int x) { return x; }".into()
+            ))
+        );
+        assert_eq!(both.matches[1].source, None);
+        let prototype = engine
+            .find_definition(DefinitionOptions {
+                globs: vec!["*.h".into()],
+                ..request("compute")
+            })
+            .await?;
+        assert!(!prototype.truncated);
+        assert!(prototype.matches[0].declaration);
+        let full = engine
+            .find_definition(DefinitionOptions {
+                preview: DefinitionPreview::Full,
+                limit: Some(2),
+                ..request("compute")
+            })
+            .await?;
+        assert_eq!(
+            full.matches[1].source,
+            Some(DefinitionSource::Complete("int compute(int x);".into()))
+        );
+        let client = engine
+            .find_definition(DefinitionOptions {
+                limit: None,
+                ..request("Client")
+            })
+            .await?;
+        assert!(client.truncated);
+        let lines: Vec<_> = client.matches.iter().map(|m| m.symbol.start_line).collect();
+        assert_eq!(lines, [2, 1, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert!(client.matches[..2].iter().all(|item| item.source.is_some()));
+        assert!(client.matches[2..].iter().all(|item| item.source.is_none()));
+    }
+    fs::write(root.join("z.c"), "int compute(int x) { return 0; }\n")?;
+    let snapshot = engine.find_definition(request("compute")).await?;
+    assert_eq!(
+        snapshot.matches[0].source,
+        Some(DefinitionSource::Complete(
+            "int compute(int x) { return x; }".into()
+        ))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn find_definition_keeps_ruby_scopes_with_and_without_an_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    fs::write(
+        root.join("jobs.rb"),
+        r"module Jobs
+  class Queue::Worker
+    def self.run; end
+  end
+  module ::Root::Tools
+    def build; end
+  end
+end
+class << A
+  def enqueue(job); end
+end
+class << B
+  def enqueue(job); end
+end
+def A.flush; end
+def B.flush; end
+",
+    )?;
+    let engine = ZvecGrep::new();
+    let server = EmbeddingServer::start()?;
+    for indexed in [false, true] {
+        if indexed {
+            configure_remote_model(root, server.address)?;
+            engine.index(index_options(root)).await?;
+        }
+        for (query, name, line) in [
+            ("Worker", "Jobs::Queue::Worker", 2),
+            ("Jobs::Queue::Worker", "Jobs::Queue::Worker", 2),
+            ("Jobs::Queue::Worker::run", "Jobs::Queue::Worker::run", 3),
+            ("Tools", "Root::Tools", 5),
+            ("Root::Tools::build", "Root::Tools::build", 6),
+            ("A::enqueue", "A::enqueue", 10),
+            ("B::enqueue", "B::enqueue", 13),
+            ("A::flush", "A::flush", 15),
+            ("B::flush", "B::flush", 16),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: query.into(),
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            assert_eq!(result.matches.len(), 1, "{query}, indexed={indexed}");
+            let symbol = &result.matches[0].symbol;
+            assert_eq!(symbol.name, name);
+            assert_eq!(symbol.start_line, line);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn find_definition_keeps_cpp_scopes_with_and_without_an_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let mut header = String::from(
+        "namespace DB {\nclass ColumnConst final {\npublic:\n    int getDataAt(int) const { return 1; }\n",
+    );
+    // A series of alternative signatures with shared bodies makes the C++
+    // grammar lose the enclosing class, including methods before the first #if.
+    for suffix in ["A", "B", "C"] {
+        writeln!(
+            header,
+            "#if !defined(DEBUG)\n    void insert{suffix}(int)\n#else\n    void doInsert{suffix}(int)\n#endif\n    {{ }}"
+        )?;
+    }
+    header.push_str("};\nint other() { return 1; }\n}\n");
+    header.push_str("void A::run() {}\nnamespace DB { void A::run() {} }\n");
+    fs::write(root.join("column.h"), header)?;
+    let engine = ZvecGrep::new();
+    let server = EmbeddingServer::start()?;
+    for indexed in [false, true] {
+        if indexed {
+            configure_remote_model(root, server.address)?;
+            engine.index(index_options(root)).await?;
+        }
+        for (query, name, line) in [
+            ("ColumnConst::getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("ColumnConst.getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("DB.ColumnConst.getDataAt", "DB::ColumnConst::getDataAt", 4),
+            ("::ColumnConst.getDataAt", "", 0),
+            ("wrong.ColumnConst.getDataAt", "", 0),
+            ("A.run", "A::run", 26),
+            (
+                "DB::ColumnConst::getDataAt",
+                "DB::ColumnConst::getDataAt",
+                4,
+            ),
+            ("ColumnConst::insertA", "DB::ColumnConst::insertA", 6),
+            ("ColumnConst::doInsertA", "DB::ColumnConst::doInsertA", 8),
+            ("DB::other", "DB::other", 24),
+            ("A::run", "A::run", 26),
+            ("DB::A::run", "DB::A::run", 27),
+            ("Const::getDataAt", "", 0),
+            ("::ColumnConst::getDataAt", "", 0),
+            ("wrong::ColumnConst::getDataAt", "", 0),
+            ("ColumnConst::other", "", 0),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: query.into(),
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            assert_eq!(
+                result.matches.len(),
+                usize::from(line != 0),
+                "{query}, indexed={indexed}"
+            );
+            if let Some(hit) = result.matches.first() {
+                assert_eq!(hit.symbol.name, name);
+                assert_eq!(hit.symbol.start_line, line);
+                if matches!(query, "ColumnConst::insertA" | "ColumnConst::doInsertA") {
+                    assert_eq!(hit.symbol.end_line, 10, "{query}, indexed={indexed}");
+                    assert!(!hit.declaration, "{query}, indexed={indexed}");
+                }
+                assert!(!hit.signature.as_deref().unwrap_or_default().contains('#'));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_rust_module_fixture(root: &Path) -> std::io::Result<()> {
+    let src = root.join("crates/demo/src");
+    for dir in ["api/store", "inline", "moved", "inner", "elsewhere"] {
+        fs::create_dir_all(src.join(dir))?;
+    }
+    fs::write(
+        src.join("lib.rs"),
+        r#"
+#[cfg_attr(docsrs, doc(cfg(feature = "parsing")))]
+pub mod api;
+#[path = "actual.rs"]
+// A comment does not detach the attribute.
+pub mod redirected;
+#[ /* ownership */ path = "actual.rs"]
+mod commented;
+#[r#path = "actual.rs"]
+mod raw;
+#[cfg_attr(all(), r#path = "actual.rs")]
+mod raw_conditional;
+#[cfg_attr(test, cfg_attr(unix, path = "other.rs"))]
+mod conditional;
+#[path = "elsewhere"]
+mod moved { mod leaf; }
+mod inner {
+    #![allow(dead_code)]
+    // The path applies to the parent, not just its first item.
+    #![path = "elsewhere"]
+    fn unrelated() {}
+    mod leaf;
+}
+mod inline { #![allow(dead_code)] mod leaf; }
+mod orphan {}
+pub fn open() {}
+"#,
+    )?;
+    for file in [
+        "actual.rs",
+        "redirected.rs",
+        "commented.rs",
+        "raw.rs",
+        "raw_conditional.rs",
+        "conditional.rs",
+        "moved/leaf.rs",
+        "inner/leaf.rs",
+        "elsewhere/leaf.rs",
+        "other.rs",
+        "inline/leaf.rs",
+        "orphan.rs",
+        "missing.rs",
+    ] {
+        fs::write(src.join(file), "pub fn build() {}")?;
+    }
+    fs::write(src.join("api.rs"), "pub fn build() {}\nmod store;\n")?;
+    fs::write(
+        src.join("api/store/mod.rs"),
+        "pub struct Client;\nimpl Client { pub fn build() {} }\n",
+    )
+}
+
+#[tokio::test]
+async fn find_definition_resolves_declared_rust_modules_with_and_without_an_index() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    write_rust_module_fixture(root)?;
+    let engine = ZvecGrep::new();
+    let server = EmbeddingServer::start()?;
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
+            configure_remote_model(root, server.address)?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
+        }
+        for (symbol, expected) in [
+            ("api::build", Some("api.rs")),
+            ("crate::api::build", Some("api.rs")),
+            ("crate::open", Some("lib.rs")),
+            ("crate::api::store::Client::build", Some("api/store/mod.rs")),
+            ("inline.leaf.build", Some("inline/leaf.rs")),
+            ("redirected", Some("lib.rs")),
+            ("crate::redirected::build", None),
+            ("crate::commented::build", None),
+            ("crate::raw::build", None),
+            ("crate::raw_conditional::build", None),
+            ("crate::inner::leaf::build", None),
+            ("conditional::build", None),
+            ("moved::leaf::build", None),
+            ("orphan::build", None),
+            ("missing::build", None),
+            ("wrong::api::build", None),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: symbol.into(),
+                    globs: if symbol == "api::build" {
+                        vec!["**/api.rs".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            let paths: Vec<_> = result
+                .matches
+                .into_iter()
+                .map(|m| m.symbol.file_path)
+                .collect();
+            let wanted: Vec<_> = expected
+                .map(|file| Path::new("crates/demo/src").join(file))
+                .into_iter()
+                .collect();
+            assert_eq!(paths, wanted, "{symbol}, graph={graph:?}");
+            assert!(!result.scan_incomplete);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn find_definition_disambiguates_java_packages() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    for package in ["alpha", "beta"] {
+        fs::create_dir(root.join(package))?;
+        fs::write(
+            root.join(package).join("Handler.java"),
+            format!(
+                "package org.example.{package};\npublic class Handler {{\n    public void parse() {{}}\n}}\n"
+            ),
+        )?;
+    }
+    let engine = ZvecGrep::new();
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
+            configure_remote_model(root, server.address)?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
+        }
+        for (symbol, expected) in [
+            ("org.example.alpha.Handler", &["alpha/Handler.java"][..]),
+            ("org.example.alpha.Handler.parse", &["alpha/Handler.java"]),
+            ("org::example::beta::Handler::parse", &["beta/Handler.java"]),
+            ("org.example.beta.Handler::parse", &["beta/Handler.java"]),
+            ("org.example.unknown.Handler.parse", &[]),
+            ("org.example.alpha.parse", &[]),
+            (
+                "Handler.parse",
+                &["alpha/Handler.java", "beta/Handler.java"],
+            ),
+            ("::Handler", &["alpha/Handler.java", "beta/Handler.java"]),
+            ("::parse", &[]),
+        ] {
+            let result = engine
+                .find_definition(DefinitionOptions {
+                    root: Some(root.into()),
+                    symbol: symbol.into(),
+                    ..DefinitionOptions::default()
+                })
+                .await?;
+            let paths: Vec<_> = result
+                .matches
+                .iter()
+                .map(|m| m.symbol.file_path.as_path())
+                .collect();
+            assert_eq!(
+                paths,
+                expected.iter().map(Path::new).collect::<Vec<_>>(),
+                "{symbol}"
+            );
+        }
+    }
+    // Relationship roots use lexical scope only, even in the same graph-enabled index.
+    for (symbol, expected) in [("Handler.parse", 2), ("org.example.alpha.Handler.parse", 0)] {
+        let request = RelationshipOptions {
+            root: Some(root.into()),
+            symbol: symbol.into(),
+            ..RelationshipOptions::default()
+        };
+        assert_eq!(
+            engine.callers(request.clone()).await?.matches.len(),
+            expected,
+            "{symbol}"
+        );
+        assert_eq!(
+            engine.callees(request).await?.matches.len(),
+            expected,
+            "{symbol}"
+        );
     }
     Ok(())
 }
@@ -665,15 +1102,12 @@ async fn text_and_code_share_one_model_and_support_incremental_search() -> TestR
     assert_eq!(kinds, BTreeSet::from(["code".into(), "text".into()]));
     let schema_before = fs::read(info.index_path.join("schema.json"))?;
     let schema: Value = serde_json::from_slice(&schema_before)?;
-    assert_eq!(schema["embeddings"].as_array().expect("models").len(), 1);
+    assert_eq!(schema["indexes"].as_array().expect("models").len(), 1);
     assert!(schema.get("tables").is_none());
     assert_eq!(
         fs::read_dir(&info.index_path)?
             .filter_map(Result::ok)
-            .filter(|entry| entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("fragments_"))
+            .filter(|entry| entry.file_name().to_string_lossy() == "text")
             .count(),
         1,
     );
@@ -818,6 +1252,540 @@ async fn one_text_model_indexes_text_and_skips_images_without_embedding_them() -
     Ok(())
 }
 
+fn qwen_index_options(root: &Path, server: &EmbeddingServer, model: &str) -> IndexOptions {
+    use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
+
+    IndexOptions {
+        embedding: Some(EmbeddingModelSpec {
+            reference: model.to_owned(),
+            revision: None,
+            cache_dir: None,
+            endpoint: None,
+            device: Device::Auto,
+        }),
+        endpoint: Some(format!("http://{}/embeddings", server.address)),
+        ..index_options(root)
+    }
+}
+
+#[tokio::test]
+async fn disabled_image_indexing_keeps_explicit_image_queries_separate_from_refresh() -> TestResult
+{
+    use zg_engine::{
+        api::context::options::{CollectionKind, QueryImage},
+        authorization::{index_authorizations, query_authorizations},
+    };
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    let photo = root.join("photo.png");
+    image::RgbImage::new(2, 2).save(&photo)?;
+    fs::write(root.join("lib.rs"), "pub fn image() {}")?;
+    let engine = ZvecGrep::new();
+    let mut index = IndexOptions {
+        image_indexing: Some(ImageIndexing::Disabled),
+        allow_remote: false,
+        ..qwen_index_options(root, &server, "qwen/qwen3-vl-embedding")
+    };
+    index.authorized_remote = index_authorizations(&index)?;
+    assert_eq!(index.authorized_remote.len(), 1);
+    assert!(!index.authorized_remote[0].images);
+    let built = engine.index(index).await?;
+    assert_eq!((built.files_added, built.files_failed), (1, 0));
+    let text_inputs = server.inputs.load(Ordering::Acquire);
+    assert!(text_inputs > 0);
+    engine.close();
+
+    let engine = ZvecGrep::new();
+    let info = engine.info(info_options(root)).await?;
+    let workspace = info.workspace_index.expect("workspace");
+    assert_eq!(workspace.image_indexing, ImageIndexing::Disabled);
+    assert!(workspace.image_embedding.is_none());
+    assert!(!info.index_path.join("image").exists());
+    image::RgbImage::new(8, 8).save(&photo)?;
+    let refresh = IndexOptions {
+        root: Some(root.to_owned()),
+        changes: vec![WorkspaceChange::Upsert("photo.png".into())],
+        ..IndexOptions::default()
+    };
+    assert!(index_authorizations(&refresh)?.is_empty());
+    assert_eq!(engine.index(refresh).await?.files_failed, 0);
+    assert_eq!(server.inputs.load(Ordering::Acquire), text_inputs);
+
+    let mut query = ContextOptions {
+        root: Some(root.to_owned()),
+        query_image: Some(QueryImage::Path { path: photo }),
+        target_kinds: vec![CollectionKind::Text],
+        refresh: Some(RefreshPolicy::Wait),
+        ..ContextOptions::default()
+    };
+    let targets = query_authorizations(&query)?;
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].query_image && !targets[0].workspace_images);
+    query.authorize_once(&targets[0]);
+    let result = engine.context(query).await?;
+    assert_eq!(result.items[0].relative_path, Path::new("lib.rs"));
+    assert_eq!(server.inputs.load(Ordering::Acquire), text_inputs + 1);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_policy_changes_require_rebuild_only_for_effective_collection_changes() -> TestResult
+{
+    use zg_engine::authorization::index_authorizations;
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    image::RgbImage::new(2, 2).save(root.join("diagram.png"))?;
+    let engine = ZvecGrep::new();
+    let with_image = IndexOptions {
+        image_embedding: Some("qwen/qwen3-vl-embedding".into()),
+        ..qwen_index_options(root, &server, "local/potion-code-16m-v2")
+    };
+    assert_eq!(engine.index(with_image.clone()).await?.files_added, 1);
+    let update = |policy| IndexOptions {
+        root: Some(root.to_owned()),
+        image_indexing: Some(policy),
+        ..IndexOptions::default()
+    };
+    for policy in [ImageIndexing::Enabled, ImageIndexing::Auto] {
+        let request = update(policy);
+        assert!(index_authorizations(&request)?.is_empty());
+        assert_eq!(engine.index(request).await?.files_unchanged, 1);
+        let info = engine.info(info_options(root)).await?;
+        let workspace = info.workspace_index.expect("workspace");
+        assert_eq!(workspace.image_indexing, policy);
+        assert!(workspace.image_embedding.is_some());
+    }
+    assert_eq!(server.inputs.load(Ordering::Acquire), 1);
+
+    let mut disable = update(ImageIndexing::Disabled);
+    let early = index_authorizations(&disable).expect_err("detect removal before consent");
+    let error = engine
+        .index(disable.clone())
+        .await
+        .expect_err("removing the image collection requires a rebuild");
+    assert_eq!(early.message(), error.message());
+    assert!(error.help().is_some_and(|help| help.contains("--rebuild")));
+    disable.rebuild = true;
+    engine.index(disable).await?;
+    engine.close();
+
+    let engine = ZvecGrep::new();
+    let info = engine.info(info_options(root)).await?;
+    let workspace = info.workspace_index.expect("workspace");
+    assert_eq!(workspace.image_indexing, ImageIndexing::Disabled);
+    assert!(workspace.image_embedding.is_none());
+    assert!(!info.index_path.join("image").exists());
+    let error = index_authorizations(&with_image)
+        .expect_err("a model override alone cannot undo a saved opt-out");
+    assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+
+    // Returning to Auto must not silently restore the discarded remote image route.
+    let inherit = update(ImageIndexing::Auto);
+    assert!(index_authorizations(&inherit)?.is_empty());
+    assert_eq!(engine.index(inherit).await?.files_added, 0);
+    let early = index_authorizations(&with_image).expect_err("detect addition before consent");
+    let error = engine
+        .index(with_image.clone())
+        .await
+        .expect_err("adding the image collection requires a rebuild");
+    assert_eq!(early.message(), error.message());
+    assert!(error.help().is_some_and(|help| help.contains("--rebuild")));
+    assert_eq!(server.inputs.load(Ordering::Acquire), 1);
+    let restored = engine
+        .index(IndexOptions {
+            rebuild: true,
+            image_indexing: Some(ImageIndexing::Enabled),
+            ..with_image
+        })
+        .await?;
+    assert_eq!((restored.files_added, restored.files_failed), (1, 0));
+    assert_eq!(server.inputs.load(Ordering::Acquire), 2);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_consent_tracks_pending_text_and_image_inputs() -> TestResult {
+    use zg_engine::authorization::index_authorizations;
+
+    for (model, image) in [
+        ("qwen/text-embedding-v4", false),
+        ("qwen/qwen3-vl-embedding", true),
+    ] {
+        let temporary = tempdir()?;
+        let root = temporary.path();
+        let server = EmbeddingServer::start()?;
+        let engine = ZvecGrep::new();
+        let empty = IndexOptions {
+            allow_remote: false,
+            ..qwen_index_options(root, &server, model)
+        };
+        assert!(index_authorizations(&empty)?.is_empty());
+        assert_eq!(engine.index(empty).await?.files_added, 0);
+        assert_eq!(server.requests.load(Ordering::Acquire), 0);
+
+        let refresh = IndexOptions {
+            root: Some(root.to_owned()),
+            ..IndexOptions::default()
+        };
+        if image {
+            image::RgbImage::new(1, 1).save(root.join("diagram.png"))?;
+        } else {
+            fs::write(root.join("guide.txt"), "Orchard guide.")?;
+        }
+        let targets = index_authorizations(&refresh)?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].model, model);
+        assert_eq!(targets[0].images, image);
+        assert_eq!(server.requests.load(Ordering::Acquire), 0);
+        let indexed = engine
+            .index(IndexOptions {
+                authorized_remote: targets,
+                ..refresh.clone()
+            })
+            .await?;
+        assert_eq!((indexed.files_added, indexed.files_failed), (1, 0));
+        assert_eq!(server.inputs.load(Ordering::Acquire), 1);
+
+        assert!(index_authorizations(&refresh)?.is_empty());
+        assert_eq!(engine.index(refresh.clone()).await?.files_unchanged, 1);
+        assert_eq!(server.requests.load(Ordering::Acquire), 1);
+
+        if image {
+            image::RgbImage::new(16, 16).save(root.join("diagram.png"))?;
+        } else {
+            fs::write(root.join("guide.txt"), "Updated orchard guide.")?;
+        }
+        let targets = index_authorizations(&refresh)?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].model, model);
+        assert_eq!(targets[0].images, image);
+        let error = engine
+            .index(refresh)
+            .await
+            .expect_err("the previous one-time grant cannot authorize a changed file");
+        assert_eq!(error.code(), EngineError::PERMISSION_DENIED);
+        assert_eq!(server.requests.load(Ordering::Acquire), 1);
+        engine.close();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn waited_search_keeps_the_query_image_read_before_refresh() -> TestResult {
+    use zg_engine::api::context::options::QueryImage;
+
+    let workspace = tempdir()?;
+    let root = workspace.path();
+    let inputs = tempdir()?;
+    let reference = inputs.path().join("example.png");
+    image::RgbImage::new(2, 2).save(&reference)?;
+    let server = EmbeddingServer::start()?;
+    let engine = ZvecGrep::new();
+    let index = qwen_index_options(root, &server, "qwen/qwen3-vl-embedding");
+    engine.index(index.clone()).await?;
+    let prepared = ContextOptions {
+        root: Some(root.to_owned()),
+        query_image: Some(QueryImage::Path {
+            path: reference.clone(),
+        }),
+        refresh: Some(RefreshPolicy::Wait),
+        allow_remote: true,
+        ..ContextOptions::default()
+    }
+    .prepare_for_refresh()
+    .await?;
+
+    fs::copy(&reference, root.join("diagram.png"))?;
+    fs::write(&reference, b"replaced during refresh")?;
+    engine.index(index).await?;
+    let result = engine.prepared_context_after_refresh(prepared).await?;
+    assert_eq!(result.query, format!("image:{}", reference.display()));
+    assert_eq!(result.items[0].relative_path, Path::new("diagram.png"));
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 2);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_override_can_rejoin_the_vision_default_after_reopening() -> TestResult {
+    use zg_engine::api::context::options::{CollectionKind, QueryImage};
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    let diagram = root.join("diagram.png");
+    image::RgbImage::new(2, 2).save(&diagram)?;
+    let engine = ZvecGrep::new();
+    let vision = "qwen/qwen3-vl-embedding";
+    // No text yet, so the local override needs no artifact download.
+    let built = engine
+        .index(IndexOptions {
+            text_embedding: Some("local/potion-code-16m-v2".into()),
+            ..qwen_index_options(root, &server, vision)
+        })
+        .await?;
+    assert_eq!((built.files_added, built.files_failed), (1, 0));
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 1);
+    engine.close();
+
+    let engine = ZvecGrep::new();
+    let info = engine.info(info_options(root)).await?;
+    let workspace = info.workspace_index.expect("workspace");
+    assert_eq!(
+        workspace.embedding.expect("text").model,
+        "potion-code-16m-v2"
+    );
+    assert_eq!(
+        workspace.image_embedding.expect("image").model,
+        "qwen3-vl-embedding"
+    );
+    let query = ContextOptions {
+        root: Some(root.to_owned()),
+        query_image: Some(QueryImage::Path { path: diagram }),
+        refresh: Some(RefreshPolicy::Off),
+        allow_remote: true,
+        ..ContextOptions::default()
+    };
+    let result = engine.context(query.clone()).await?;
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].relative_path, Path::new("diagram.png"));
+    let groups = result.diagnostics.index.expect("index").result_groups;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].kinds, [CollectionKind::Image]);
+    assert_eq!(groups[0].models, [vision]);
+
+    fs::write(root.join("guide.txt"), "Orchard notes.")?;
+    fs::write(root.join("lib.rs"), "pub fn orchard() {}")?;
+    let restored = engine
+        .index(IndexOptions {
+            text_embedding: Some("default".into()),
+            rebuild: true,
+            ..index_options(root)
+        })
+        .await?;
+    assert_eq!(restored.files_failed, 0);
+    let info = engine.info(info_options(root)).await?;
+    let workspace = info.workspace_index.expect("workspace");
+    assert_eq!(
+        workspace.embedding.expect("text").model,
+        "qwen3-vl-embedding"
+    );
+    assert_eq!(model_collections(&info.index_path)?.len(), 2);
+    assert_vector_indexes_complete(&info.index_path)?;
+    assert_eq!(
+        fts_paths(&engine, root, "orchard").await?,
+        [PathBuf::from("guide.txt"), PathBuf::from("lib.rs")]
+    );
+    let before = server.requests.load(Ordering::Acquire);
+    let result = engine.context(query).await?;
+    let groups = result.diagnostics.index.expect("index").result_groups;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].models, [vision]);
+    assert_eq!(
+        groups[0].kinds,
+        [CollectionKind::Text, CollectionKind::Image]
+    );
+    assert_eq!(server.requests.load(Ordering::Acquire), before + 1);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn multimodal_text_override_indexes_images_only_after_becoming_default() -> TestResult {
+    use zg_engine::authorization::index_authorizations;
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    image::RgbImage::new(2, 2).save(root.join("diagram.png"))?;
+    let engine = ZvecGrep::new();
+    let vision = "qwen/qwen3-vl-embedding";
+    let text_only = IndexOptions {
+        text_embedding: Some(vision.into()),
+        allow_remote: false,
+        ..qwen_index_options(root, &server, "local/potion-code-16m-v2")
+    };
+    assert!(index_authorizations(&text_only)?.is_empty());
+    let indexed = engine.index(text_only).await?;
+    assert_eq!((indexed.files_added, indexed.files_failed), (0, 0));
+    engine.close();
+
+    let engine = ZvecGrep::new();
+    let refresh = IndexOptions {
+        root: Some(root.to_owned()),
+        ..IndexOptions::default()
+    };
+    assert!(index_authorizations(&refresh)?.is_empty());
+    assert_eq!(engine.index(refresh.clone()).await?.files_added, 0);
+    let info = engine.info(info_options(root)).await?;
+    assert!(
+        info.workspace_index
+            .expect("workspace")
+            .image_embedding
+            .is_none()
+    );
+    let path = info.index_path.join("image");
+    assert!(!path.exists());
+    assert_eq!(server.requests.load(Ordering::Acquire), 0);
+
+    let mut shared = IndexOptions {
+        embedding: qwen_index_options(root, &server, vision).embedding,
+        rebuild: true,
+        ..refresh.clone()
+    };
+    shared.authorized_remote = index_authorizations(&shared)?;
+    assert_eq!(shared.authorized_remote.len(), 1);
+    assert!(shared.authorized_remote[0].images);
+    let rebuilt = engine.index(shared).await?;
+    assert_eq!((rebuilt.files_added, rebuilt.files_failed), (1, 0));
+    assert_eq!(native_documents(&path)?.len(), 1);
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 1);
+
+    fs::write(root.join("diagram.png"), b"truncated image")?;
+    assert!(index_authorizations(&refresh)?.is_empty());
+    assert_eq!(engine.index(refresh).await?.files_failed, 1);
+    assert!(native_documents(&path)?.is_empty(), "stale image hit");
+    assert_eq!(server.requests.load(Ordering::Acquire), 1);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_image_is_skipped_until_replaced_with_a_mislabeled_png() -> TestResult {
+    use zg_engine::{
+        api::{context::options::QueryImage, info::result::IndexStatus},
+        authorization::index_authorizations,
+    };
+
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let path = root.join("photo.jpg");
+    let server = EmbeddingServer::start()?;
+    let engine = ZvecGrep::new();
+    image::RgbImage::new(16_385, 1).save(&path)?;
+    let mut index = qwen_index_options(root, &server, "qwen/qwen3-vl-embedding");
+    index.allow_remote = false;
+    assert!(index_authorizations(&index)?.is_empty());
+    let result = engine.index(index).await?;
+    assert_eq!(result.skipped.len(), 1);
+    assert_eq!((result.files_failed, result.files_pending), (0, 0));
+    assert_eq!(
+        engine.info(info_options(root)).await?.index_status(),
+        IndexStatus::Ready
+    );
+    let mut refresh = IndexOptions {
+        root: Some(root.to_owned()),
+        ..IndexOptions::default()
+    };
+    assert_eq!(engine.index(refresh.clone()).await?.files_unchanged, 1);
+    let query = ContextOptions {
+        root: Some(root.to_owned()),
+        query_image: Some(QueryImage::Path { path: path.clone() }),
+        refresh: Some(RefreshPolicy::Off),
+        allow_remote: true,
+        ..ContextOptions::default()
+    };
+    let error = engine
+        .context(query.clone())
+        .await
+        .expect_err("oversized image query");
+    assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+    assert_eq!(server.requests.load(Ordering::Acquire), 0);
+
+    image::RgbImage::new(2, 2).save_with_format(&path, image::ImageFormat::Png)?;
+    refresh.authorized_remote = index_authorizations(&refresh)?;
+    assert_eq!(refresh.authorized_remote.len(), 1);
+    assert!(refresh.authorized_remote[0].images);
+    let result = engine.index(refresh).await?;
+    assert_eq!((result.files_modified, result.files_failed), (1, 0));
+    let result = engine.context(query).await?;
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].relative_path, Path::new("photo.jpg"));
+    assert_eq!(
+        result.items[0].content,
+        format!("[image:png bytes={}]", fs::metadata(path)?.len())
+    );
+    assert_eq!(server.multimodal_inputs.load(Ordering::Acquire), 2);
+    engine.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn animated_images_are_skipped_without_retrying_or_uploading() -> TestResult {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use zg_engine::{
+        api::{context::options::QueryImage, info::result::IndexStatus},
+        authorization::index_authorizations,
+    };
+
+    // Two 1x1 frames, red then blue, in each container.
+    let apng = STANDARD.decode(concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACGFjVEwAAAACAAAAAPONk3AA",
+        "AAAaZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAAEACgAAWn8w0AAAAAxJREFUeJxj+M/AAAAD",
+        "AQEAyf6S7wAAABpmY1RMAAAAAQAAAAEAAAABAAAAAAAAAAAAAQAKAADBDNoEAAAAEGZkQVQA",
+        "AAACeJxjYGD4DwABAwEAaL/t9AAAAABJRU5ErkJggg==",
+    ))?;
+    let animated_webp = STANDARD.decode(concat!(
+        "UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAAAAAAAAQU5JTQYAAAD/////AABBTk1GKAAAAAAA",
+        "AAAAAAAAAAAAAGQAAAJWUDhMDwAAAC8AAAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAAA",
+        "AAAAAGQAAABWUDhMDwAAAC8AAAAABxDR//4HIqL/AQA=",
+    ))?;
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    let server = EmbeddingServer::start()?;
+    let engine = ZvecGrep::new();
+    let png = root.join("diagram.png");
+    let webp = root.join("clip.webp");
+    image::RgbImage::new(2, 2).save(&png)?;
+    engine
+        .index(qwen_index_options(root, &server, "qwen/qwen3-vl-embedding"))
+        .await?;
+    let path = engine
+        .info(info_options(root))
+        .await?
+        .index_path
+        .join("image");
+    assert_eq!(native_documents(&path)?.len(), 1);
+
+    fs::write(&png, apng)?;
+    fs::write(&webp, animated_webp)?;
+    let refresh = IndexOptions {
+        root: Some(root.to_owned()),
+        ..IndexOptions::default()
+    };
+    assert!(index_authorizations(&refresh)?.is_empty());
+    let result = engine.index(refresh.clone()).await?;
+    assert_eq!(result.skipped_counts["unsupported"], 2);
+    assert_eq!((result.files_failed, result.files_pending), (0, 0));
+    assert!(native_documents(&path)?.is_empty(), "stale image hit");
+    assert_eq!(
+        engine.info(info_options(root)).await?.index_status(),
+        IndexStatus::Ready
+    );
+    assert_eq!(engine.index(refresh).await?.files_unchanged, 2);
+    for path in [png, webp] {
+        let error = engine
+            .context(ContextOptions {
+                root: Some(root.to_owned()),
+                query_image: Some(QueryImage::Path { path }),
+                refresh: Some(RefreshPolicy::Off),
+                ..ContextOptions::default()
+            })
+            .await
+            .expect_err("explicit image queries reject animations");
+        assert_eq!(error.code(), EngineError::UNSUPPORTED);
+    }
+    assert_eq!(server.requests.load(Ordering::Acquire), 1);
+    engine.close();
+    Ok(())
+}
+
 #[tokio::test]
 async fn declared_python_encodings_and_invalid_utf_eight_css_are_indexed() -> TestResult {
     use zg_engine::api::info::result::IndexStatus;
@@ -904,7 +1872,7 @@ async fn whitespace_only_ranges_do_not_fail_complete_file_indexing() -> TestResu
     assert_eq!((indexed.files_added, indexed.files_failed), (1, 0));
     let info = engine.info(info_options(root)).await?;
     let entities = native_documents(&info.index_path.join("entities"))?;
-    let payloads = entities
+    let mut payloads = entities
         .iter()
         .map(|doc| {
             serde_json::from_str::<Value>(
@@ -914,18 +1882,44 @@ async fn whitespace_only_ranges_do_not_fail_complete_file_indexing() -> TestResu
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let entity = payloads
-        .iter()
-        .find(|entity| entity["content"]["value"] == preamble)
-        .expect("canonical content preserves every whitespace byte");
+    payloads.sort_by_key(|entity| {
+        entity["source_range"]["start_byte_offset"]
+            .as_u64()
+            .expect("source start")
+    });
+    let (heading, preamble_parts) = payloads.split_last().expect("Markdown entities");
+    assert_eq!(heading["content"]["value"], "# Heading\r\nbody");
+    assert!(preamble_parts.len() > 1);
     let mut covered = vec![false; preamble.len()];
-    for fragment in entity["fragments"].as_array().expect("fragments") {
-        let selected = &fragment["range"];
-        let start = usize::try_from(selected["start_offset"].as_u64().expect("start"))?;
-        let end = usize::try_from(selected["end_offset"].as_u64().expect("end"))?;
-        assert!(!preamble[start..end].trim().is_empty());
-        covered[start..end].fill(true);
+    let mut covered_end = 0;
+    for entity in preamble_parts {
+        let content = entity["content"]["value"].as_str().expect("preamble text");
+        let origin = usize::try_from(
+            entity["source_range"]["start_byte_offset"]
+                .as_u64()
+                .expect("source start"),
+        )?;
+        let end = origin + content.len();
+        assert!(origin <= covered_end && covered_end < end);
+        assert!(preamble[origin..covered_end].encode_utf16().count() <= 540);
+        assert_eq!(entity["source_range"]["end_byte_offset"], end);
+        assert_eq!(preamble.get(origin..end), Some(content));
+        for fragment in entity["fragments"].as_array().expect("fragments") {
+            let range = &fragment["range"];
+            let (start, stop) = match range["kind"].as_str() {
+                Some("full") => (0, content.len()),
+                Some("byte") => (
+                    usize::try_from(range["start_offset"].as_u64().expect("start"))?,
+                    usize::try_from(range["end_offset"].as_u64().expect("end"))?,
+                ),
+                other => panic!("unexpected fragment range {other:?}"),
+            };
+            assert!(!content[start..stop].trim().is_empty());
+            covered[origin + start..origin + stop].fill(true);
+        }
+        covered_end = end;
     }
+    assert_eq!(covered_end, preamble.len());
     for (offset, character) in preamble.char_indices() {
         if !character.is_whitespace() {
             assert!(
@@ -1683,7 +2677,7 @@ async fn public_engine_recovers_pending_files_without_skipping_unchanged_sources
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name == "entities" || name.starts_with("fragments_"))
+                .is_some_and(|name| name == "entities" || name == "text")
         })
         .map(|entry| entry.path())
         .collect::<Vec<_>>();
@@ -2142,7 +3136,7 @@ fn model_collections(index_path: &Path) -> Result<Vec<PathBuf>, Box<dyn std::err
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.starts_with("fragments_"))
+                .is_some_and(|name| matches!(name, "text" | "image"))
         })
         .map(|entry| entry.path())
         .collect())

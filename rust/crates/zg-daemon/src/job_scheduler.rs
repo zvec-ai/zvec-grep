@@ -69,6 +69,39 @@ pub(crate) struct IndexJobSnapshot {
 pub(crate) struct SubmitIndexJobResult {
     pub job: IndexJobSnapshot,
     pub reused: bool,
+    pub(crate) handle: JobWaitHandle,
+}
+
+/// Stable completion handle for a submitted job, independent of the bounded
+/// finished-job history table.
+#[derive(Clone)]
+pub(crate) struct JobWaitHandle {
+    job: Arc<ScheduledJob>,
+}
+
+impl std::fmt::Debug for JobWaitHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobWaitHandle")
+            .field("id", &self.job.id)
+            .finish()
+    }
+}
+
+impl JobWaitHandle {
+    pub(crate) async fn wait(&self) -> IndexJobCompletion {
+        wait_for_job(&self.job, None).await
+    }
+
+    pub(crate) async fn wait_with_progress(
+        &self,
+        reporter: Option<zg_engine::api::index::progress::IndexProgressReporter>,
+    ) -> IndexJobCompletion {
+        wait_for_job(&self.job, reporter).await
+    }
+
+    pub(crate) fn reconfigure_watcher(&self) -> bool {
+        self.job.reconfigure_watcher.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +137,8 @@ pub(crate) enum SchedulerError {
     Closed,
     #[error("the daemon index queue is full")]
     QueueFull,
+    #[error("index request was cancelled")]
+    Cancelled,
     #[error("unknown daemon index job {0}")]
     UnknownJob(Uuid),
 }
@@ -133,6 +168,14 @@ struct SchedulerState {
 }
 
 impl SchedulerState {
+    fn tail_for_root(&self, canonical_root: &PathBuf) -> Option<Arc<ScheduledJob>> {
+        self.followup_by_root
+            .get(canonical_root)
+            .and_then(VecDeque::back)
+            .or_else(|| self.active_by_root.get(canonical_root))
+            .cloned()
+    }
+
     fn remove_finished_job(&mut self, id: Uuid) {
         // Existing waiters own the job independently of these lookup tables.
         if let Some(job) = self.jobs.remove(&id)
@@ -152,12 +195,25 @@ struct ScheduledJob {
     snapshot: Mutex<IndexJobSnapshot>,
     options: Mutex<Option<IndexOptions>>,
     cancellation: CancellationToken,
-    explicit_fts: bool,
+    request_signal: Option<CancellationToken>,
+    separate_job: bool,
+    configured_endpoints_only: bool,
     storage_directory: Option<PathBuf>,
+    reconfigure_watcher: AtomicBool,
     shared: AtomicBool,
     result: Mutex<Option<IndexResult>>,
     finished: AtomicBool,
     completed: Notify,
+}
+
+impl ScheduledJob {
+    fn is_exclusive_request_cancelled(&self) -> bool {
+        !self.shared.load(Ordering::Acquire)
+            && self
+                .request_signal
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
 }
 
 impl IndexJobScheduler {
@@ -196,12 +252,18 @@ impl IndexJobScheduler {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(SchedulerError::Closed);
         }
-        if let Some(active) = state.active_by_root.get(&canonical_root) {
-            let tail = state
-                .followup_by_root
-                .get(&canonical_root)
-                .and_then(VecDeque::back)
-                .unwrap_or(active);
+        // Reject already-cancelled requests inside the scheduler mutex so they
+        // cannot mutate queued shared jobs or reserve slots.
+        if is_request_cancelled(&options) {
+            return Err(SchedulerError::Cancelled);
+        }
+        self.prune_cancelled_exclusive_tail(&mut state, &canonical_root);
+        // Re-check after pruning so a request cancelled before (or during) an
+        // exclusive tail cancellation cannot coalesce into an earlier queued job.
+        if is_request_cancelled(&options) {
+            return Err(SchedulerError::Cancelled);
+        }
+        if let Some(tail) = state.tail_for_root(&canonical_root) {
             let snapshot = lock(&tail.snapshot).clone();
             // A graph switch cannot be absorbed by a job already running
             // under the other value.
@@ -210,11 +272,13 @@ impl IndexJobScheduler {
                 || options.rebuild
                 || has_selection_update(&options)
                 || changes_graph_setting(lock(&tail.options).as_ref(), &options);
-            // An explicit FTS request must check the saved analysis with its own
-            // rebuild flag, after every preceding request has finished.
+            // FTS and model changes must check the saved configuration
+            // with their own rebuild flag, credentials and one-time grants.
             if !tail.cancellation.is_cancelled()
-                && !tail.explicit_fts
-                && !has_fts_update(&options)
+                && !tail.is_exclusive_request_cancelled()
+                && tail.configured_endpoints_only == options.configured_endpoints_only
+                && !tail.separate_job
+                && !requires_separate_job(&options)
                 && tail.storage_directory
                     == options
                         .expected_index_dir
@@ -224,6 +288,9 @@ impl IndexJobScheduler {
             {
                 // Once another caller relies on a job, request cancellation must not stop it.
                 tail.shared.store(true, Ordering::Release);
+                if has_selection_update(&options) {
+                    tail.reconfigure_watcher.store(true, Ordering::Release);
+                }
                 if needs_followup {
                     let mut current = lock(&tail.options);
                     let queued_full_manual = snapshot.reason == JobReason::Manual
@@ -238,9 +305,11 @@ impl IndexJobScheduler {
                         lock(&tail.snapshot).reason = JobReason::Manual;
                     }
                 }
+                let snapshot = lock(&tail.snapshot).clone();
                 return Ok(SubmitIndexJobResult {
-                    job: lock(&tail.snapshot).clone(),
+                    job: snapshot,
                     reused: true,
+                    handle: JobWaitHandle { job: tail },
                 });
             }
             self.reserve_slot()?;
@@ -251,10 +320,11 @@ impl IndexJobScheduler {
                 .followup_by_root
                 .entry(canonical_root)
                 .or_default()
-                .push_back(followup);
+                .push_back(Arc::clone(&followup));
             return Ok(SubmitIndexJobResult {
                 job: snapshot,
                 reused: true,
+                handle: JobWaitHandle { job: followup },
             });
         }
 
@@ -269,12 +339,29 @@ impl IndexJobScheduler {
             .latest_by_root
             .insert(job.canonical_root.clone(), Arc::clone(&job));
         drop(state);
-        spawn_job(Arc::clone(&self.inner), job);
+        spawn_job(Arc::clone(&self.inner), Arc::clone(&job));
 
         Ok(SubmitIndexJobResult {
             job: snapshot,
             reused: false,
+            handle: JobWaitHandle { job },
         })
+    }
+
+    fn prune_cancelled_exclusive_tail(&self, state: &mut SchedulerState, canonical_root: &PathBuf) {
+        while let Some(tail) = state.tail_for_root(canonical_root) {
+            // If an exclusive tail job's submitting request is already cancelled
+            // (e.g. its HTTP future dropped before the async forwarder ran),
+            // cancel it now instead of upgrading it to `shared = true`.
+            if tail.is_exclusive_request_cancelled() {
+                cancel_exclusive_job_locked(&self.inner, state, &tail);
+                if !tail.finished.load(Ordering::Acquire) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     pub(crate) async fn wait(&self, id: Uuid) -> Result<IndexJobCompletion, SchedulerError> {
@@ -329,6 +416,22 @@ impl IndexJobScheduler {
         let state = lock(&self.inner.state);
         state.active_by_root.contains_key(canonical_root)
             || state.followup_by_root.contains_key(canonical_root)
+    }
+
+    /// Cancels `id` if it is still exclusive to its submitting request.
+    pub(crate) fn cancel_exclusive(&self, id: Uuid) {
+        let mut state = lock(&self.inner.state);
+        if let Some(job) = state.jobs.get(&id).cloned() {
+            cancel_exclusive_job_locked(&self.inner, &mut state, &job);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shared(&self, id: Uuid) -> bool {
+        lock(&self.inner.state)
+            .jobs
+            .get(&id)
+            .is_some_and(|job| job.shared.load(Ordering::Acquire))
     }
 
     pub(crate) fn cancel_root(&self, canonical_root: &PathBuf) -> bool {
@@ -448,6 +551,13 @@ impl IndexJobScheduler {
     }
 }
 
+fn is_request_cancelled(options: &IndexOptions) -> bool {
+    options
+        .signal
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+}
+
 fn create_job(
     inner: &Arc<SchedulerInner>,
     canonical_root: PathBuf,
@@ -467,11 +577,14 @@ fn create_job(
             progress: None,
             error: None,
         }),
-        explicit_fts: has_fts_update(&options),
+        separate_job: requires_separate_job(&options),
+        configured_endpoints_only: options.configured_endpoints_only,
         storage_directory: options
             .expected_index_dir
             .clone()
             .or_else(|| options.index_dir.clone()),
+        reconfigure_watcher: AtomicBool::new(has_selection_update(&options)),
+        request_signal: request_signal.clone(),
         options: Mutex::new(Some(options)),
         cancellation: CancellationToken::new(),
         shared: AtomicBool::new(reason == JobReason::Watch),
@@ -500,6 +613,14 @@ fn create_job(
 
 fn cancel_exclusive_job(inner: &SchedulerInner, job: &ScheduledJob) {
     let mut state = lock(&inner.state);
+    cancel_exclusive_job_locked(inner, &mut state, job);
+}
+
+fn cancel_exclusive_job_locked(
+    inner: &SchedulerInner,
+    state: &mut SchedulerState,
+    job: &ScheduledJob,
+) {
     if job.shared.load(Ordering::Acquire) || job.finished.load(Ordering::Acquire) {
         return;
     }
@@ -514,7 +635,7 @@ fn cancel_exclusive_job(inner: &SchedulerInner, job: &ScheduledJob) {
             state.followup_by_root.remove(&job.canonical_root);
         }
         finish_cancelled(job, "indexing was cancelled");
-        mark_finished(inner, &mut state, job);
+        mark_finished(inner, state, job);
     }
 }
 
@@ -632,12 +753,28 @@ fn finish_job(inner: &Arc<SchedulerInner>, job: &Arc<ScheduledJob>) {
     }
 }
 
-fn has_fts_update(options: &IndexOptions) -> bool {
-    options.fts.is_some() || options.auto_code_filter.is_some()
+fn has_model_update(options: &IndexOptions) -> bool {
+    // Model and policy updates can change the set of indexed files.
+    options.embedding.is_some()
+        || options.text_embedding.is_some()
+        || options.image_embedding.is_some()
+        || options.image_indexing.is_some()
 }
 
-fn has_selection_update(options: &IndexOptions) -> bool {
-    options.reset_paths || options.scan != ScanRulesUpdate::default()
+fn requires_separate_job(options: &IndexOptions) -> bool {
+    options.fts.is_some()
+        || options.auto_code_filter.is_some()
+        || has_model_update(options)
+        || options.endpoint.is_some()
+        || options.api_key.is_some()
+        || options.runtime_api_key.is_some()
+        || options.allow_remote
+        || !options.authorized_remote.is_empty()
+        || options.save_workspace_grant
+}
+
+pub(crate) fn has_selection_update(options: &IndexOptions) -> bool {
+    options.reset_paths || has_model_update(options) || options.scan != ScanRulesUpdate::default()
 }
 
 fn merge_options(current: &mut Option<IndexOptions>, mut incoming: IndexOptions) {
@@ -737,30 +874,8 @@ fn merge_options(current: &mut Option<IndexOptions>, mut incoming: IndexOptions)
 }
 
 fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions) {
-    let destination_changed = incoming
-        .embedding
-        .as_ref()
-        .is_some_and(|model| current.embedding.as_ref() != Some(model))
-        || (current.embedding.is_none()
-            && incoming.embedding_default.as_ref().is_some_and(|default| {
-                current.embedding_default.as_ref().map(|value| &value.model) != Some(&default.model)
-            }))
-        || incoming
-            .endpoint
-            .as_ref()
-            .is_some_and(|endpoint| current.endpoint.as_ref() != Some(endpoint));
-    if destination_changed {
-        current.allow_remote = incoming.allow_remote;
-        current.authorized_remote.clear();
-        current.api_key = None;
-        current.runtime_api_key = None;
-        current.endpoint = None;
-    }
-    // A later saved setting replaces an earlier operation's temporary override.
-    // Incoming temporary values are merged below and still win within that request.
-    if incoming.api_key.is_some() {
-        current.runtime_api_key = None;
-    }
+    // Remote credentials, consent and endpoint overrides always get their own job.
+    // Only local runtime settings may be shared across callers.
     if incoming.device.is_some()
         || (current.device.is_none()
             && incoming
@@ -780,19 +895,13 @@ fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions
         current.runtime_model_cache = None;
     }
     // Preserve runtime/model updates and caller defaults across queued jobs. A
-    // filter-only request must not erase a queued manual job's model or credentials.
+    // filter-only request must not erase a queued manual job's settings.
     merge_update(&mut current.root, incoming.root.take());
     merge_update(&mut current.embedding, incoming.embedding.take());
     merge_update(
         &mut current.embedding_default,
         incoming.embedding_default.take(),
     );
-    merge_update(&mut current.api_key, incoming.api_key.take());
-    merge_update(
-        &mut current.runtime_api_key,
-        incoming.runtime_api_key.take(),
-    );
-    merge_update(&mut current.endpoint, incoming.endpoint.take());
     merge_update(&mut current.device, incoming.device.take());
     merge_update(&mut current.runtime_device, incoming.runtime_device.take());
     merge_update(&mut current.model_cache, incoming.model_cache.take());
@@ -810,13 +919,6 @@ fn merge_runtime_options(current: &mut IndexOptions, incoming: &mut IndexOptions
     );
     merge_update(&mut current.signal, incoming.signal.take());
     merge_update(&mut current.on_progress, incoming.on_progress.take());
-    // Consent is scoped to this coalesced job. Runtime watch templates clear it.
-    current.allow_remote |= incoming.allow_remote;
-    for target in incoming.authorized_remote.drain(..) {
-        if !current.authorized_remote.contains(&target) {
-            current.authorized_remote.push(target);
-        }
-    }
 }
 
 /// A request changes the saved graph switch when it names a value that differs
@@ -1352,9 +1454,11 @@ mod tests {
         let first = scheduler
             .submit(root.clone(), IndexOptions::default(), JobReason::Manual)
             .expect("first job");
+        let first_id = first.job.id;
+        drop(first);
         executor.started.notified().await;
-        let first_job = Arc::downgrade(&super::lock(&scheduler.inner.state).jobs[&first.job.id]);
-        let waiter = scheduler.wait(first.job.id);
+        let first_job = Arc::downgrade(&super::lock(&scheduler.inner.state).jobs[&first_id]);
+        let waiter = scheduler.wait(first_id);
         tokio::pin!(waiter);
         tokio::select! {
             biased;
@@ -1362,10 +1466,7 @@ mod tests {
             () = std::future::ready(()) => {},
         }
         executor.releases.add_permits(1);
-        scheduler
-            .wait(first.job.id)
-            .await
-            .expect("first completion");
+        scheduler.wait(first_id).await.expect("first completion");
         let active = scheduler
             .submit(root.clone(), IndexOptions::default(), JobReason::Manual)
             .expect("replacement job");
@@ -1399,7 +1500,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            scheduler.wait(first.job.id).await,
+            scheduler.wait(first_id).await,
             Err(SchedulerError::UnknownJob(_))
         ));
         assert_eq!(super::lock(&scheduler.inner.state).jobs.len(), 259);
@@ -2255,6 +2356,50 @@ mod tests {
     }
 
     #[test]
+    fn embedding_settings_schedule_a_separate_full_scan() {
+        use zg_engine::api::index::options::{Device, EmbeddingModelSpec, ImageIndexing};
+        let model = "qwen/qwen3-vl-embedding";
+        let default = IndexOptions {
+            embedding: Some(EmbeddingModelSpec {
+                reference: model.into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: None,
+                device: Device::Auto,
+            }),
+            ..Default::default()
+        };
+        assert!(super::has_selection_update(&default));
+        assert!(super::requires_separate_job(&default));
+        for policy in [
+            ImageIndexing::Auto,
+            ImageIndexing::Enabled,
+            ImageIndexing::Disabled,
+        ] {
+            let update = IndexOptions {
+                image_indexing: Some(policy),
+                ..IndexOptions::default()
+            };
+            assert!(super::has_selection_update(&update));
+            assert!(super::requires_separate_job(&update));
+        }
+        for (text, image) in [
+            (Some(model), None),
+            (Some("default"), None),
+            (None, Some(model)),
+            (None, Some("default")),
+        ] {
+            let update = IndexOptions {
+                text_embedding: text.map(str::to_owned),
+                image_embedding: image.map(str::to_owned),
+                ..IndexOptions::default()
+            };
+            assert!(super::has_selection_update(&update));
+            assert!(super::requires_separate_job(&update));
+        }
+    }
+
+    #[test]
     fn nested_git_updates_keep_false_and_omission_until_reset() {
         let mut pending = Some(IndexOptions {
             scan: ScanRulesUpdate {
@@ -2319,15 +2464,11 @@ mod tests {
         for embedding_settings in [false, true] {
             for replacement_runtime in [false, true] {
                 let mut pending = Some(IndexOptions {
-                    runtime_api_key: Some("old-temporary-key".into()),
                     runtime_device: Some(Device::Cpu),
                     runtime_model_cache: Some("old-temporary-cache".into()),
                     ..IndexOptions::default()
                 });
-                let mut incoming = IndexOptions {
-                    api_key: Some("new-saved-key".into()),
-                    ..IndexOptions::default()
-                };
+                let mut incoming = IndexOptions::default();
                 if embedding_settings {
                     incoming.embedding = Some(EmbeddingModelSpec {
                         reference: "local/potion-code-16m-v2".into(),
@@ -2341,17 +2482,11 @@ mod tests {
                     incoming.model_cache = Some("new-saved-cache".into());
                 }
                 if replacement_runtime {
-                    incoming.runtime_api_key = Some("new-temporary-key".into());
                     incoming.runtime_device = Some(Device::Auto);
                     incoming.runtime_model_cache = Some("new-temporary-cache".into());
                 }
                 super::merge_options(&mut pending, incoming);
                 let merged = pending.expect("merged settings");
-                assert_eq!(merged.api_key.as_deref(), Some("new-saved-key"));
-                assert_eq!(
-                    merged.runtime_api_key.as_deref(),
-                    replacement_runtime.then_some("new-temporary-key")
-                );
                 assert_eq!(
                     merged.runtime_device,
                     replacement_runtime.then_some(Device::Auto)
@@ -2413,119 +2548,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn merged_refresh_preserves_target_scoped_once_consent() {
-        let target = zg_engine::authorization::IndexAuthorization {
-            index_dir: None,
-            root: std::env::temp_dir(),
-            workspace_roots: vec![std::env::temp_dir()],
-            model: "qwen/text-embedding-v4".into(),
-            endpoint: "https://a.test/embeddings".into(),
-            endpoint_host: "a.test".into(),
+    #[tokio::test]
+    async fn remote_settings_and_mcp_constraints_isolate_running_and_queued_jobs() {
+        let executor = Arc::new(RecordingExecutor {
+            calls: Mutex::new(Vec::new()),
+            started: Notify::new(),
+            releases: tokio::sync::Semaphore::new(0),
+        });
+        let scheduler = IndexJobScheduler::new(executor.clone(), SchedulerConfig::default());
+        let root = std::env::temp_dir().join("remote-jobs");
+        let submit = |options| {
+            scheduler
+                .submit(root.clone(), options, JobReason::Manual)
+                .expect("submit job")
+                .job
+                .id
         };
-        let mut pending = Some(IndexOptions::default());
-        super::merge_options(
-            &mut pending,
-            IndexOptions {
-                authorized_remote: vec![target.clone()],
-                ..IndexOptions::default()
-            },
-        );
-        super::merge_options(
-            &mut pending,
-            IndexOptions {
-                authorized_remote: vec![target.clone()],
-                runtime_api_key: Some("temporary-key".into()),
-                runtime_device: Some(zg_engine::api::index::options::Device::Cpu),
-                runtime_model_cache: Some("temporary-cache".into()),
-                ..IndexOptions::default()
-            },
-        );
-        let merged = pending.as_ref().expect("merged");
-        assert_eq!(merged.authorized_remote, [target]);
-        assert!(!merged.allow_remote);
-        assert!(merged.api_key.is_none());
-        assert_eq!(merged.runtime_api_key.as_deref(), Some("temporary-key"));
-        assert!(merged.device.is_none());
-        assert!(merged.model_cache.is_none());
-        assert_eq!(
-            merged.runtime_model_cache.as_deref(),
-            Some(std::path::Path::new("temporary-cache"))
-        );
-        assert_eq!(
-            merged.runtime_device,
-            Some(zg_engine::api::index::options::Device::Cpu)
-        );
-        super::merge_options(
-            &mut pending,
-            IndexOptions {
-                endpoint: Some("https://b.test/embeddings".into()),
-                ..IndexOptions::default()
-            },
+        let running = submit(IndexOptions::default());
+        executor.started.notified().await;
+        let grant = submit(IndexOptions {
+            save_workspace_grant: true,
+            ..Default::default()
+        });
+        assert_ne!(running, grant);
+        let endpoint = submit(IndexOptions {
+            endpoint: Some("https://other.test/".into()),
+            ..Default::default()
+        });
+        let key = submit(IndexOptions {
+            rebuild: true,
+            api_key: Some("new-key".into()),
+            ..Default::default()
+        });
+        let once = submit(IndexOptions {
+            allow_remote: true,
+            ..Default::default()
+        });
+        assert_ne!(endpoint, key);
+        assert_ne!(key, once);
+        let restricted = submit(IndexOptions {
+            configured_endpoints_only: true,
+            ..Default::default()
+        });
+        let last = submit(IndexOptions::default());
+        assert_ne!(restricted, last);
+        executor.releases.add_permits(7);
+        scheduler.wait(last).await.expect("completed");
+        scheduler.shutdown().await;
+        let calls = executor.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 7);
+        assert!(calls[1].save_workspace_grant);
+        assert!(
+            calls[2].endpoint.is_some() && calls[2].api_key.is_none() && !calls[2].allow_remote
         );
         assert!(
-            pending
-                .expect("new destination")
-                .authorized_remote
-                .is_empty()
+            calls[3].endpoint.is_none() && calls[3].api_key.is_some() && !calls[3].allow_remote
         );
+        assert!(calls[4].endpoint.is_none() && calls[4].api_key.is_none() && calls[4].allow_remote);
+        assert!(calls[5].configured_endpoints_only);
+        assert!(!calls[6].configured_endpoints_only);
     }
 
     #[test]
-    fn changing_remote_destination_does_not_inherit_pending_credentials_or_consent() {
-        use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
-        for model_changed in [false, true] {
-            let mut pending = Some(IndexOptions {
-                api_key: Some("provider-a-key".into()),
-                runtime_api_key: Some("provider-a-temporary-key".into()),
-                endpoint: Some("https://a.test".into()),
-                allow_remote: true,
-                ..IndexOptions::default()
-            });
-            let incoming = if model_changed {
-                IndexOptions {
-                    embedding: Some(EmbeddingModelSpec {
-                        reference: "provider-b/model".into(),
-                        revision: None,
-                        cache_dir: None,
-                        endpoint: None,
-                        device: Device::Auto,
-                    }),
-                    ..IndexOptions::default()
-                }
-            } else {
-                IndexOptions {
-                    endpoint: Some("https://b.test".into()),
-                    ..IndexOptions::default()
-                }
-            };
-            super::merge_options(&mut pending, incoming);
-            let merged = pending.expect("merged destination");
-            assert!(!merged.allow_remote);
-            assert!(merged.api_key.is_none());
-            assert!(merged.runtime_api_key.is_none());
-            assert_eq!(
-                merged.endpoint.as_deref(),
-                if model_changed {
-                    None
-                } else {
-                    Some("https://b.test")
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn filter_updates_preserve_pending_model_runtime_settings_and_job_consent() {
+    fn filter_updates_preserve_pending_model_runtime_settings() {
         use zg_engine::api::index::options::{Device, EmbeddingModelSpec};
         let mut pending = Some(IndexOptions {
             rebuild: true,
-            allow_remote: true,
-            api_key: Some("test-key".into()),
-            runtime_api_key: Some("temporary-key".into()),
             runtime_device: Some(Device::Auto),
             runtime_model_cache: Some("temporary-cache".into()),
-            endpoint: Some("https://example.test/embeddings".into()),
             device: Some(Device::Cpu),
             model_cache: Some("/models".into()),
             lock_timeout_ms: Some(1_000),
@@ -2552,21 +2642,15 @@ mod tests {
             },
         );
         let merged = pending.expect("merged request");
-        assert!(merged.rebuild && merged.allow_remote);
+        assert!(merged.rebuild);
         assert_eq!(
             merged.embedding.expect("explicit model").reference,
             "qwen/new-model"
         );
-        assert_eq!(merged.api_key.as_deref(), Some("test-key"));
-        assert_eq!(merged.runtime_api_key.as_deref(), Some("temporary-key"));
         assert_eq!(merged.runtime_device, Some(Device::Auto));
         assert_eq!(
             merged.runtime_model_cache.as_deref(),
             Some(std::path::Path::new("temporary-cache"))
-        );
-        assert_eq!(
-            merged.endpoint.as_deref(),
-            Some("https://example.test/embeddings")
         );
         assert_eq!(merged.device, Some(Device::Cpu));
         assert_eq!(merged.model_cache, Some("/models".into()));
@@ -3183,6 +3267,129 @@ mod tests {
             scheduler
                 .submit(root, IndexOptions::default(), JobReason::Manual)
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_rechecks_cancellation_after_pruning_cancelled_exclusive_tail() {
+        struct CancelOnDrop(tokio_util::sync::CancellationToken);
+
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let executor = Arc::new(RecordingExecutor {
+            calls: Mutex::new(Vec::new()),
+            started: Notify::new(),
+            releases: tokio::sync::Semaphore::new(0),
+        });
+        let scheduler = IndexJobScheduler::new(
+            executor.clone(),
+            SchedulerConfig {
+                concurrency: 1,
+                queue_capacity: 8,
+            },
+        );
+        let root = std::env::temp_dir().join("recheck-after-prune");
+
+        // Hold the active root slot so followup jobs remain queued.
+        let active = scheduler
+            .submit(root.clone(), IndexOptions::default(), JobReason::Manual)
+            .expect("active job");
+        executor.started.notified().await;
+
+        // Queued shared followup job A behind the active job.
+        let queued_a = scheduler
+            .submit(root.clone(), IndexOptions::default(), JobReason::Watch)
+            .expect("queued shared job A");
+        assert!(scheduler.is_shared(queued_a.job.id));
+
+        // Queued exclusive tail job B behind A (`allow_remote` forces a separate job).
+        // When B is pruned during C's submit, dropping B's options cancels C's
+        // signal between the pre-prune check and coalescing into A.
+        let signal_b = tokio_util::sync::CancellationToken::new();
+        let signal_c = tokio_util::sync::CancellationToken::new();
+        let cancel_c_on_drop = CancelOnDrop(signal_c.clone());
+        let queued_b = scheduler
+            .submit(
+                root.clone(),
+                IndexOptions {
+                    signal: Some(signal_b.clone()),
+                    allow_remote: true,
+                    on_progress: Some(zg_engine::api::index::progress::IndexProgressReporter::new(
+                        move |_| {
+                            let _ = &cancel_c_on_drop;
+                        },
+                    )),
+                    ..Default::default()
+                },
+                JobReason::Manual,
+            )
+            .expect("queued exclusive tail B");
+
+        // Cancel B without yielding so B's async forwarder has not pruned it yet.
+        signal_b.cancel();
+
+        // Pre-prune check: an already-cancelled request exits without mutating state.
+        let already_cancelled = tokio_util::sync::CancellationToken::new();
+        already_cancelled.cancel();
+        assert!(matches!(
+            scheduler.submit(
+                root.clone(),
+                IndexOptions {
+                    signal: Some(already_cancelled),
+                    reset_paths: true,
+                    ..Default::default()
+                },
+                JobReason::Manual,
+            ),
+            Err(SchedulerError::Cancelled)
+        ));
+        assert!(
+            !super::lock(&scheduler.inner.state).jobs[&queued_b.job.id]
+                .finished
+                .load(std::sync::atomic::Ordering::Acquire),
+            "pre-prune cancellation check should exit without pruning the queue"
+        );
+
+        // Post-prune check: C is uncancelled on entry, then cancelled while B is pruned.
+        let err = scheduler
+            .submit(
+                root.clone(),
+                IndexOptions {
+                    signal: Some(signal_c),
+                    reset_paths: true,
+                    scan: ScanRulesUpdate {
+                        include_hidden: Some(true),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                JobReason::Manual,
+            )
+            .expect_err("request cancelled during tail pruning must be rejected");
+        assert!(matches!(err, SchedulerError::Cancelled));
+
+        assert_eq!(queued_b.handle.wait().await.job.state, JobState::Cancelled);
+        assert!(
+            !queued_a.handle.reconfigure_watcher(),
+            "queued shared job A must not be marked for watcher reconfiguration"
+        );
+
+        executor.releases.add_permits(2);
+        assert_eq!(active.handle.wait().await.job.state, JobState::Succeeded);
+        let completed_a = queued_a.handle.wait().await;
+        assert_eq!(completed_a.job.state, JobState::Succeeded);
+        assert_eq!(completed_a.job.reason, JobReason::Watch);
+        scheduler.shutdown().await;
+
+        let calls = executor.calls.lock().expect("recorded calls");
+        assert_eq!(calls.len(), 2);
+        assert!(
+            !calls[1].reset_paths && calls[1].scan.include_hidden.is_none(),
+            "queued shared job A must not inherit options from cancelled request C"
         );
     }
 }

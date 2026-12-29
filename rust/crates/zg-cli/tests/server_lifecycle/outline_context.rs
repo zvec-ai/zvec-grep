@@ -61,14 +61,12 @@ fn stored_outline_context_is_consistent_in_direct_and_server_modes() -> Result<(
         }
         command
             .current_dir(workspace.path())
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .env("ZVEC_GREP_HOME", home.path().join("runtime"))
             .env(
                 "ZVEC_GREP_WORKSPACE_REGISTRY",
                 home.path().join("workspaces.json"),
             )
-            .env("ZVEC_GREP_API_KEY", "local-test-key");
+            .envs(qwen_env(&home, &embedding));
     };
     let run = |args: &[&str]| -> std::io::Result<Output> {
         let mut command = Command::new(&binary);
@@ -82,8 +80,6 @@ fn stored_outline_context_is_consistent_in_direct_and_server_modes() -> Result<(
         "--allow-remote",
         "--embedding",
         "qwen/text-embedding-v4",
-        "--endpoint",
-        &format!("http://{}/embeddings", embedding.address),
     ])?);
     let (_guard, _) = start_server(&binary, &home, "agent", None, configure)?;
     for (path, _, query, expected_calls) in FIXTURES {

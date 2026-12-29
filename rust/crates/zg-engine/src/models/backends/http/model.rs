@@ -54,13 +54,7 @@ impl HttpEmbeddingModel {
         let authorization = match descriptor.auth {
             HttpAuth::None => None,
             HttpAuth::Bearer => {
-                let key = if let Some(key) = options.api_key.as_deref() {
-                    key.to_owned()
-                } else {
-                    let name = descriptor.api_key_env.as_deref().ok_or_else(missing_key)?;
-                    std::env::var(name).map_err(|_| missing_key())?
-                };
-                let key = key.trim();
+                let key = options.api_key.as_deref().ok_or_else(missing_key)?.trim();
                 if key.is_empty() {
                     return Err(missing_key());
                 }
@@ -73,7 +67,12 @@ impl HttpEmbeddingModel {
         Ok(Self {
             info,
             descriptor,
-            transport: HttpTransport::new(endpoint, authorization, timeout)?,
+            transport: HttpTransport::new(
+                endpoint,
+                authorization,
+                options.headers.header_map().clone(),
+                timeout,
+            )?,
         })
     }
 }

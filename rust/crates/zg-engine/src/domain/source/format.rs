@@ -33,6 +33,12 @@ pub enum FileCategory {
 }
 
 impl FileCategory {
+    /// Match the catalog's filename rules without opening the file.
+    #[must_use]
+    pub fn matches_path(self, path: &Path) -> bool {
+        self.matches_any(&formats_for_path(path))
+    }
+
     pub(crate) fn matches_any(self, formats: &[FileFormat]) -> bool {
         formats
             .iter()

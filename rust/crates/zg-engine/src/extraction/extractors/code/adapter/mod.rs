@@ -5,6 +5,7 @@ use tree_sitter::Node;
 use crate::domain::{FileFormat, Language, SymbolType};
 
 mod csharp;
+pub(super) mod kotlin;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LanguageAdapter {
@@ -139,6 +140,11 @@ const PYTHON: LanguageAdapter = LanguageAdapter {
         "function_definition",
     ],
 };
+const RUBY: LanguageAdapter = LanguageAdapter {
+    kind: Language::Ruby,
+    entity_types: &["module", "class", "method", "singleton_method"],
+    scope_types: &["module", "class", "singleton_class"],
+};
 const RUST: LanguageAdapter = LanguageAdapter {
     kind: Language::Rust,
     entity_types: &[
@@ -205,8 +211,10 @@ pub(super) fn resolve_adapter(format: FileFormat) -> Option<&'static LanguageAda
         FileFormat::Go => Some(&GO),
         FileFormat::Java => Some(&JAVA),
         FileFormat::JavaScript => Some(&JAVASCRIPT),
+        FileFormat::Kotlin => Some(&kotlin::ADAPTER),
         FileFormat::Php => Some(&PHP),
         FileFormat::Python => Some(&PYTHON),
+        FileFormat::Ruby => Some(&RUBY),
         FileFormat::Rust => Some(&RUST),
         FileFormat::TypeScript => Some(&TYPESCRIPT),
         _ => None,
@@ -274,6 +282,14 @@ impl LanguageAdapter {
                 .and_then(|specifier| extract_c_family_name(specifier, source))
                 .or_else(|| extract_c_family_name(node, source)),
             Language::Go => field_text(node, "name", source),
+            Language::Ruby => {
+                let name = node.child_by_field_name("name")?;
+                if name.kind() == "scope_resolution" {
+                    field_text(name, "name", source)
+                } else {
+                    Some(text(name, source).to_owned())
+                }
+            }
             Language::CSharp => csharp::extract_name(node, source),
             Language::Java
                 if matches!(node.kind(), "field_declaration" | "constant_declaration") =>
@@ -282,6 +298,7 @@ impl LanguageAdapter {
                     .and_then(|declarator| field_text(declarator, "name", source))
             }
             Language::Java => name_field(node, source),
+            Language::Kotlin => kotlin::name(node, source),
             Language::JavaScript | Language::TypeScript => {
                 extract_javascript_typescript_name(node, source)
             }
@@ -311,6 +328,7 @@ impl LanguageAdapter {
         breadcrumb: &[String],
     ) -> Vec<String> {
         match self.kind {
+            Language::Ruby => ruby_scope(node, source, breadcrumb),
             Language::C | Language::Cpp if is_c_function_type(node.kind()) => {
                 let Some(name) = extract_raw_c_function_name(node, source) else {
                     return breadcrumb.to_vec();
@@ -359,9 +377,16 @@ impl LanguageAdapter {
             Language::C | Language::Cpp => classify_c_family(node),
             Language::Go => classify_go(node),
             Language::CSharp => csharp::classify(node),
+            Language::Kotlin => kotlin::classify(node),
             Language::Java if node.kind() == "field_declaration" => Some(SymbolType::Value),
             Language::JavaScript | Language::TypeScript => classify_javascript_typescript(node),
             Language::Php => classify_php(node),
+            Language::Ruby => match node.kind() {
+                "module" => Some(SymbolType::Module),
+                "class" => Some(SymbolType::Class),
+                "method" | "singleton_method" => Some(SymbolType::Function),
+                _ => None,
+            },
             _ => classify_code_node(node),
         }
     }
@@ -376,7 +401,16 @@ impl LanguageAdapter {
                 extract_generic_signature(definition, source)
             }
             Language::Php => extract_php_signature(node, source),
+            Language::Ruby => {
+                // Empty declarations end in `end`, while endless methods have an `=` before the body.
+                let last = node
+                    .child_by_field_name("parameters")
+                    .or_else(|| node.child_by_field_name("superclass"))
+                    .or_else(|| node.child_by_field_name("name"))?;
+                Some(extract_signature_prefix(node, source, last.end_byte()))
+            }
             Language::CSharp => csharp::extract_signature(node, source),
+            Language::Kotlin => kotlin::signature(node, source),
             _ => extract_generic_signature(node, source),
         }
     }
@@ -399,6 +433,10 @@ impl LanguageAdapter {
                     | "lexical_declaration"
                     | "variable_declaration"
             ),
+            // Ruby puts comments before the first member outside body_statement.
+            Language::Ruby => {
+                parent.kind() == "body_statement" && declaration.prev_named_sibling().is_none()
+            }
             Language::Go => parent.kind() == "type_declaration",
             _ => false,
         }) {
@@ -422,6 +460,7 @@ impl LanguageAdapter {
 
     fn should_index_entity(self, node: Node<'_>) -> bool {
         match self.kind {
+            Language::Kotlin => kotlin::should_index(node),
             // Only function-shaped declarations (`void f(int);`, in-class
             // member declarations, function-pointer variables) become
             // entities; plain variable declarations stay unindexed. A member
@@ -477,6 +516,9 @@ impl LanguageAdapter {
     /// `self`/`cls`, Go's separate receiver field). C# types with primary
     /// constructors carry their declared parameter count on the type.
     pub(super) fn extract_arity(self, node: Node<'_>, source: &[u8]) -> Option<usize> {
+        if self.kind == Language::Kotlin {
+            return kotlin::arity(node);
+        }
         if self.kind == Language::CSharp
             && matches!(
                 node.kind(),
@@ -559,6 +601,7 @@ impl LanguageAdapter {
                 .into_iter()
                 .any(|child| child.kind() == "visibility_modifier"),
             Language::Python => !nested,
+            Language::Kotlin => kotlin::is_exported(node),
             _ => false,
         }
     }
@@ -606,6 +649,9 @@ impl LanguageAdapter {
 
     fn should_enter_scope(self, node: Node<'_>) -> bool {
         match self.kind {
+            // Member properties can contain anonymous objects or local functions.
+            // Local variables stay in their function's scope.
+            Language::Kotlin => kotlin::should_index(node),
             // A member that declares a nested type opens that type's body as a
             // scope; any other member declaration is a value of the enclosing
             // class, not a scope of its own.
@@ -651,6 +697,8 @@ pub(super) fn declares_type(node: Node<'_>) -> bool {
             | "class_declaration"
             | "class_definition"
             | "class_specifier"
+            | "companion_object"
+            | "object_declaration"
             | "enum_declaration"
             | "enum_item"
             | "enum_specifier"
@@ -879,6 +927,46 @@ fn is_receiver_parameter(kind: Language, parameter: Node<'_>, source: &[u8]) -> 
         }
         _ => false,
     }
+}
+
+fn ruby_scope(node: Node<'_>, source: &[u8], breadcrumb: &[String]) -> Vec<String> {
+    let mut path = match node.kind() {
+        // The final constant is the symbol name, so only its parent qualifies it.
+        "class" | "module" => {
+            let Some(name) = node
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "scope_resolution")
+            else {
+                return breadcrumb.to_vec();
+            };
+            name.child_by_field_name("scope")
+        }
+        "singleton_class" => node.child_by_field_name("value"),
+        "singleton_method" => node.child_by_field_name("object"),
+        _ => return breadcrumb.to_vec(),
+    };
+    let mut parts = Vec::new();
+    while let Some(current) = path {
+        match current.kind() {
+            "scope_resolution" => {
+                parts.extend(field_text(current, "name", source));
+                path = current.child_by_field_name("scope");
+            }
+            "constant" => {
+                parts.push(text(current, source).to_owned());
+                break;
+            }
+            // Keep the enclosing scope for self and dynamic receivers.
+            _ => return breadcrumb.to_vec(),
+        }
+    }
+    // A missing parent in a qualified constant means a leading ::.
+    let enclosing = if path.is_none() { &[] } else { breadcrumb };
+    enclosing
+        .iter()
+        .cloned()
+        .chain(parts.into_iter().rev())
+        .collect()
 }
 
 fn field_text(node: Node<'_>, field: &str, source: &[u8]) -> Option<String> {

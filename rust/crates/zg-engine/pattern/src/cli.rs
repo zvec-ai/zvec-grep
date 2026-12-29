@@ -4,7 +4,7 @@ use std::{ffi::OsString, path::Path, process::ExitCode};
 
 use crate::{
     modified::{in_modified_range, parse_modified_time},
-    selection::{StorageExclusions, workspace_filter},
+    selection::{StorageExclusions, filter_entries},
 };
 
 /// Run native rg once, before installing a process logger. Only a worktree
@@ -35,7 +35,8 @@ pub fn run_pattern_cli(
         );
         let paths = plan.selection().paths;
         if after.is_some() || before.is_some() || paths.len() != 1 || paths[0].is_dir() {
-            let include = workspace_filter(&root, paths, storage(&root)?);
+            // Let rg handle .git like any other hidden directory.
+            let include = filter_entries(&root, paths, storage(&root)?, &[".zvec-grep"]);
             plan.filter_entry(move |entry| {
                 include(entry)
                     && (entry.is_stdin()

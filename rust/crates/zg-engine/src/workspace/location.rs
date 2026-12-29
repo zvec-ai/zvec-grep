@@ -507,19 +507,9 @@ fn reusable_storage(root: &Path, target: &Path) -> EngineResult<bool> {
         let path = entry.path();
         match entry.file_name().to_str() {
             Some("authorization.json") => {
-                if !crate::utils::file_exists(&path)? {
-                    return Ok(false);
-                }
-                let value: Value = serde_json::from_slice(
-                    &fs::read(&path)
-                        .map_err(|e| EngineError::from_io("read pending authorization", &e))?,
-                )
-                .map_err(|_| EngineError::invalid_argument("Invalid pending authorization"))?;
-                if !value.as_array().is_some_and(|grants| {
-                    grants
-                        .iter()
-                        .all(|grant| grant["root"].as_str() == root.to_str())
-                }) {
+                if crate::authorization::authorization_owner(&path)?
+                    .is_some_and(|owner| owner != root)
+                {
                     return Ok(false);
                 }
             }
@@ -553,30 +543,30 @@ pub(crate) fn is_storage_directory(path: &Path) -> bool {
     if !empty_lock(&path.join("authorization.lock")) {
         return false;
     }
-    let auth_path = path.join("authorization.json");
-    if !fs::symlink_metadata(&auth_path).is_ok_and(|metadata| metadata.is_file()) {
-        return false;
-    }
-    fs::read(auth_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|value| {
-            value.as_array().is_some_and(|grants| {
-                !grants.is_empty()
-                    && grants.iter().all(|grant| {
-                        grant["version"] == 1
-                            && grant["capability"] == "embedding"
-                            && grant["scope"] == "workspace"
-                            && grant["root"]
-                                .as_str()
-                                .is_some_and(|root| Path::new(root).is_absolute())
-                    })
-            })
-        })
+    crate::authorization::authorization_owner(&path.join("authorization.json"))
+        .is_ok_and(|owner| owner.is_some())
 }
 
 fn empty_lock(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+}
+
+/// Run the initial external-storage preflight off the executor, since checking
+/// for pending uploads may involve reading and decoding workspace files.
+///
+/// # Errors
+/// Returns invalid location, configuration or consent errors.
+pub async fn prepare_index_request(mut options: IndexOptions) -> EngineResult<IndexOptions> {
+    if options.index_dir.is_some() && options.expected_index_dir.is_none() {
+        return tokio::task::spawn_blocking(move || {
+            prepare_index(&mut options)?;
+            Ok(options)
+        })
+        .await
+        .map_err(|error| EngineError::internal(format!("Index preflight failed: {error}")))?;
+    }
+    prepare_index(&mut options)?;
+    Ok(options)
 }
 
 /// Resolve and remember a request's target without publishing a registration.
@@ -602,16 +592,15 @@ fn prepare_index_from_config(options: &mut IndexOptions, config: &Value) -> Engi
     }
     if options.index_dir.is_some() {
         crate::pipelines::indexing::service::validate_location_options(options)?;
-        if let Some(target) = crate::authorization::index_authorizations(options)?
-            .into_iter()
-            .next()
+        // Recheck the location on admission, but don't repeat the discovery scan
+        // under the write lock. Actual uploads always check permission again.
+        if options.expected_index_dir.is_none()
+            && !crate::authorization::index_authorizations(options)?.is_empty()
         {
             let help = if was_registered {
                 format!(
-                    "Run `zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {} --endpoint \"{}\"`, or pass --allow-remote for this operation.",
-                    target.root.display(),
-                    target.model,
-                    target.endpoint,
+                    "Run `zg --auth grant \"{}\" --capability embedding --scope workspace`, or pass --allow-remote for this operation.",
+                    root.display(),
                 )
             } else {
                 "Pass --allow-remote for this operation or approve remote embedding interactively."
@@ -627,6 +616,13 @@ fn prepare_index_from_config(options: &mut IndexOptions, config: &Value) -> Engi
     if was_registered {
         options.index_dir = None;
         ensure_current(&root, &layout)?;
+    }
+    if options.expected_key_destination.is_none()
+        && (options.api_key.is_some() || options.runtime_api_key.is_some())
+    {
+        let existing = crate::workspace::manifest::inspect_workspace_manifest(&root, &layout)?
+            .into_workspace(options.rebuild)?;
+        crate::authorization::bind_index_key(options, existing.as_ref())?;
     }
     options.expected_index_dir = Some(layout.storage_dir().to_path_buf());
     Ok(())

@@ -7,30 +7,37 @@ use zg_engine::api::context::{
 };
 
 fn fixtures() -> Vec<(&'static str, String, String, String)> {
-    // Each side exceeds the model's ~15K-character budget, placing the matching
-    // fragment strictly inside the entity. Verify that precondition after indexing.
-    let paragraph = "The indexed entity keeps its original context even when retrieval splits it into overlapping fragments.\n\n";
+    // Blank lines mark the cuts. The middle entity also includes the previous
+    // 540 UTF-16 units. Keep the overlap at a line boundary for LF and CRLF.
+    let markdown = |path, heading: &str, neighbor: &str, newline: &str| {
+        let line = "调查报告显示，就业人数持续增长，各地工资也有所提高。\n";
+        let overlap_line = "界".repeat(540 - 2 * newline.len());
+        (
+            path,
+            format!("{heading}\n\n{}sectionbefore\n", line.repeat(450)).replace('\n', newline),
+            format!(
+                "{overlap_line}\n\nentitybegin 😀\n{}{}\nquasarneedle\n{}entityend\n\n",
+                line.repeat(210),
+                "调查数据来自本年度报告。".repeat(260),
+                line.repeat(153),
+            )
+            .replace('\n', newline),
+            format!("sectionafter\n{}\n{neighbor}\n", line.repeat(100)).replace('\n', newline),
+        )
+    };
     let statement = "    observe('The indexed function keeps its context across overlapping retrieval fragments.');\n";
     vec![
-        (
+        markdown(
             "long.md",
-            "# Neighbor before\n\nexcludedbefore\n\n".into(),
-            format!(
-                "# Complete entity\n\nentitybegin\n\n{}quasarneedle\n\n{}entityend\n\n",
-                paragraph.repeat(200),
-                paragraph.repeat(200),
-            ),
-            "# Neighbor after\n\nexcludedafter\n".into(),
+            "# Neighbor before\n\nexcludedbefore\n\n# Complete entity",
+            "# Neighbor after\n\nexcludedafter",
+            "\n",
         ),
-        (
+        markdown(
             "nested-crlf.md",
-            "前言 😀\r\n\r\n# Parent\r\nparent intro\r\n\r\n## Neighbor before\r\nexcludedbefore\r\n\r\n".into(),
-            format!(
-                "Complete entity\n---------------\n\nentitybegin 😀\n\n{}quasarneedle\n\n{}entityend\n\n",
-                paragraph.repeat(200),
-                paragraph.repeat(200),
-            ).replace('\n', "\r\n"),
-            "## Complete entity\r\n\r\nexcludedafter\r\n".into(),
+            "前言 😀\n\n# Parent\nparent intro\n\n## Neighbor before\nexcludedbefore\n\nComplete entity\n---------------",
+            "## Complete entity\n\nexcludedafter",
+            "\r\n",
         ),
         (
             "long.ts",
@@ -74,14 +81,12 @@ fn full_preview_returns_complete_markdown_and_code_entities_across_transports()
         }
         command
             .current_dir(workspace.path())
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
             .env("ZVEC_GREP_HOME", home.path().join("runtime"))
             .env(
                 "ZVEC_GREP_WORKSPACE_REGISTRY",
                 home.path().join("workspaces.json"),
             )
-            .env("ZVEC_GREP_API_KEY", "local-test-key");
+            .envs(qwen_env(&home, &embedding));
     };
     let run = |args: &[&str]| -> std::io::Result<Output> {
         let mut command = Command::new(&binary);
@@ -95,8 +100,6 @@ fn full_preview_returns_complete_markdown_and_code_entities_across_transports()
         "--allow-remote",
         "--embedding",
         "qwen/text-embedding-v4",
-        "--endpoint",
-        &format!("http://{}/embeddings", embedding.address),
     ])?);
     // Search must use stored entity content, not reread the source file to expand it.
     for (path, _, _, _) in fixtures() {
@@ -189,7 +192,17 @@ fn verify_fragmented_entities(listen: &str, root: &Path) -> Result<(), Box<dyn E
             .ok_or("fixture was not chunked")?;
         assert!(excerpt.start_line() > item.range.start_line(), "{path}");
         assert!(excerpt.last_line() < item.range.last_line(), "{path}");
-        assert_eq!(item.content.trim_end(), entity.trim_end(), "{path}");
+        let start = excerpt.start_byte_offset().ok_or("missing excerpt start")? - prefix.len();
+        let end = excerpt.end_byte_offset().ok_or("missing excerpt end")? - prefix.len();
+        assert!(entity[start..end].contains("quasarneedle"), "{path}");
+        assert_eq!(item.content, entity, "{path}");
+        assert_eq!(item.range, item.content_range, "{path}");
+        assert_eq!(item.range.start_byte_offset(), Some(prefix.len()), "{path}");
+        assert_eq!(
+            item.range.end_byte_offset(),
+            Some(prefix.len() + entity.len()),
+            "{path}"
+        );
         assert_eq!(
             item.content_range.start_line(),
             Some(prefix.lines().count() + 1)
@@ -266,7 +279,13 @@ fn verify_previews(
                     check_workspace,
                     "{mode}/{preview}: {text}"
                 );
-                for excluded in ["excludedbefore", "excludedafter", "changedondisk"] {
+                for excluded in [
+                    "excludedbefore",
+                    "excludedafter",
+                    "sectionbefore",
+                    "sectionafter",
+                    "changedondisk",
+                ] {
                     assert!(!text.contains(excluded), "{mode}/{preview}: {text}");
                 }
                 if matches!(preview, "full" | "detail") {

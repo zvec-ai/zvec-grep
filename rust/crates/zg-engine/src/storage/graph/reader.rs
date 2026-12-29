@@ -226,16 +226,6 @@ impl SqliteGraphStorage {
     }
 }
 
-/// A file endpoint `f{file_id}`. Entity IDs are long hex digests whose
-/// digits-only tails of bounded length never collide with this shape.
-pub(crate) fn parse_file_endpoint(target: &str) -> Option<u32> {
-    let digits = target.strip_prefix('f')?;
-    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
-}
-
 fn edge_from_row(row: &Row<'_>) -> rusqlite::Result<FileEdge> {
     Ok(FileEdge {
         kind: decode_enum(row.get(0)?)?,

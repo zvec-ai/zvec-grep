@@ -439,6 +439,33 @@ function assertNoHeadline(report) {
   }
 }
 
+test("SWE stage evidence uses all raw responses before the report keeps only call five", async (t) => {
+  const fixture = await reportFixture(t);
+  fixture.manifest.gold_stages = true;
+  await fixture.save();
+  const before = await fixture.score();
+  const first = fixture.calls.find((call) => call.repetition === 1);
+  const path = join(fixture.shard, first.raw_path);
+  await writeJson(path, {
+    ...(await readJson(path)),
+    _meta: { changed: true },
+  });
+  first.raw_sha256 = await fileHash(path);
+  await fixture.save();
+  const after = await fixture.score();
+  assert.notEqual(before.responses_sha256, after.responses_sha256);
+  assert.equal(after.responses_sha256, after.gold_stages.responses_sha256);
+  const trace = await readJson(join(fixture.directory, "gold-stages.json"));
+  assert.deepEqual(trace.summary, after.gold_stages);
+  assert.equal(
+    trace.calls.find(
+      (call) => call.mode === first.mode && call.repetition === 1,
+    ).raw_sha256,
+    first.raw_sha256,
+  );
+  assert.deepEqual(after.modes, before.modes);
+});
+
 test("complete product-error observations retain a zero score and denominator but fail operational integrity", async (t) => {
   const fixture = await reportFixture(t);
   const report = await fixture.score();

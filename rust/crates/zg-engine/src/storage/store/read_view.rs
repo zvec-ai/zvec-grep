@@ -8,7 +8,7 @@ use std::{
 use super::{IndexStore, StoreState, graph_error};
 use crate::{
     EngineError, EngineResult,
-    domain::{CodeMetadata, Entity, EntityId, FileEdge, FileId, FileRecord, GraphEdgeKind},
+    domain::{CodeMetadata, EntityId, FileEdge, FileId, FileRecord, GraphEdgeKind, IndexedEntity},
     storage::{
         fragments,
         graph::Direction,
@@ -90,7 +90,7 @@ impl ReadView<'_> {
     }
 
     /// Enumerate a file's complete entities without ranked-search limits.
-    pub(crate) fn entities_for_file(&self, file_id: FileId) -> EngineResult<Vec<Entity>> {
+    pub(crate) fn entities_for_file(&self, file_id: FileId) -> EngineResult<Vec<IndexedEntity>> {
         let ids = self
             .state
             .entities
@@ -104,7 +104,7 @@ impl ReadView<'_> {
     pub(crate) fn fetch_entities(
         &self,
         ids: &[EntityId],
-    ) -> EngineResult<HashMap<EntityId, Entity>> {
+    ) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
         self.state.entities.fetch(ids)
     }
 

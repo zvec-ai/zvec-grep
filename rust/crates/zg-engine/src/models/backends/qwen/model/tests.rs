@@ -173,7 +173,7 @@ async fn multimodal_request_preserves_content_and_rejects_unsupported_inputs() {
     );
     assert_eq!(
         http.requests.lock().expect("requests lock")[0].0["input"]["contents"][1]["image"],
-        "AQID"
+        "data:image/png;base64,AQID"
     );
 
     for content in [
@@ -206,6 +206,51 @@ async fn multimodal_request_preserves_content_and_rejects_unsupported_inputs() {
         assert_eq!(error.code(), crate::EngineError::UNSUPPORTED);
     }
     assert_eq!(http.requests.lock().expect("requests lock").len(), 1);
+}
+
+#[tokio::test]
+async fn image_heavy_batches_keep_input_order_and_provider_limits() {
+    #[derive(Default)]
+    struct ImageHttp(Mutex<Vec<usize>>);
+
+    #[async_trait]
+    impl QwenHttpClient for ImageHttp {
+        async fn post(&self, request: QwenHttpRequest) -> Result<QwenHttpResponse, ModelError> {
+            let mut calls = self.0.lock().expect("calls");
+            let batch = request.body["input"]["contents"].as_array().expect("batch");
+            let offset = calls.iter().sum::<usize>();
+            calls.push(batch.len());
+            let embeddings: Vec<_> = (0..batch.len())
+                .rev()
+                .map(|index| json!({"index": index, "embedding": [offset + index + 1]}))
+                .collect();
+            Ok(QwenHttpResponse {
+                status: 200,
+                retry_after: None,
+                body: serde_json::to_vec(&json!({"output": {"embeddings": embeddings}}))
+                    .expect("JSON"),
+            })
+        }
+    }
+    let http = Arc::new(ImageHttp::default());
+    let model = QwenEmbeddingModel::with_http(
+        config("multimodal", "qwen3-vl-embedding", 1),
+        options(),
+        http.clone(),
+    )
+    .expect("model");
+    let image = Content::Image(ImageContent::new(vec![1], FileFormat::Png).expect("image"));
+    let mut inputs = vec![vec![Content::Text("query".to_owned())]];
+    inputs.extend(vec![vec![image]; 11]);
+    let output = model
+        .embed(&inputs, EmbeddingOptions::default())
+        .await
+        .expect("embeddings");
+    assert_eq!(*http.0.lock().expect("calls"), [6, 5, 1]);
+    assert_eq!(
+        output.vectors,
+        (1_u8..=12).map(|n| vec![f32::from(n)]).collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]

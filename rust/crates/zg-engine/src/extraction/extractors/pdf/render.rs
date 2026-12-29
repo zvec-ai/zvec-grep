@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
+use zg_pdfium::PdfiumError;
 
 pub(super) struct RenderedPage {
     pub page: Page,
@@ -25,12 +26,17 @@ pub(super) fn document_error(e: impl std::fmt::Display) -> PdfExtractionError {
     EngineError::invalid_argument(format!("Cannot extract PDF: {e}")).into()
 }
 
-pub(super) fn produce(
+/// Read the complete native document before either previewing its searchable text
+/// or rendering pages for layout inference. The `PDFium` handles stay on this thread.
+fn with_native_pages<T>(
     bytes: &[u8],
-    sender: &Sender<RenderedPage>,
     signal: &CancellationToken,
-    layout_disabled: &AtomicBool,
-) -> Result<Vec<OutlineTarget>, PdfExtractionError> {
+    consume: impl FnOnce(
+        &stages::Document<'_>,
+        Vec<Page>,
+        Vec<OutlineTarget>,
+    ) -> Result<T, PdfExtractionError>,
+) -> Result<T, PdfExtractionError> {
     check(signal)?;
     let parser = assembly::parser();
     let library = zg_pdfium::acquire().map_err(|error| {
@@ -41,7 +47,11 @@ pub(super) fn produce(
     check(signal)?;
     let document = library
         .load_document_from_bytes(bytes, None)
-        .map_err(document_error)?;
+        .map_err(|error| match error {
+            PdfiumError::PasswordRequired => PdfExtractionError::PasswordRequired,
+            PdfiumError::UnsupportedSecurity => PdfExtractionError::UnsupportedSecurityHandler,
+            other => document_error(other),
+        })?;
     let outline = stages::outline(&document);
     let extracted = stages::extract(&document, &parser.extract_request(None, usize::MAX))
         .map_err(document_error)?;
@@ -52,9 +62,42 @@ pub(super) fn produce(
         return Err(document_error("incomplete page extraction"));
     }
     check(signal)?;
-    let mut native_pages = extracted.pages.clone();
+    consume(&document, extracted.pages, outline)
+}
+
+pub(in crate::extraction) fn native_text(
+    bytes: &[u8],
+    signal: &CancellationToken,
+) -> Result<super::PdfMarkdownSource, PdfExtractionError> {
+    let (pages, outline) =
+        with_native_pages(bytes, signal, |_, pages, outline| Ok((pages, outline)))?;
+    Ok(assembly::finish(pages, outline, signal)?)
+}
+
+pub(super) fn produce(
+    bytes: &[u8],
+    sender: &Sender<RenderedPage>,
+    signal: &CancellationToken,
+    layout_disabled: &AtomicBool,
+) -> Result<Vec<OutlineTarget>, PdfExtractionError> {
+    with_native_pages(bytes, signal, |document, pages, outline| {
+        send_pages(document, pages, &outline, sender, signal, layout_disabled)?;
+        Ok(outline)
+    })
+}
+
+fn send_pages(
+    document: &stages::Document<'_>,
+    pages: Vec<Page>,
+    outline: &[OutlineTarget],
+    sender: &Sender<RenderedPage>,
+    signal: &CancellationToken,
+    layout_disabled: &AtomicBool,
+) -> Result<(), PdfExtractionError> {
+    let parser = assembly::parser();
+    let mut native_pages = pages.clone();
     stages::apply_content_filters(&mut native_pages, &parser.content_filters());
-    let native = parser.parse_from_pages(native_pages, outline.clone());
+    let native = parser.parse_from_pages(native_pages, outline.to_vec());
     let mut guards: HashMap<_, Vec<_>> = native
         .pages
         .into_iter()
@@ -71,7 +114,7 @@ pub(super) fn produce(
             (page.page_number, tables)
         })
         .collect();
-    for page in extracted.pages {
+    for page in pages {
         check(signal)?;
         let width = f64::from(page.page_width);
         let height = f64::from(page.page_height);
@@ -109,5 +152,5 @@ pub(super) fn produce(
             })
             .map_err(|_| EngineError::cancelled("PDF extraction consumer closed"))?;
     }
-    Ok(outline)
+    Ok(())
 }

@@ -150,6 +150,21 @@ async fn lock_timeouts_cancellation_and_closed_engines_reject_reads() {
         .await
         .expect_err("locked read");
     assert_eq!(blocked.code(), EngineError::RESOURCE_BUSY);
+    assert!(blocked.message().contains("operation=relationships"));
+    let definition = engine
+        .find_definition(DefinitionOptions {
+            root: Some(fixture.root.clone()),
+            symbol: "run".into(),
+            lock_timeout_ms: Some(0),
+            ..DefinitionOptions::default()
+        })
+        .await
+        .expect_err("locked definition lookup");
+    assert_eq!(definition.code(), EngineError::RESOURCE_BUSY);
+    assert!(
+        definition.message().contains("operation=find_definition"),
+        "{definition}"
+    );
     let signal = CancellationToken::new();
     let options = RelationshipOptions {
         signal: Some(signal.clone()),
@@ -285,7 +300,7 @@ async fn relationship_queries_never_borrow_unpublished_generations() {
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: storage_home,
-            embeddings: vec![schema()],
+            indexes: vec![crate::domain::ContentIndex::text(schema())],
         })
         .expect("unpublished storage");
         let writer = indexing.writers.register(
@@ -373,6 +388,7 @@ async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
                 BTreeMap::new(),
                 schema(),
                 false,
+                crate::domain::ImageIndexing::Auto,
             )
             .expect("graph-disabled descriptor"),
         )),
@@ -394,6 +410,18 @@ async fn disabled_workspaces_reject_old_graphs_before_read_admission() {
             lock_timeout_ms: Some(0),
             ..fixture.options("run")
         };
+        if state == "missing" {
+            let definitions = engine
+                .find_definition(DefinitionOptions {
+                    root: options.root.clone(),
+                    symbol: options.symbol.clone(),
+                    lock_timeout_ms: options.lock_timeout_ms,
+                    ..DefinitionOptions::default()
+                })
+                .await
+                .expect("no graph required");
+            assert_eq!(definitions.matches.len(), 3);
+        }
         for result in [
             engine.callers(options.clone()).await,
             engine.callees(options).await,

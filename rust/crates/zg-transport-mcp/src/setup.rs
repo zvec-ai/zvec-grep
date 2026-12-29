@@ -204,6 +204,9 @@ impl SetupState {
             if matches!(info.compatibility, zg_engine::api::info::result::IndexCompatibility::Compatible { .. }) {
                 return Err(EngineError::storage_failure("Index storage is missing; rebuild it with `zg --index --rebuild`"));
             }
+            if let Some(error) = zg_app::missing_image_index_error(&request, &info.root) {
+                return Err(error);
+            }
             if !provider.supports_background_indexing() || !form_supported(context) {
                 return Err(EngineError::not_found(format!(
                     "No index found in {}. This MCP connection cannot request interactive background indexing. Run `zg --index --embedding <model>` in the workspace, then retry the search. No index was created.", zg_app::output_path(&info.root).display()
@@ -313,6 +316,7 @@ impl SetupState {
                         })?;
                     let options = IndexOptions {
                         root: Some(model_form.root.clone()),
+                        configured_endpoints_only: true,
                         auto_code_filter,
                         embedding_default: setup.selection.clone(),
                         embedding: Some(EmbeddingModelSpec {
@@ -327,7 +331,11 @@ impl SetupState {
                         embedding_concurrency: request.embedding_concurrency,
                         ..Default::default()
                     };
-                    if let Some(target) = authorization::index_authorization(&options)? {
+                    if let Some(target) = consent::index_targets(&options, &context.ct)
+                        .await?
+                        .into_iter()
+                        .next()
+                    {
                         phase = Phase::Authorization {
                             options: Box::new(options),
                             target,
@@ -346,7 +354,8 @@ impl SetupState {
                         phase = Phase::Model(model_form);
                         continue;
                     }
-                    let options = Self::approve(engine, *options, target, &answer).await?;
+                    let options =
+                        Self::approve(engine, *options, target, &answer, &context.ct).await?;
                     return self.submit(provider, options, context).await;
                 }
             }
@@ -358,11 +367,12 @@ impl SetupState {
         mut options: IndexOptions,
         target: IndexAuthorization,
         answer: &Value,
+        signal: &tokio_util::sync::CancellationToken,
     ) -> Result<IndexOptions, EngineError> {
         match answer.get("decision").and_then(Value::as_str) {
             Some("allow_once") => options.authorized_remote.push(target.clone()),
             Some("allow_workspace") => {
-                if authorization::index_authorization(&options)?.as_ref() != Some(&target) {
+                if consent::index_targets(&options, signal).await? != [target.clone()] {
                     return Err(EngineError::permission_denied(
                         "Remote destination changed; retry model setup",
                     ));
@@ -375,7 +385,7 @@ impl SetupState {
                 ));
             }
         }
-        if authorization::index_authorization(&options)?.is_some() {
+        if !consent::index_targets(&options, signal).await?.is_empty() {
             return Err(EngineError::permission_denied(
                 "Remote destination changed; retry model setup",
             ));
@@ -598,10 +608,16 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
         }
         Phase::Authorization { target, .. } => (
             format!(
-                "Allow remote embedding? Workspace: {}. Model: {}. Destination: {}. Sends selected workspace files. API charges may apply. Allow once covers this background build only; a later query requires its own authorization. Workspace approval also authorizes later matching queries and refreshes. No workspace content has been sent. Cancel to exit.",
+                "Allow remote embedding for {}? {} at {} may receive selected workspace {}. API charges may apply. Allow once covers this background build only. {} Cancel to exit.",
                 zg_app::output_path(&target.root).display(),
                 target.model,
-                target.endpoint
+                target.endpoint,
+                if target.images {
+                    "text and images"
+                } else {
+                    "text"
+                },
+                consent::WORKSPACE_SCOPE,
             ),
             json!({"type": "object", "properties": {"decision": choice_property("Remote embedding authorization", &[
                 json!({"const": "allow_once", "title": "Allow once"}),

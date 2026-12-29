@@ -13,6 +13,7 @@ use crate::domain::{FileFormat, GraphEdgeKind};
 use crate::utils::collapse_whitespace;
 
 use super::super::csharp_preprocessor;
+use super::kotlin;
 use super::vocabulary::{
     CALLEE_FIELDS, COMMON_CALL_TYPES, HeritageVocabulary, heritage_vocabulary_for,
     import_vocabulary_for,
@@ -523,7 +524,9 @@ pub(crate) fn scan_call_edges(
     context: &mut WalkContext,
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
-    if !context.is_collecting() {
+    // Ruby calls store the method separately. The generic fallback would
+    // report the receiver of queue.push(job) as a call to queue.
+    if !context.is_collecting() || format == FileFormat::Ruby {
         return;
     }
     visit_for_calls(entity_node, owner_index, source, format, context, boundary);
@@ -546,7 +549,12 @@ fn visit_for_calls(
     // A call node still descends below: `outer(inner())` and `factory().run()`
     // reach their inner calls only through its subtree, and the declaration
     // walk never comes back for them.
-    if format == FileFormat::CSharp && node.kind() == "invocation_expression" {
+    if format == FileFormat::Kotlin {
+        if node.kind() == "annotation" {
+            return;
+        }
+        kotlin::call(node, owner_index, source, context);
+    } else if format == FileFormat::CSharp && node.kind() == "invocation_expression" {
         if let Some((ref_name, receiver_name)) = csharp_invocation_callee(node, source)
             && let Some(callee) = callee_text_of(node, source)
         {
@@ -812,6 +820,10 @@ pub(crate) fn scan_binding_declarations(
     boundary: Option<&dyn Fn(Node<'_>) -> bool>,
 ) {
     if !context.is_collecting() {
+        return;
+    }
+    if format == FileFormat::Kotlin {
+        kotlin::bindings(entity_node, owner_index, source, context, boundary);
         return;
     }
     if format == FileFormat::CSharp {
@@ -4136,6 +4148,9 @@ fn strip_trailing_semicolons(value: &str) -> &str {
 
 /// Extracts the module path from an import node via grammar fields or text.
 pub(crate) fn module_path_of(node: Node<'_>, source: &[u8], format: FileFormat) -> Option<String> {
+    if format == FileFormat::Kotlin {
+        return kotlin::import(node, source);
+    }
     if matches!(format, FileFormat::TypeScript | FileFormat::JavaScript)
         && let Some(clause) = named_children(node)
             .into_iter()
@@ -4481,6 +4496,10 @@ pub(crate) fn collect_inheritance_edges(
     if !context.is_collecting() {
         return;
     }
+    if format == FileFormat::Kotlin {
+        kotlin::heritage(entity_node, owner_index, source, context);
+        return;
+    }
     let Some(vocabulary) = heritage_vocabulary_for(format) else {
         return;
     };
@@ -4625,6 +4644,9 @@ fn decltype_result_type(node: Node<'_>, source: &[u8], context: &WalkContext) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A nonzero ordinal exposes bindings accidentally attributed to the first entity.
+    const BINDING_OWNER: usize = 1;
 
     #[test]
     fn file_binding_scan_stops_at_callable_and_class_bodies() {
@@ -4884,10 +4906,9 @@ mod tests {
         parser.set_language(lang).expect("grammar loads");
         let tree = parser.parse(source, None).expect("parses");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
         scan_binding_declarations(
             tree.root_node(),
-            owner,
+            BINDING_OWNER,
             source.as_bytes(),
             format,
             &mut context,
@@ -4897,6 +4918,7 @@ mod tests {
             .name_edges()
             .iter()
             .map(|edge| {
+                assert_eq!(edge.owner_index, BINDING_OWNER);
                 (
                     edge.ref_name.clone(),
                     edge.bound_type.clone().expect("bound type"),
@@ -5097,7 +5119,6 @@ mod tests {
         }
         let class_node = class_node.expect("class found");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
         // The class scan skips the method subtrees its members own, exactly as
         // the production walk bounds it.
         let boundary = |node: Node<'_>| {
@@ -5108,7 +5129,7 @@ mod tests {
         };
         scan_binding_declarations(
             class_node,
-            owner,
+            BINDING_OWNER,
             source.as_bytes(),
             FileFormat::Python,
             &mut context,
@@ -5118,6 +5139,7 @@ mod tests {
             .name_edges()
             .iter()
             .map(|edge| {
+                assert_eq!(edge.owner_index, BINDING_OWNER);
                 (
                     edge.ref_name.clone(),
                     edge.bound_type.clone().expect("bound type"),
@@ -5179,7 +5201,6 @@ class Char:
             .find(|child| child.kind() == "decorated_definition")
             .expect("decorated declaration");
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
         let boundary = |node: Node<'_>| {
             matches!(
                 node.kind(),
@@ -5188,7 +5209,7 @@ class Char:
         };
         scan_binding_declarations(
             declaration,
-            owner,
+            BINDING_OWNER,
             source.as_bytes(),
             FileFormat::Python,
             &mut context,
@@ -5198,6 +5219,7 @@ class Char:
             .name_edges()
             .iter()
             .map(|edge| {
+                assert_eq!(edge.owner_index, BINDING_OWNER);
                 (
                     edge.ref_name.clone(),
                     edge.bound_type.clone().expect("bound type"),
@@ -5468,10 +5490,9 @@ class Char:
             let tree = parser.parse(source, None).expect("parses");
             let mut context = WalkContext::new();
             scan_return_types(tree.root_node(), source.as_bytes(), format, &mut context);
-            let owner = context.next_entity_index();
             scan_binding_declarations(
                 tree.root_node(),
-                owner,
+                BINDING_OWNER,
                 source.as_bytes(),
                 format,
                 &mut context,

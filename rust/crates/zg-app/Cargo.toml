@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 unicode-width.workspace = true
+url.workspace = true
 zg-engine = { path = "../zg-engine" }
 
 [target.'cfg(windows)'.dependencies]

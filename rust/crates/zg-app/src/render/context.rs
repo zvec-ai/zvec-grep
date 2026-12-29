@@ -9,12 +9,14 @@ use unicode_width::UnicodeWidthStr;
 
 use zg_engine::api::context::{
     ContextResult,
+    options::{CollectionKind, FileCategory},
     result::{
         ContentRange, ContextCoverage, ContextItem, ContextItemKind, ContextItemStatus,
-        EmptyReason, EntityMetadata,
+        EmptyReason, EntityMetadata, IndexResultGroup,
     },
 };
 
+use super::ContextTarget;
 use crate::{
     OutputOptions, PreviewMode,
     highlight::QueryHighlighter,
@@ -27,19 +29,32 @@ pub(super) fn write(
     writer: &mut impl Write,
     result: &ContextResult,
     options: OutputOptions,
-    terminal: bool,
+    target: ContextTarget,
 ) -> io::Result<()> {
+    let terminal = target.terminal();
     let theme = StatusTheme::new(options.color, terminal);
     if options.preview == PreviewMode::Detail {
-        return write_detail(writer, result, options, theme);
+        return write_detail(writer, result, options, theme, target);
     }
+    let heading_theme = terminal.then_some(theme);
     if result.group_results.is_empty() {
         if result.items.is_empty()
             && result.diagnostics.empty_reason == Some(EmptyReason::NoSearchableFiles)
         {
             return writeln!(writer, "No searchable files.");
         }
-        return write_items(writer, &result.items, &result.query, options, theme);
+        let groups = result
+            .diagnostics
+            .index
+            .as_ref()
+            .map_or(&[][..], |index| index.result_groups.as_slice());
+        return write_rank_groups(
+            writer,
+            &result.items,
+            groups,
+            heading_theme,
+            |writer, items| write_items(writer, items, &result.query, options, theme, target),
+        );
     }
     let groups = result
         .group_results
@@ -67,7 +82,64 @@ pub(super) fn write(
                 )
             )?;
         }
-        write_items(writer, &group.items, &group.query, options, theme)?;
+        write_rank_groups(
+            writer,
+            &group.items,
+            &group.result_groups,
+            heading_theme,
+            |writer, items| write_items(writer, items, &group.query, options, theme, target),
+        )?;
+    }
+    Ok(())
+}
+
+/// Distances from incompatible embedding spaces have independent ranks.
+fn write_rank_groups<W: Write>(
+    writer: &mut W,
+    items: &[ContextItem],
+    groups: &[IndexResultGroup],
+    heading_theme: Option<StatusTheme>,
+    mut render: impl FnMut(&mut W, &[ContextItem]) -> io::Result<()>,
+) -> io::Result<()> {
+    if groups.iter().filter(|group| group.item_count > 0).count() <= 1 {
+        return render(writer, items);
+    }
+    for (index, group) in groups
+        .iter()
+        .filter(|group| group.item_count > 0)
+        .enumerate()
+    {
+        let end = group.item_start.saturating_add(group.item_count);
+        let slice = items.get(group.item_start..end).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "search result group exceeds the returned hits",
+            )
+        })?;
+        if index > 0 || heading_theme.is_some() {
+            writeln!(writer)?;
+        }
+        if let Some(theme) = heading_theme {
+            let title = group
+                .kinds
+                .iter()
+                .map(|kind| match kind {
+                    CollectionKind::Text => "Text",
+                    CollectionKind::Image => "Image",
+                })
+                .collect::<Vec<_>>()
+                .join(" + ");
+            writeln!(writer, "{}", theme.group_heading(&title))?;
+        } else {
+            let kinds = group
+                .kinds
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            writeln!(writer, "{kinds} results")?;
+        }
+        render(writer, slice)?;
     }
     Ok(())
 }
@@ -105,24 +177,71 @@ fn query_divider(
     )
 }
 
+impl ContextTarget {
+    pub(super) fn image_path(self, item: &ContextItem) -> bool {
+        matches!(self, Self::Cli { .. })
+            && matches!(item.range, ContentRange::File)
+            && FileCategory::Image.matches_path(&item.relative_path)
+    }
+}
+
+pub(super) fn item_location(
+    item: &ContextItem,
+    preview: PreviewMode,
+    theme: StatusTheme,
+    target: ContextTarget,
+) -> String {
+    let path = output_path(&item.relative_path).display();
+    if target.image_path(item) {
+        // Keep the visible filename usable even when the terminal ignores OSC 8.
+        let label = crate::theme::clean(&path.to_string());
+        if target.terminal()
+            && theme.color
+            && let Ok(url) = url::Url::from_file_path(output_path(&item.absolute_path))
+        {
+            return format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\");
+        }
+        return label;
+    }
+
+    let range = match preview {
+        PreviewMode::Detail => return path.to_string(),
+        PreviewMode::None => item.container.as_ref().map_or(&item.range, |c| &c.range),
+        PreviewMode::Short | PreviewMode::Full => &item.range,
+    };
+    if matches!(range, ContentRange::Pdf { .. }) {
+        return path.to_string();
+    }
+    if matches!(preview, PreviewMode::Short | PreviewMode::Full)
+        && let (Some(first), Some(last)) = (range.start_line(), range.last_line())
+    {
+        return format!("{path}:{first}-{last}");
+    }
+    format!("{path}:{}", range_label(range))
+}
+
 fn write_items(
     writer: &mut impl Write,
     items: &[ContextItem],
     query: &str,
     options: OutputOptions,
     theme: StatusTheme,
+    target: ContextTarget,
 ) -> io::Result<()> {
     if matches!(options.preview, PreviewMode::Short | PreviewMode::Full) {
-        return super::compact::write_items(writer, items, query, options, theme);
+        return super::compact::write_items(writer, items, query, options, theme, target);
     }
     if items.is_empty() {
         return writeln!(writer, "No matches.");
     }
     let highlighter = QueryHighlighter::new(query, theme.color);
+    let mut previous_path_only = false;
     for (position, item) in sorted(items.iter()).into_iter().enumerate() {
-        if position > 0 {
+        let path_only = target.image_path(item);
+        if position > 0 && !(path_only && previous_path_only) {
             writeln!(writer)?;
         }
+        previous_path_only = path_only;
         let score = if options.trace {
             item.score.map_or(String::new(), |value| {
                 format!(" {}{}", theme.metadata_label("score="), score(value))
@@ -130,23 +249,12 @@ fn write_items(
         } else {
             String::new()
         };
-        let range = item
-            .container
-            .as_ref()
-            .map_or(&item.range, |container| &container.range);
-        let suffix = if matches!(range, ContentRange::Pdf { .. }) {
-            String::new()
-        } else {
-            format!(":{}", range_label(range))
-        };
-        writeln!(
-            writer,
-            "#{}{score} {}{}",
-            item.rank,
-            output_path(&item.relative_path).display(),
-            suffix
-        )?;
-        write_item_preview(writer, item, options, &highlighter, theme)?;
+        let location = item_location(item, options.preview, theme, target);
+        writeln!(writer, "#{}{score} {location}", item.rank)?;
+        write_item_status(writer, item, options, theme)?;
+        if !path_only {
+            write_item_preview(writer, item, options, &highlighter, theme)?;
+        }
         if options.trace
             && let Some(trace) = trace(item)
         {
@@ -156,11 +264,10 @@ fn write_items(
     Ok(())
 }
 
-pub(super) fn write_item_preview(
+pub(super) fn write_item_status(
     writer: &mut impl Write,
     item: &ContextItem,
     options: OutputOptions,
-    highlighter: &QueryHighlighter,
     theme: StatusTheme,
 ) -> io::Result<()> {
     if options.workspace_status != crate::WorkspaceStatus::Hidden
@@ -168,6 +275,16 @@ pub(super) fn write_item_preview(
     {
         writeln!(writer, "{} possibly_stale", theme.metadata_label("status:"))?;
     }
+    Ok(())
+}
+
+fn write_item_preview(
+    writer: &mut impl Write,
+    item: &ContextItem,
+    options: OutputOptions,
+    highlighter: &QueryHighlighter,
+    theme: StatusTheme,
+) -> io::Result<()> {
     let outline = outline_lines(item, options.preview);
     let source = source_lines(item, options.preview, highlighter);
     if let ContentRange::Pdf { pages, .. } = &item.range {
@@ -248,7 +365,9 @@ fn write_detail(
     result: &ContextResult,
     options: OutputOptions,
     theme: StatusTheme,
+    target: ContextTarget,
 ) -> io::Result<()> {
+    let heading_theme = target.terminal().then_some(theme);
     let grouped = !result.group_results.is_empty();
     let items: Vec<_> = if grouped {
         result
@@ -314,10 +433,29 @@ fn write_detail(
                 )?;
             }
             let highlighter = QueryHighlighter::new(&group.query, theme.color);
-            write_detail_items(writer, &group.items, options, theme, &highlighter)?;
+            write_rank_groups(
+                writer,
+                &group.items,
+                &group.result_groups,
+                heading_theme,
+                |writer, items| {
+                    write_detail_items(writer, items, options, theme, &highlighter, target)
+                },
+            )?;
         }
     } else {
-        write_detail_items(writer, &result.items, options, theme, &highlighter)?;
+        let groups = result
+            .diagnostics
+            .index
+            .as_ref()
+            .map_or(&[][..], |index| index.result_groups.as_slice());
+        write_rank_groups(
+            writer,
+            &result.items,
+            groups,
+            heading_theme,
+            |writer, items| write_detail_items(writer, items, options, theme, &highlighter, target),
+        )?;
     }
     Ok(())
 }
@@ -328,6 +466,7 @@ fn write_detail_items(
     options: OutputOptions,
     theme: StatusTheme,
     highlighter: &QueryHighlighter,
+    target: ContextTarget,
 ) -> io::Result<()> {
     let mut files: Vec<Vec<&ContextItem>> = Vec::new();
     for item in items {
@@ -352,7 +491,7 @@ fn write_detail_items(
             writer,
             theme,
             "File",
-            &theme.path(&output_path(&group[0].relative_path).display().to_string()),
+            &theme.path(&item_location(group[0], options.preview, theme, target)),
         )?;
         for item in sorted(group) {
             let score = item.score.map_or(String::new(), |value| {

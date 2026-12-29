@@ -1,9 +1,8 @@
 use std::io::{self, Write};
 
-use zg_engine::api::relationships::{
-    Direction, GraphEdgeKind, RelationshipResult, SymbolDefinition,
-};
+use zg_engine::api::relationships::{Direction, GraphEdgeKind, RelationshipResult};
 
+use super::definition;
 use crate::{
     ColorMode, output_path,
     theme::{StatusTheme, clean},
@@ -107,19 +106,10 @@ pub fn write_relationships(
     Ok(())
 }
 
-fn definition(symbol: &SymbolDefinition, theme: StatusTheme) -> String {
-    let location = format!(
-        "{}:{}",
-        output_path(&symbol.file_path).display(),
-        symbol.start_line
-    );
-    format!("{}  {}", clean(&symbol.name), theme.path(&clean(&location)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zg_engine::api::relationships::{RelationshipEdge, SymbolRelationships};
+    use zg_engine::api::relationships::{RelationshipEdge, SymbolDefinition, SymbolRelationships};
 
     fn symbol(name: &str, path: &str) -> SymbolDefinition {
         SymbolDefinition {

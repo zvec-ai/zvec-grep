@@ -48,12 +48,14 @@ use zg_engine::api::{
     context::{
         ContextOptions,
         options::{
-            ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter, SymbolType,
+            CollectionKind, ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter,
+            QueryImage, SymbolType,
         },
     },
+    definitions::{DefinitionOptions, DefinitionPreview},
     index::{
         IndexOptions,
-        options::{Device, EmbeddingModelSpec, GlobRule, ScanRulesUpdate},
+        options::{Device, EmbeddingModelSpec, GlobRule, ImageIndexing, ScanRulesUpdate},
     },
     info::InfoOptions,
     pattern::parse_modified_time,
@@ -93,6 +95,13 @@ pub enum CommandLine {
     /// Forward the original arguments to embedded ripgrep before clap runs.
     #[command(skip)]
     Rg(Vec<OsString>),
+    /// Look up definitions in the index or directly in source files.
+    FindDefinition {
+        #[command(flatten)]
+        args: RelationshipArgs,
+        #[arg(long, value_parser = parse_definition_preview, default_value = "short")]
+        preview: DefinitionPreview,
+    },
     /// Show persisted incoming call sites for a symbol.
     Callers(RelationshipArgs),
     /// Show persisted outgoing call sites for a symbol.
@@ -126,10 +135,6 @@ pub struct AuthArgs {
     pub action: AuthAction,
     #[arg(global = true)]
     pub root: Option<PathBuf>,
-    #[arg(long, global = true)]
-    pub embedding: Option<String>,
-    #[arg(long, global = true)]
-    pub endpoint: Option<String>,
     #[arg(long, global = true, value_enum)]
     pub color: Option<ColorMode>,
 }
@@ -466,6 +471,9 @@ pub struct QueryFileArgs {
     /// Exclude formats inferred from indexed file names.
     #[arg(short = 'T', long = "type-not", value_name = "FORMAT")]
     pub excluded_file_types: Vec<String>,
+    /// Search a content collection enabled in the workspace. Repeat to select several.
+    #[arg(long = "kind", value_name = "KIND", value_parser = parse_kind)]
+    pub kinds: Vec<CollectionKind>,
     /// Include categories inferred from indexed file names.
     #[arg(long = "category", value_name = "CATEGORY")]
     pub categories: Vec<String>,
@@ -483,6 +491,7 @@ impl QueryFileArgs {
         if scan.has_scan_options() {
             return Err(CliError::IndexedScanOptions);
         }
+        request.target_kinds.clone_from(&self.kinds);
         request.filter.globs.clone_from(&scan.glob_rules);
         request.filter.included_formats = parse_formats(&self.file_types)?;
         request.filter.excluded_formats = parse_formats(&self.excluded_file_types)?;
@@ -548,6 +557,9 @@ pub struct QueryArgs {
     pub color: Option<ColorMode>,
     #[arg(long, value_parser = parse_positive_usize)]
     pub limit: Option<usize>,
+    /// Use a PNG, JPEG or static WebP file as the vector query.
+    #[arg(long, value_name = "PATH")]
+    pub input: Option<PathBuf>,
     #[arg(long = "hybrid", value_name = "QUERY")]
     pub hybrid_queries: Vec<String>,
     #[arg(long, value_name = "QUERY")]
@@ -645,6 +657,16 @@ pub struct IndexArgs {
     /// Persist graph indexing; changing an existing index requires --rebuild.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub graph: Option<bool>,
+    /// Save whether to infer, require or disable image indexing.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "auto|true|false",
+        value_parser = parse_image_indexing
+    )]
+    pub image: Option<ImageIndexing>,
     pub root: Option<PathBuf>,
     /// Save the full workspace storage directory; later commands only need root.
     #[arg(long, value_name = "DIR")]
@@ -663,9 +685,9 @@ pub struct IndexArgs {
     pub color: Option<ColorMode>,
     #[arg(long, env = "ZVEC_GREP_HOME")]
     pub home: Option<PathBuf>,
-    /// Single embedding model for this workspace; this version indexes text only.
-    #[arg(long)]
-    pub embedding: Option<String>,
+    /// Default model or per-collection override. Repeat once per setting.
+    #[arg(long, value_name = "MODEL|text=MODEL|image=MODEL")]
+    pub embedding: Vec<String>,
     #[arg(long = "model-cache")]
     pub model_cache: Option<PathBuf>,
     #[arg(long, value_enum, ignore_case = true)]
@@ -760,6 +782,12 @@ pub struct ServerStatusArgs {
 #[derive(Debug)]
 pub enum CliPlan {
     Rg(Vec<OsString>),
+    FindDefinition {
+        color: ColorMode,
+        mode: ClientMode,
+        home: Option<PathBuf>,
+        request: DefinitionOptions,
+    },
     Relationships {
         direction: Direction,
         color: ColorMode,
@@ -817,9 +845,13 @@ pub enum ServerPlan {
 #[derive(Debug, Error)]
 pub enum CliError {
     #[error(
-        "zg requires text or --hybrid/--fts/--vector routes; use zg --help search for examples"
+        "zg requires text, --input, or --hybrid/--fts/--vector routes; use zg --help search for examples"
     )]
     MissingQuery,
+    #[error(
+        "--input cannot be combined with text queries, --hybrid, --fts, --vector, --fuse, or --prefer-symbol"
+    )]
+    InputWithQuery,
     #[error(
         "filesystem scanning options apply to --index or --rg; use --index to change saved scanning settings"
     )]
@@ -830,6 +862,8 @@ pub enum CliError {
     InvalidFileFormat(String),
     #[error("unknown indexed file category: {0}")]
     InvalidFileCategory(String),
+    #[error("invalid --embedding assignment: {0}")]
+    InvalidEmbedding(String),
     #[error("--force-direct requires --mode direct")]
     ForceDirectMode,
     #[error("--json is not supported; use --preview none, short, full, or detail for text output")]
@@ -867,7 +901,11 @@ impl Cli {
             Some(CommandLine::Index(args)) => (args.debug, args.color),
             Some(CommandLine::Status(args)) => (args.debug, args.color),
             Some(CommandLine::Auth(args)) => (false, args.color),
-            Some(CommandLine::Callers(args) | CommandLine::Callees(args)) => (false, args.color),
+            Some(
+                CommandLine::Callers(args)
+                | CommandLine::Callees(args)
+                | CommandLine::FindDefinition { args, .. },
+            ) => (false, args.color),
             _ => (false, None),
         };
         OutputOptions {
@@ -937,7 +975,11 @@ impl Cli {
                 args.literal_value_count = literal_value_count;
             }
             (
-                Some(CommandLine::Callers(args) | CommandLine::Callees(args)),
+                Some(
+                    CommandLine::Callers(args)
+                    | CommandLine::Callees(args)
+                    | CommandLine::FindDefinition { args, .. },
+                ),
                 Some((_, submatches)),
             ) => {
                 args.glob_rules = ordered_glob_rules(submatches);
@@ -974,6 +1016,23 @@ impl Cli {
             return Ok(CliPlan::Help(None));
         };
         match command {
+            CommandLine::FindDefinition { args, preview } => {
+                let request = DefinitionOptions {
+                    root: Some(resolve_from(&current_dir, args.root.as_deref())),
+                    symbol: args.symbol,
+                    globs: args.glob_rules,
+                    limit: args.limit,
+                    preview,
+                    ..DefinitionOptions::default()
+                };
+                request.validate()?;
+                Ok(CliPlan::FindDefinition {
+                    color: args.color.unwrap_or_default(),
+                    mode: args.mode,
+                    home: args.home,
+                    request,
+                })
+            }
             CommandLine::Callers(args) => relationship_plan(args, &current_dir, Direction::In),
             CommandLine::Callees(args) => relationship_plan(args, &current_dir, Direction::Out),
             CommandLine::Rg(args) => Ok(CliPlan::Rg(args)),
@@ -1018,6 +1077,7 @@ impl Cli {
 fn action_for_flag(value: &OsStr) -> Option<&'static str> {
     match value.to_str()? {
         "--index" => Some("index"),
+        "--find-definition" => Some("find-definition"),
         "--callers" => Some("callers"),
         "--callees" => Some("callees"),
         "--status" => Some("status"),
@@ -1350,6 +1410,7 @@ fn query_option_with_value(value: &str) -> bool {
             | "--color"
             | "--limit"
             | "--hybrid"
+            | "--input"
             | "--fts"
             | "--vector"
             | "--refresh"
@@ -1366,6 +1427,7 @@ fn query_option_with_value(value: &str) -> bool {
             | "--type"
             | "-t"
             | "--type-not"
+            | "--kind"
             | "--category"
             | "--category-not"
             | "-T"
@@ -1381,6 +1443,7 @@ fn query_attached_option(value: &str) -> bool {
         || value.starts_with("--color=")
         || value.starts_with("--limit=")
         || value.starts_with("--hybrid=")
+        || value.starts_with("--input=")
         || value.starts_with("--fts=")
         || value.starts_with("--vector=")
         || value.starts_with("--refresh=")
@@ -1395,6 +1458,7 @@ fn query_attached_option(value: &str) -> bool {
         || value.starts_with("--iglob=")
         || value.starts_with("--type=")
         || value.starts_with("--type-not=")
+        || value.starts_with("--kind=")
         || value.starts_with("--category=")
         || value.starts_with("--category-not=")
         || value.starts_with("--hidden=")
@@ -1456,6 +1520,16 @@ fn context_refresh_policy(
 }
 
 fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
+    if args.input.is_some()
+        && (!args.values.is_empty()
+            || !args.hybrid_queries.is_empty()
+            || !args.fts.is_empty()
+            || !args.vector.is_empty()
+            || args.fuse
+            || args.prefer_symbol)
+    {
+        return Err(CliError::InputWithQuery);
+    }
     if args.force_direct && mode != ClientMode::Direct {
         return Err(CliError::ForceDirectMode);
     }
@@ -1472,6 +1546,15 @@ fn validate_query(args: &QueryArgs, mode: ClientMode) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+fn parse_definition_preview(value: &str) -> Result<DefinitionPreview, &'static str> {
+    match value {
+        "none" => Ok(DefinitionPreview::None),
+        "short" => Ok(DefinitionPreview::Short),
+        "full" => Ok(DefinitionPreview::Full),
+        _ => Err("expected none, short or full"),
+    }
 }
 
 fn relationship_plan(
@@ -1521,10 +1604,13 @@ fn query_plan(args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError
             query,
         }))
         .collect::<Vec<_>>();
-    if queries.is_empty() && routes.is_empty() {
+    if queries.is_empty() && routes.is_empty() && args.input.is_none() {
         return Err(CliError::MissingQuery);
     }
     let mut request = ContextOptions {
+        query_image: args.input.map(|path| QueryImage::Path {
+            path: resolve_from(&current_dir, Some(&path)),
+        }),
         queries,
         routes,
         fuse: args.fuse,
@@ -1577,6 +1663,7 @@ fn uses_path_lookup(args: &QueryArgs) -> bool {
         && args.refresh.is_none()
         && !args.check_workspace
         && args.symbol_types.is_empty()
+        && args.files.kinds.is_empty()
         && args.values.len() == 1
         && is_path_query(&args.values[0])
 }
@@ -1592,6 +1679,57 @@ fn is_path_query(query: &str) -> bool {
                 (1..=12).contains(&extension.len())
                     && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
             }))
+}
+
+fn parse_kind(value: &str) -> Result<CollectionKind, String> {
+    match value {
+        "text" => Ok(CollectionKind::Text),
+        "image" => Ok(CollectionKind::Image),
+        _ => Err("expected text or image (use --category code for source code)".into()),
+    }
+}
+
+fn parse_image_indexing(value: &str) -> Result<ImageIndexing, &'static str> {
+    match value {
+        "auto" => Ok(ImageIndexing::Auto),
+        "true" => Ok(ImageIndexing::Enabled),
+        "false" => Ok(ImageIndexing::Disabled),
+        _ => Err("expected auto, true or false"),
+    }
+}
+
+#[derive(Default)]
+struct EmbeddingModels {
+    default: Option<String>,
+    text: Option<String>,
+    image: Option<String>,
+}
+
+fn embedding_models(values: Vec<String>) -> Result<EmbeddingModels, CliError> {
+    let mut models = EmbeddingModels::default();
+    for value in values {
+        let (target, model) = match value.split_once('=') {
+            None => (&mut models.default, value.as_str()),
+            Some(("text", model)) => (&mut models.text, model),
+            Some(("image", model)) => (&mut models.image, model),
+            Some(_) => {
+                return Err(CliError::InvalidEmbedding(
+                    "expected MODEL, text=MODEL|default or image=MODEL|default".into(),
+                ));
+            }
+        };
+        if model.trim().is_empty() || model.contains('=') {
+            return Err(CliError::InvalidEmbedding(
+                "expected a non-empty model name".into(),
+            ));
+        }
+        if target.replace(model.trim().to_owned()).is_some() {
+            return Err(CliError::InvalidEmbedding(
+                "set the default and each collection's model at most once".into(),
+            ));
+        }
+    }
+    Ok(models)
 }
 
 fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliError> {
@@ -1610,9 +1748,10 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
         if args.rebuild
             || args.index_dir.is_some()
             || args.graph.is_some()
+            || args.image.is_some()
             || args.no_auto_code_filter
             || args.reset_paths
-            || args.embedding.is_some()
+            || !args.embedding.is_empty()
             || !args.fts.is_empty()
             || args.model_cache.is_some()
             || args.device.is_some()
@@ -1651,7 +1790,8 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             .map(|path| resolve_from(current_dir, Some(&path)))
             .collect()
     });
-    let embedding = args.embedding.map(|reference| EmbeddingModelSpec {
+    let models = embedding_models(args.embedding)?;
+    let embedding = models.default.map(|reference| EmbeddingModelSpec {
         reference,
         revision: None,
         cache_dir: args.model_cache.clone(),
@@ -1669,11 +1809,14 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
                 .map(|path| resolve_from(current_dir, Some(path))),
             rebuild: args.rebuild,
             graph_indexing: args.graph,
+            image_indexing: args.image,
             fts: args.fts.into_update()?,
             auto_code_filter: args.no_auto_code_filter.then_some(false),
             reset_paths: args.reset_paths,
             scan,
             embedding,
+            text_embedding: models.text,
+            image_embedding: models.image,
             allow_remote: args.allow_remote,
             api_key: args.api_key,
             endpoint: args.endpoint.clone(),
@@ -1828,6 +1971,8 @@ mod tests {
             vec!["zg", "--rg", "-e", "--rev", "--rev=main"],
             vec!["zg", "--rg", "--", "--rev"],
             vec!["zg", "--rg", "auth.ts"],
+            vec!["zg", "--input", "sample.png", "--rg"],
+            vec!["zg", "--rg", "-e", "--input", "--", "--kind"],
             vec!["zg", "--rg", "--files"],
             vec!["zg", "--files", "--rg"],
             vec!["zg", "--rg", "--files", "--null"],
@@ -3104,9 +3249,28 @@ mod tests {
     }
 
     #[test]
-    fn index_accepts_one_model_and_rejects_model_routes() {
+    fn index_accepts_one_default_and_one_override_per_collection() {
+        for models in [
+            ["one", "two"],
+            ["text=one", "text=default"],
+            ["image=one", "image=default"],
+            ["one", "code=two"],
+            ["one", "text=one=two"],
+            ["one", "text="],
+            ["one", "image="],
+        ] {
+            let cli = Cli::try_parse_from([
+                "zg",
+                "--index",
+                "--embedding",
+                models[0],
+                "--embedding",
+                models[1],
+            ])
+            .expect("parse");
+            assert!(cli.into_plan(PathBuf::from("/workspace")).is_err());
+        }
         for args in [
-            vec!["zg", "--index", "--embedding", "one", "--embedding", "two"],
             vec!["zg", "--index", "--embedding-route", "text=one"],
             vec!["zg", "--config", "model", "set", "one", "--content", "text"],
         ] {
@@ -3120,15 +3284,27 @@ mod tests {
             "--index",
             "--embedding",
             "local/potion-code-16m-v2",
+            "--embedding",
+            "text=local/bekko-256-int8",
+            "--embedding",
+            "image=qwen/qwen3-vl-embedding",
             "--device",
             "cpu",
         ])
-        .expect("parse one model")
+        .expect("parse models")
         .into_plan(PathBuf::from("/workspace"))
-        .expect("single model plan")
+        .expect("text and image model plan")
         else {
             panic!("index");
         };
+        assert_eq!(
+            request.text_embedding.as_deref(),
+            Some("local/bekko-256-int8")
+        );
+        assert_eq!(
+            request.image_embedding.as_deref(),
+            Some("qwen/qwen3-vl-embedding")
+        );
         let model = request.embedding.expect("selected model");
         assert_eq!(model.reference, "local/potion-code-16m-v2");
         assert_eq!(model.device, super::Device::Cpu);
@@ -3368,6 +3544,45 @@ mod tests {
     }
 
     #[test]
+    fn image_indexing_distinguishes_saved_policy_from_explicit_auto() {
+        use super::ImageIndexing;
+
+        for (flag, expected) in [
+            (None, None),
+            (Some("--image"), Some(ImageIndexing::Enabled)),
+            (Some("--image=true"), Some(ImageIndexing::Enabled)),
+            (Some("--image=false"), Some(ImageIndexing::Disabled)),
+            (Some("--image=auto"), Some(ImageIndexing::Auto)),
+        ] {
+            let args = ["zg", "--index"].into_iter().chain(flag).chain(["repo"]);
+            let CliPlan::Index {
+                operation: IndexOperation::Build(options),
+                ..
+            } = Cli::try_parse_from(args)
+                .expect("image setting")
+                .into_plan(std::env::temp_dir())
+                .expect("index plan")
+            else {
+                panic!("index");
+            };
+            assert_eq!(options.image_indexing, expected);
+            assert!(options.root.expect("root").ends_with("repo"));
+        }
+        assert!(Cli::try_parse_from(["zg", "--index", "--image=off"]).is_err());
+        let drop = Cli::try_parse_from(["zg", "--index", "--drop", "--image=auto"])
+            .expect("argument shape");
+        assert!(matches!(
+            drop.into_plan(std::env::temp_dir()),
+            Err(CliError::DropWithIndexOptions)
+        ));
+        let query = Cli::try_parse_from(["zg", "needle", "--image=false"]).expect("query syntax");
+        assert!(matches!(
+            query.into_plan(std::env::temp_dir()),
+            Err(CliError::UnknownQueryOption(_))
+        ));
+    }
+
+    #[test]
     fn graph_indexing_preserves_explicit_values_and_omission() {
         for (flags, expected) in [
             (vec![], None),
@@ -3446,6 +3661,129 @@ mod tests {
         };
         assert_eq!(request.root, Some(PathBuf::from("/workspace/repo")));
         assert!(Cli::try_parse_from(["zg", "--index", "repo", "--name", "docs"]).is_err());
+    }
+
+    #[test]
+    fn image_queries_resolve_the_input_on_the_caller_and_preserve_target_filters() {
+        for mode in ["direct", "server"] {
+            let CliPlan::Query {
+                request,
+                path_lookup,
+                ..
+            } = plan(&[
+                "zg",
+                "--input",
+                "photos/bike.png",
+                "--mode",
+                mode,
+                "--kind",
+                "image",
+                "-g",
+                "*.jpg",
+            ])
+            else {
+                panic!("image query plan");
+            };
+            assert!(!path_lookup);
+            assert_eq!(
+                request.query_image,
+                Some(super::QueryImage::Path {
+                    path: std::env::temp_dir().join("photos/bike.png"),
+                })
+            );
+            assert_eq!(request.target_kinds, [super::CollectionKind::Image]);
+            assert_eq!(request.filter.globs[0].pattern, "*.jpg");
+        }
+        let CliPlan::Query { request, .. } = plan(&["zg", "--input=bike.png"]) else {
+            panic!("image query plan");
+        };
+        assert!(request.query_image.is_some());
+        assert!(request.target_kinds.is_empty());
+
+        let CliPlan::Query {
+            request,
+            path_lookup,
+            ..
+        } = plan(&["zg", "bike.png"])
+        else {
+            panic!("path lookup plan");
+        };
+        assert!(request.query_image.is_none());
+        assert!(path_lookup);
+    }
+
+    #[test]
+    fn index_distinguishes_default_model_from_collection_updates() {
+        let parse = |model| {
+            let CliPlan::Index {
+                operation: IndexOperation::Build(request),
+                ..
+            } = plan(&["zg", "--index", "--embedding", model])
+            else {
+                panic!("index plan");
+            };
+            request
+        };
+        let default = parse("qwen/qwen3-vl-embedding");
+        assert_eq!(
+            default.embedding.expect("default").reference,
+            "qwen/qwen3-vl-embedding"
+        );
+        assert!(default.text_embedding.is_none());
+        assert!(default.image_embedding.is_none());
+
+        let text = parse("text=qwen/qwen3-vl-embedding");
+        assert!(text.embedding.is_none());
+        assert_eq!(
+            text.text_embedding.as_deref(),
+            Some("qwen/qwen3-vl-embedding")
+        );
+        assert!(text.image_embedding.is_none());
+        assert_eq!(
+            parse("text=default").text_embedding.as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            parse("image=default").image_embedding.as_deref(),
+            Some("default")
+        );
+        let image = parse("image=local/embeddinggemma-2");
+        assert!(image.embedding.is_none());
+        assert!(image.text_embedding.is_none());
+        assert_eq!(
+            image.image_embedding.as_deref(),
+            Some("local/embeddinggemma-2")
+        );
+    }
+
+    #[test]
+    fn code_is_a_category_in_the_text_collection() {
+        let CliPlan::Query { request, .. } =
+            plan(&["zg", "--kind", "text", "--category", "code", "search terms"])
+        else {
+            panic!("text query");
+        };
+        assert_eq!(request.target_kinds, [super::CollectionKind::Text]);
+        assert_eq!(request.filter.categories, [super::FileCategory::Code]);
+        assert!(Cli::try_parse_from(["zg", "--kind", "code", "search terms"]).is_err());
+    }
+
+    #[test]
+    fn image_input_rejects_text_routes_and_text_only_modes() {
+        for args in [
+            vec!["--input", "sample.png", "words"],
+            vec!["--fts", "words", "--input", "sample.png"],
+            vec!["--vector", "words", "--input", "sample.png"],
+            vec!["--hybrid", "words", "--input", "sample.png"],
+            vec!["--input", "sample.png", "--fuse"],
+            vec!["--input", "sample.png", "--prefer-symbol"],
+        ] {
+            let error = Cli::try_parse_from(std::iter::once("zg").chain(args.iter().copied()))
+                .expect("valid flags")
+                .into_plan(std::env::temp_dir())
+                .expect_err("conflicting image flags");
+            assert!(matches!(error, super::CliError::InputWithQuery), "{args:?}");
+        }
     }
 
     #[test]

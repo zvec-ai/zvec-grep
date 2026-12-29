@@ -5,7 +5,7 @@ mod support;
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
 };
 
 use super::{
@@ -178,7 +178,9 @@ fn rank_with_policy(
     observation: Option<&mut StageTraceCollector>,
 ) -> Vec<SearchHit> {
     let result_count = selection.limit.min(hits.len());
-    let is_code = |hit: &SearchHit| hit.entity.content().kind() == ContentKind::Code;
+    // Reference images carry no lexical evidence for code-specific ranking.
+    let is_code =
+        |hit: &SearchHit| !routes.is_empty() && hit.entity.content().kind() == ContentKind::Code;
     // Stage diagnostics also report static ranks below the result cutoff.
     let slot_count = if observation.is_some() {
         hits.len()
@@ -248,11 +250,34 @@ fn score_code(
         vec![0.0; hits.len()]
     };
     let prefer_behavioral = query.prefers_behavioral_symbols();
+    let direct_symbol_queries = hits
+        .iter()
+        .map(|hit| match hit.entity.metadata() {
+            Some(EntityMetadata::Code(code)) => query.directly_named_query_indices(code),
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let non_test_direct_queries = roles
+        .iter()
+        .zip(&direct_symbol_queries)
+        .filter(|(role, _)| !role.tests)
+        .flat_map(|(_, matched)| matched.iter().copied())
+        .collect::<HashSet<_>>();
     let mut scored = hits
         .into_iter()
         .zip(roles)
         .zip(lexical_bonuses)
-        .map(|((hit, roles), lexical_bonus)| {
+        .zip(direct_symbol_queries)
+        .map(|(((hit, roles), lexical_bonus), matched_queries)| {
+            let mut candidate_overrides = overrides;
+            // Waive the test-path penalty for an exact symbol lookup unless a
+            // non-test candidate also matches the same full query directly.
+            if matched_queries
+                .iter()
+                .any(|index| !non_test_direct_queries.contains(index))
+            {
+                candidate_overrides.tests = true;
+            }
             let path = hit.file.relative_path().display().to_string();
             let (symbol_match, symbol_bonus, definition_bonus, file_decay, is_value) =
                 match hit.entity.metadata() {
@@ -284,7 +309,7 @@ fn score_code(
             let static_score = (base
                 + (symbol_bonus + definition_bonus + path_bonus + lexical_bonus)
                     .min(policy.bonus_cap))
-                * roles.factor(overrides)
+                * roles.factor(candidate_overrides)
                 * value_factor;
             Scored {
                 hit,
@@ -303,7 +328,7 @@ fn score_code(
                 support_bonus: 0.0,
                 support_count: 0,
                 roles,
-                overrides,
+                overrides: candidate_overrides,
             }
         })
         .collect::<Vec<_>>();
