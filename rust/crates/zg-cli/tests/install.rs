@@ -220,24 +220,26 @@ fn omp_detects_the_executable_and_respects_profile_precedence() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("permissions");
     }
-    let shared = home.join("custom");
-    fs::create_dir(&shared).expect("existing agent dir");
-    let output = run_ok(
-        omp_command(home, "--install", "auto")
-            .env("PI_CODING_AGENT_DIR", &shared)
-            .env("PATH", bin)
+    let command = |action: &str, target: &str| {
+        let mut command = omp_command(home, action, target);
+        command
+            .env("PATH", &bin)
             .env("PATHEXT", ".CMD;.EXE")
             .env("QODER_IDE_EXECUTABLE", home.join("missing"))
             .env("VSCODE_USER_DIR", home.join("missing-profile"))
-            .env("GROK_HOME", home.join("missing-home")),
-    );
+            .env("GROK_HOME", home.join("missing-home"));
+        command
+    };
+    let shared = home.join("custom");
+    fs::create_dir(&shared).expect("existing agent dir");
+    let output = run_ok(command("--install", "auto").env("PI_CODING_AGENT_DIR", &shared));
     assert!(output.contains("Oh My Pi"));
     assert_eq!(
         json(&shared.join("mcp.json"))["mcpServers"]["zvec_grep"]["timeout"],
         600_000
     );
     let profile = |name: &str| {
-        let mut command = omp_command(home, "--install", "omp");
+        let mut command = command("--install", "omp");
         command
             .env("PI_CODING_AGENT_DIR", &shared)
             .env("PI_CONFIG_DIR", ".custom")
@@ -249,13 +251,38 @@ fn omp_detects_the_executable_and_respects_profile_precedence() {
     assert!(home.join(".custom/profiles/work/agent/mcp.json").is_file());
     assert!(!home.join(".custom/profiles/old").exists());
     assert!(!profile("../bad").output().expect("zg").status.success());
-    run_ok(profile("default").env(
-        "PI_CODING_AGENT_DIR",
-        home.join(".custom/profiles/old/agent"),
-    ));
-    assert!(home.join(".custom/agent/mcp.json").is_file());
     run_ok(profile("").env("PI_CODING_AGENT_DIR", "~/literal"));
     assert!(home.join("~/literal/mcp.json").is_file());
+
+    let inherited = home.join(".custom/profiles/old/agent");
+    fs::create_dir_all(&inherited).expect("inactive profile");
+    let reset = |action: &str, target: &str| {
+        let mut command = command(action, target);
+        command
+            .env("PI_CODING_AGENT_DIR", &inherited)
+            .env("PI_CONFIG_DIR", ".custom")
+            .env("PI_PROFILE", "old")
+            .env("OMP_PROFILE", "default");
+        command
+    };
+    run_ok(&mut reset("--install", "auto"));
+    let active = home.join(".custom/agent/mcp.json");
+    assert_eq!(json(&active)["mcpServers"]["zvec_grep"]["timeout"], 600_000);
+    assert!(!inherited.join("mcp.json").exists());
+    assert!(!inherited.join("AGENTS.md").exists());
+
+    run_ok(&mut reset("--install", "pi"));
+    let config = inherited.join("mcp.json");
+    let rules = inherited.join("AGENTS.md");
+    let server = fs::read(&config).expect("explicit config");
+    let guidance = fs::read(&rules).expect("explicit guidance");
+    run_ok(&mut reset("--uninstall", "auto"));
+    assert!(json(&active)["mcpServers"].get("zvec_grep").is_none());
+    assert_eq!(fs::read(config).expect("config"), server);
+    assert_eq!(fs::read(rules).expect("rules"), guidance);
+
+    run_ok(&mut reset("--install", "omp"));
+    assert!(json(&active)["mcpServers"]["zvec_grep"].is_object());
 }
 
 fn kiro_command(home: &Path, action: &str, target: &str) -> Command {
