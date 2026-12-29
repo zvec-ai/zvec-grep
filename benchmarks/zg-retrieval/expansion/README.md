@@ -27,8 +27,8 @@ runner and combined report free of repeated suite-specific constants.
   webpack, Vue, Apache POI, StyleCopAnalyzers, s2n-tls and OPA. The twenty
   tasks span Go, Python, Rust, JavaScript, TypeScript, Java, C# and C. Each
   exact preimage revision is indexed separately. Original `positive_units`
-  remain in `data/quarry20.json`; file metrics project their unique paths.
-  A result must cover all lines of the target function in the same file.
+  remain in `data/quarry20.json`. The reviewed projection below also covers
+  declarations, comments and the call site that constructs an error.
 - **DuRetrieval / Chinese web search dev:** ten original Chinese queries sampled
   at equal positions in the sorted dev-query IDs. All 100,001 passages in the
   pinned [C-MTEB DuRetrieval](https://huggingface.co/datasets/C-MTEB/DuRetrieval)
@@ -106,41 +106,43 @@ capture or scoring rules.
 | Suite | File Gold | Entity Gold |
 | --- | --- | --- |
 | BEIR | Original positive document qrels | Original SciFact evidence sentences where available, LLM-annotated evidence spans for NFCorpus and FiQA, and the paired ArguAna argument body |
-| DuRetrieval | Original positive passage qrels | LLM-annotated answer spans within the published passages |
-| Quarry | Unique paths of original positive units | Original function ranges on the pinned preimage, with indentation and separators outside the function excluded |
+| DuRetrieval | Original positive passage qrels and one reviewed addition | Verified answer spans in the pinned passages |
+| Quarry | Unique paths of reviewed units | Verified source ranges on the pinned preimage |
 
-ZG's [Gold manifests](gold/) are assembled, annotated, and checked with LLM
-assistance against the pinned data above. Entity scores are diagnostic, not
-independently human-validated results.
+Quarry and DuRetrieval score the same calls twice. **Published** uses the
+original labels and allows suffix matches for File scores only. **Reviewed**
+uses corrected labels and exact relative paths. Entity matches always require
+an exact path. Each metric averages the eligible queries it can score.
+Completion, latency and stability include all queries.
 
-The manifests record original labels, source file and span checksums, and
-`unresolved` reasons for targets that cannot be established. Source locks bind
-the query, original labels and corpus version. This section defines annotation
-rules; manifest hashes and Git commits identify each generated Gold version.
-Unresolved targets do not enter Entity scoring. A case without any established
-Entity target remains unscored.
+- **Quarry** runs all 20 queries. [Gold v2](gold/corrections-quarry-v2.json)
+  excludes #5 and #19 from reviewed quality and stage means because the pinned
+  source contradicts their premises. [Gold v3](gold/corrections-quarry-v3.json)
+  revises API evidence and retains the same 18 eligible queries.
+- **[DuRetrieval v2](gold/corrections-duretrieval-v2.json)** adds one passage and
+  marks one address unresolved for Entity scoring. For the two revised queries,
+  AI review checked 43 distinct top-ten passages across all modes and repetitions
+  at `e676a45c`, with mode, rank and IDs hidden. The addition needs owner review.
 
-Each pilot reads its Gold manifest from `gold/<suite>.json`. Reports record the
-whole-file hash as the Gold identity.
+The [Gold manifests](gold/) record file and span checksums and reasons for
+unresolved targets. Each correction pins the preceding version by SHA-256.
+The runner verifies original and revised source ranges before indexing and
+reports both Gold identities. Entity scores are diagnostic. The AI-assisted
+labels lack independent human validation and may omit relevant evidence.
 
 BEIR writes a title and a blank line before the body. DuRetrieval writes the
 unchanged passage. The runner checks these materialized bytes before indexing.
 Gold and reports stay outside the searchable corpus.
 
-File Recall uses all original positive paths with the same ranking and
-aggregation rules as the existing File scores. Entity metrics are diagnostic.
-The scored targets cover the established evidence within the published positives.
-Recall uses these recorded targets as its denominator; no exhaustive review of
-the full corpus is required. Known gaps remain in `unresolved`. Some
-Quarry questions ask for declarations or parts of a code path beyond the
-published functions. The Entity scores measure coverage of those published
-functions.
+File Recall counts unique labeled paths. Entity Recall counts verified targets.
+Queries with no verified Entity target remain unscored at that level.
 
 BEIR has 22 verified Entity targets. The cited abstracts for SciFact claims
 `1`, `268`, `552`, `702`, `830` and `975` do not establish the stated
 claim-specific evidence. These cases still count for File and are unscored at
 Entity level. DuRetrieval has 48 verified answer ranges. All ten questions have
-Entity Gold. Quarry keeps all 107 published positive functions.
+Entity Gold. Quarry retains all 107 published functions. Of the 105 ranges
+in v3, 102 are eligible (108 of 111 in v2).
 
 SciFact preserves every original evidence group: claim `436` accepts sentence
 `1` or `2`; `1274` accepts both `4` and `5`, or `7`. Claim `137` requires `7`
@@ -162,12 +164,9 @@ across results; separate spans in an evidence group can. See the
 [matching rules](../../docs/benchmark-gold-authoring-and-matching.md) for
 ranking, aggregation and missing evidence.
 
-Pilot report schema 3 binds the Gold and scoring rules and saves per-call
-source coordinates. Comparisons recheck both sides with the same Gold and rules.
-BEIR Gold schema 2 stores alternative groups and individual sentence spans.
-BEIR and DuRetrieval retain scoring v2. Quarry scoring v3 replaces byte
-containment with line containment. Rescore both candidates from saved line
-ranges before comparing them. Keep prior scores under their original rules.
-Historical schema 2 reports retain their File metrics. To add Entity metrics to
-an older run, use its saved full responses and pinned source to verify the
-ranges, or rerun both versions. Record which method produced the scores.
+Pilot report schema 4 records output size and source coordinates per successful
+call. Entity scoring uses v3 for Quarry and v2 for BEIR and DuRetrieval.
+Single-run validation accepts schema 2 File scores and schema 3 reports with
+the matching Entity rules. Compare versions using identical Gold and scoring
+rules. Rescore saved responses against pinned sources or rerun both versions
+and record the method. Rankings alone cannot locate new evidence.

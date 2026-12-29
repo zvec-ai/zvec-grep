@@ -32,7 +32,7 @@ export function rankingSignature(items) {
 export function summarizeRepeatedQuality(
   calls,
   targets,
-  { includeFileRecall = false } = {},
+  { includeFileRecall = false, exactPaths = false } = {},
 ) {
   assert.equal(calls.length, 5, "quality requires five calls per query/mode");
   assert.deepEqual(
@@ -43,8 +43,8 @@ export function summarizeRepeatedQuality(
   const scores = calls.map((call) => {
     assert.ok(Array.isArray(call.items), "missing public ranked items");
     return {
-      file: scoreFileRetrieval(call.items, targets),
-      ndcg: scoreNdcg(call.items, targets),
+      file: scoreFileRetrieval(call.items, targets, { exactPaths }),
+      ndcg: scoreNdcg(call.items, targets, { exactPaths }),
     };
   });
   const rankings = new Set(calls.map((call) => rankingSignature(call.items)));

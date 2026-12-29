@@ -57,6 +57,12 @@ impl ResolutionSnapshot {
         }
     }
 
+    /// Replaces resolved import scopes from updated `resolved` import edges
+    /// without rebuilding the symbol or path projections.
+    pub(crate) fn refresh_imports(&mut self, resolved_imports: Vec<(u32, String)>) {
+        self.imports = import_scopes(resolved_imports, &self.owners, &self.paths.indexed);
+    }
+
     pub(crate) fn is_conditional(&self, entity_id: &str) -> bool {
         self.conditional_entities.contains(entity_id)
     }

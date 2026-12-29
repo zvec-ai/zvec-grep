@@ -61,8 +61,11 @@ function validateTarget(target) {
       );
 }
 
-function firstTargetRank(items, target) {
+function firstTargetRank(items, target, exactPaths) {
   for (const item of items) {
+    // New pilot reports use the same repository-relative paths as Entity Gold.
+    // Only legacy reports may use the reference scorer's suffix matching.
+    if (exactPaths && item.path !== target.path) continue;
     // Public non-text results can satisfy a file-only target. They cannot
     // establish overlap with an explicitly annotated source line interval.
     if (hasSpan(target) && item.range?.kind !== "text") continue;
@@ -80,10 +83,10 @@ function firstTargetRank(items, target) {
 }
 
 /** Upstream target_rank takes the FIRST matching result, not every same-file chunk. */
-export function targetRank(items, target) {
+export function targetRank(items, target, { exactPaths = false } = {}) {
   validateItems(items);
   validateTarget(target);
-  return firstTargetRank(items, target);
+  return firstTargetRank(items, target, exactPaths);
 }
 
 /** Exact binary-rank port of upstream metrics.ndcg_at_k, without group reassignment. */
@@ -108,11 +111,13 @@ export function ndcgAtK(relevantRanks, nRelevant, k) {
  * Input item order/ranks are native: repeated files are never compacted away.
  * Source text, outline, snippets and retrieval scores are deliberately not read.
  */
-export function scoreNdcg(items, targets) {
+export function scoreNdcg(items, targets, { exactPaths = false } = {}) {
   validateItems(items);
   assert.ok(Array.isArray(targets), "nDCG requires a target array");
   targets.forEach(validateTarget);
-  const targetRanks = targets.map((target) => firstTargetRank(items, target));
+  const targetRanks = targets.map((target) =>
+    firstTargetRank(items, target, exactPaths),
+  );
   const relevantRanks = targetRanks.filter((rank) => rank !== null);
   return {
     ndcg_at_10: ndcgAtK(relevantRanks, targets.length, 10),
