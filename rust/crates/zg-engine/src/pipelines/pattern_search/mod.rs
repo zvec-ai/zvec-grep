@@ -1,5 +1,6 @@
 //! Structured pattern queries, extracted sources and engine diagnostics.
 
+mod candidates;
 mod diagnostics;
 pub(crate) mod extracted;
 pub(crate) mod files;
@@ -27,6 +28,7 @@ use ripgrep::{
 };
 use tokio::sync::Semaphore;
 
+pub(crate) use self::candidates::Candidate;
 use self::diagnostics::diagnostics;
 use self::matches::{Hits, trim_line_terminator};
 use self::types::{DeferredSources, PatternMatch, PatternSearchReply, PatternSearchRequest};
@@ -103,9 +105,45 @@ impl PatternSearchService {
     async fn execute(
         &self,
         root: &Path,
-        mut request: PatternSearchRequest,
+        request: PatternSearchRequest,
         fallback: Option<Arc<Plan>>,
     ) -> EngineResult<PatternSearchReply> {
+        self.run_search(root, request, move |root, mut request, threads| {
+            if request.revision.is_some() {
+                let threads = request
+                    .options
+                    .matching
+                    .threads
+                    .filter(|n| *n > 0)
+                    .unwrap_or(threads);
+                let plan = compile(root, &request, threads)?;
+                return revision::search(root, &request, &plan);
+            }
+            let paths = check_paths(root, &request.paths);
+            if (request.paths_selected || !request.paths.is_empty()) && paths.existing.is_empty() {
+                return Ok(empty_reply(root, &request, &paths));
+            }
+            if let Some(plan) = fallback {
+                return search_sync(root, &request, &paths, plan, Some(&paths.existing));
+            }
+            let threads = worker_threads_for_search(root, &request, threads);
+            request.paths.clone_from(&paths.existing);
+            let mut plan = compile(root, &request, threads)?;
+            if !plan.matches_possible() {
+                return Ok(empty_reply(root, &request, &paths));
+            }
+            plan.filter_entry(workspace_filter(root, &request.paths)?);
+            search_sync(root, &request, &paths, Arc::new(plan), None)
+        })
+        .await
+    }
+
+    async fn run_search<T: Send + 'static>(
+        &self,
+        root: &Path,
+        mut request: PatternSearchRequest,
+        run: impl FnOnce(&Path, PatternSearchRequest, usize) -> EngineResult<T> + Send + 'static,
+    ) -> EngineResult<T> {
         if request.patterns.is_empty() && request.options.matching.pattern_files.is_empty() {
             return Err(EngineError::invalid_argument(
                 "pattern search requires a pattern or pattern file",
@@ -132,31 +170,7 @@ impl PatternSearchService {
             // Cancellation must not release admission until the worker exits.
             let _search_slot = search_slot;
             check_cancelled(&request)?;
-            if request.revision.is_some() {
-                let threads = request
-                    .options
-                    .matching
-                    .threads
-                    .filter(|n| *n > 0)
-                    .unwrap_or(threads);
-                let plan = compile(&root, &request, threads)?;
-                return revision::search(&root, &request, &plan);
-            }
-            let paths = check_paths(&root, &request.paths);
-            if (request.paths_selected || !request.paths.is_empty()) && paths.existing.is_empty() {
-                return Ok(empty_reply(&root, &request, &paths));
-            }
-            if let Some(plan) = fallback {
-                return search_sync(&root, &request, &paths, plan, Some(&paths.existing));
-            }
-            let threads = worker_threads_for_search(&root, &request, threads);
-            request.paths.clone_from(&paths.existing);
-            let mut plan = compile(&root, &request, threads)?;
-            if !plan.matches_possible() {
-                return Ok(empty_reply(&root, &request, &paths));
-            }
-            plan.filter_entry(workspace_filter(&root, &request.paths)?);
-            search_sync(&root, &request, &paths, Arc::new(plan), None)
+            run(&root, request, threads)
         })
         .await
     }
@@ -223,6 +237,50 @@ fn check_cancelled(request: &PatternSearchRequest) -> Result<(), EngineError> {
     }
 }
 
+fn collect_workspace<P: ripgrep::Reporter + Clone + Send, T: Clone + Send>(
+    root: &Path,
+    request: &PatternSearchRequest,
+    plan: &Plan,
+    selected_files: Option<&[PathBuf]>,
+    worker: SearchWorker<P>,
+    append: fn(&mut P, &Path, &Path, &mut Vec<T>),
+) -> EngineResult<(Vec<T>, Vec<PathBuf>)> {
+    let files = Mutex::new(Vec::new());
+    let matches = zg_pattern::collect_files(
+        plan,
+        selected_files,
+        worker,
+        |worker, entry, hits| {
+            check_cancelled(request)?;
+            if entry.file_type().is_some_and(|kind| kind.is_file())
+                && request
+                    .file_filter
+                    .is_none_or(|filter| filter(entry.path()))
+                && within_size_limit(entry, request.options.max_file_size_bytes)
+                    .map_err(|error| EngineError::storage_failure(error.to_string()))?
+                && matches_modified_time(entry.path(), request)
+                && (selected_files.is_some() || !collect_extracted_source(entry.path(), &files)?)
+            {
+                let path = entry.path();
+                search_file(path, worker, request)?;
+                append(
+                    worker.printer(),
+                    path,
+                    path.strip_prefix(root).unwrap_or(path),
+                    hits,
+                );
+            }
+            Ok(())
+        },
+        EngineError::storage_failure,
+    )?;
+    check_cancelled(request)?;
+    let paths = files
+        .into_inner()
+        .map_err(|_| EngineError::internal("Extracted source path collector was poisoned"))?;
+    Ok((matches, paths))
+}
+
 fn search_sync(
     root: &Path,
     request: &PatternSearchRequest,
@@ -231,26 +289,14 @@ fn search_sync(
     selected_files: Option<&[PathBuf]>,
 ) -> EngineResult<PatternSearchReply> {
     let truncated = Arc::new(AtomicBool::new(false));
-    let files = Mutex::new(Vec::new());
-    let mut matches = zg_pattern::collect_files(
+    let (mut matches, paths) = collect_workspace(
+        root,
+        request,
         &plan,
         selected_files,
         worker(&plan, request, &truncated)?,
-        |worker, entry, hits| {
-            check_cancelled(request)?;
-            if entry.file_type().is_some_and(|kind| kind.is_file())
-                && within_size_limit(entry, request.options.max_file_size_bytes)
-                    .map_err(|error| EngineError::storage_failure(error.to_string()))?
-                && matches_modified_time(entry.path(), request)
-                && (selected_files.is_some() || !collect_extracted_source(entry.path(), &files)?)
-            {
-                search_file(root, entry.path(), worker, request, hits)?;
-            }
-            Ok(())
-        },
-        EngineError::storage_failure,
+        Hits::append,
     )?;
-    check_cancelled(request)?;
     matches.sort_by(|left, right| {
         left.relative_path().cmp(right.relative_path()).then(
             left.range
@@ -267,9 +313,6 @@ fn search_sync(
     // Read context only for retained matches. Git expands from its original blob.
     expand_context(&mut matches, request);
     check_cancelled(request)?;
-    let paths = files
-        .into_inner()
-        .map_err(|_| EngineError::internal("Extracted source path collector was poisoned"))?;
     Ok(PatternSearchReply {
         root: root.to_path_buf(),
         deferred: (!paths.is_empty()).then_some(DeferredSources { paths, plan }),
@@ -457,12 +500,10 @@ fn unicode_bom(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"\0\0\xfe\xff")
 }
 
-fn search_file(
-    root: &Path,
+fn search_file<P: ripgrep::Reporter>(
     path: &Path,
-    worker: &mut SearchWorker<Hits>,
+    worker: &mut SearchWorker<P>,
     request: &PatternSearchRequest,
-    results: &mut Vec<PatternMatch>,
 ) -> EngineResult<()> {
     let result = (|| {
         let mut reader = io::BufReader::new(CancellableReader {
@@ -488,9 +529,6 @@ fn search_file(
     result.map_err(|error| {
         EngineError::from_io(format!("failed to search {}", path.display()), &error)
     })?;
-    worker
-        .printer()
-        .append(path, path.strip_prefix(root).unwrap_or(path), results);
     Ok(())
 }
 

@@ -27,8 +27,8 @@ use crate::{
         ChunkOptions, TextSource, extract, rust_file_modules, supports_symbol_extraction,
     },
     pipelines::pattern_search::{
-        PatternSearchService,
-        types::{PatternMatch, PatternSearchRequest, ScanOptions},
+        Candidate, PatternSearchService,
+        types::{PatternSearchRequest, ScanOptions},
     },
     utils::decode_text,
 };
@@ -47,11 +47,12 @@ pub(super) async fn search(
     // A literal dotted name also contains its final component.
     let name = &dotted.as_ref().unwrap_or(&literal).0;
     let request = candidate_request(name, options);
-    let reply = pattern.search(root, &request).await?;
-    let mut files = reply.matches;
+    let (mut files, diagnostics) = pattern
+        .search_candidates(root, request, looks_like_declaration)
+        .await?;
     let mut scan = SourceScan {
         root: root.to_owned(),
-        incomplete: reply.diagnostics.skipped_non_utf8_paths.is_some(),
+        incomplete: diagnostics.skipped_non_utf8_paths.is_some(),
         visited: 0,
         bytes: Vec::new(),
         modules: HashMap::new(),
@@ -61,7 +62,6 @@ pub(super) async fn search(
     let signal = options.signal.clone().unwrap_or_default().child_token();
     let _guard = signal.clone().drop_guard();
     tokio::task::spawn_blocking(move || {
-        files.retain(|file| supports_symbol_extraction(&formats_for_path(file.relative_path())));
         prioritize_candidates(&mut files, dotted.as_ref().unwrap_or(&literal));
         let mut matches = Vec::new();
         let mut qualified = Vec::new();
@@ -73,17 +73,17 @@ pub(super) async fn search(
                 scan.incomplete = true;
                 break;
             }
-            let Some(text) = scan.read(file.absolute_path())? else {
+            let Some(text) = scan.read(&scan.root.join(&file.relative_path))? else {
                 continue;
             };
-            let formats = formats_for_path(file.relative_path());
+            let formats = formats_for_path(&file.relative_path);
             // Qt translation catalogs also use .ts. Parsing their XML as
             // TypeScript produces costly error recovery and spurious symbols.
             if formats.contains(&FileFormat::TypeScript) && text.trim_start().starts_with("<?xml") {
                 continue;
             }
             let source = TextSource {
-                relative_path: file.relative_path(),
+                relative_path: &file.relative_path,
                 formats: &formats,
                 text: &text,
             };
@@ -91,10 +91,10 @@ pub(super) async fn search(
                 let Some(EntityMetadata::Code(code)) = entity.metadata else {
                     continue;
                 };
-                let out = if scan.is_match(file.relative_path(), &code, &literal)? {
+                let out = if scan.is_match(&file.relative_path, &code, &literal)? {
                     &mut matches
                 } else if let Some(query) = &dotted
-                    && scan.is_match(file.relative_path(), &code, query)?
+                    && scan.is_match(&file.relative_path, &code, query)?
                 {
                     &mut qualified
                 } else if matches_relative_cpp(&code, &symbol) {
@@ -103,7 +103,7 @@ pub(super) async fn search(
                     continue;
                 };
                 if let Some(symbol) =
-                    describe_symbol(&code, file.relative_path(), &entity.source_range)
+                    describe_symbol(&code, &file.relative_path, &entity.source_range)
                 {
                     insert_match(out, limit, symbol, code, &entity.content, mode);
                 }
@@ -274,6 +274,7 @@ fn candidate_request(name: &str, options: &DefinitionOptions) -> PatternSearchRe
     PatternSearchRequest {
         signal: options.signal.clone(),
         patterns: vec![name.to_owned()],
+        file_filter: Some(|path| supports_symbol_extraction(&formats_for_path(path))),
         options: ScanOptions {
             matching: RgOptions {
                 fixed_strings: true,
@@ -298,17 +299,7 @@ fn candidate_request(name: &str, options: &DefinitionOptions) -> PatternSearchRe
 
 // Common names can match thousands of uses before their definition in path order.
 // Hints change which files get parsed, never which entities qualify as definitions.
-fn prioritize_candidates(files: &mut Vec<PatternMatch>, (name, scope): &(String, Option<String>)) {
-    // Lexical results are ordered by path and position. Keep one hint per file.
-    files.dedup_by(|later, first| {
-        if later.relative_path() != first.relative_path() {
-            return false;
-        }
-        if looks_like_declaration(later.content(), name) {
-            std::mem::swap(first, later);
-        }
-        true
-    });
+fn prioritize_candidates(files: &mut [Candidate], (name, scope): &(String, Option<String>)) {
     if files.len() <= MAX_FILES {
         return;
     }
@@ -325,12 +316,12 @@ fn prioritize_candidates(files: &mut Vec<PatternMatch>, (name, scope): &(String,
         .map(normalize);
     files.sort_by_cached_key(|file| {
         let stem = file
-            .relative_path()
+            .relative_path
             .file_stem()
             .and_then(|s| s.to_str())
             .map(normalize);
         let named = stem.is_some_and(|stem| stem == symbol || owner.as_ref() == Some(&stem));
-        (!named, !looks_like_declaration(file.content(), name))
+        (!named, !file.preferred)
     });
 }
 

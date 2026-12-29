@@ -113,6 +113,7 @@ impl DirectSearchService {
             revision: options.revision,
             patterns: normalized.patterns,
             paths_selected: use_entity_ranges,
+            file_filter: None,
             paths,
             limit: options.limit,
             options: ScanOptions {
