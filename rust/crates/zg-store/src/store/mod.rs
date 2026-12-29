@@ -23,19 +23,27 @@ use crate::utils::{
     sync_directory,
 };
 
+#[cfg(feature = "zvec")]
 use super::{
-    directories::{Directories, DirectoriesTable},
-    entities::{Entities, EntitiesTable},
-    files::{Files, FilesTable},
-    fragments::{self, Fragments, FragmentsTable},
+    directories::Directories,
+    entities::Entities,
+    files::Files,
+    fragments::Fragments,
+    zvec::{WAL_RECOVERY_REQUIRED, initialize, recover_collection},
+};
+use super::{
+    directories::DirectoriesTable,
+    entities::EntitiesTable,
+    files::FilesTable,
+    fragments::{self, FragmentsTable},
     graph::{self, OpenMode, SqliteGraphStorage},
     sqlite,
     types::{
         IndexedFragment, StorageBackend, StorageSearchFilter, StorageSearchHit, StoredEntity,
         StoredFileAttributes, StoredSearchData, WorkspaceIndexStorageOptions,
     },
-    zvec::{WAL_RECOVERY_REQUIRED, corrupt, initialize, recover_collection},
 };
+use crate::utils::corrupt;
 use zg_code::domain::model::EmbeddingModelInfo;
 use zg_code::domain::{CollectionKind, ContentIndex, FileGraphResult};
 
@@ -257,12 +265,10 @@ impl IndexStore {
             drop(registry);
             return Self::reuse_reader(shared, layout, &options, inspect_only);
         }
+        // The `mut` bindings are only reassigned by zvec WAL recovery.
+        #[cfg_attr(not(feature = "zvec"), expect(unused_mut))]
         let (mut lock, mut schema, new_storage) = prepare_storage(layout, options.clone())?;
-        // The native runtime serves only the zvec collections; SQLite tables
-        // open without it.
-        if schema.backend == StorageBackend::Zvec {
-            initialize()?;
-        }
+        prepare_native_runtime(&schema)?;
         let optimize_marker = layout.optimize_marker_path();
         let needs_optimize = file_exists(&optimize_marker)?;
         let graph_path = layout.graph_db_path();
@@ -293,6 +299,8 @@ impl IndexStore {
         .map_err(EngineError::into_report);
         let tables = open_tables(layout, &schema, read_only);
         let (files, directories, entities, fragments) = match tables {
+            // Native collections may need WAL replay before a read-only open.
+            #[cfg(feature = "zvec")]
             Err(error) if !inspect_only && read_only && error.code() == WAL_RECOVERY_REQUIRED => {
                 // open_tables has dropped every partial native reader.
                 (lock, schema) = recover_wal(layout, options, lock)?;
@@ -308,6 +316,10 @@ impl IndexStore {
                 sync_directory(&outer)?;
             }
         }
+        // WAL recovery is the only owner-moving consumer of the options; a
+        // SQLite-only build has none, so release them explicitly here.
+        #[cfg(not(feature = "zvec"))]
+        drop(options);
         let shared = Arc::new(SharedStore {
             state: Mutex::new(StoreState {
                 files,
@@ -744,6 +756,21 @@ impl IndexStore {
     }
 }
 
+/// The native runtime serves only the zvec collections; SQLite tables open
+/// without it. A build without the zvec feature cannot open a native-backed
+/// workspace at all.
+fn prepare_native_runtime(schema: &SchemaRecord) -> EngineResult<()> {
+    if schema.backend == StorageBackend::Zvec {
+        #[cfg(feature = "zvec")]
+        return initialize();
+        #[cfg(not(feature = "zvec"))]
+        return Err(EngineError::unsupported(
+            "this build cannot open native zvec collections; rebuild the index with SQLite",
+        ));
+    }
+    Ok(())
+}
+
 fn open_tables(
     layout: IndexLayout<'_>,
     schema: &SchemaRecord,
@@ -759,6 +786,7 @@ fn open_tables(
                 Box::new(fragments),
             ))
         }
+        #[cfg(feature = "zvec")]
         StorageBackend::Zvec => Ok((
             Box::new(Files::open(layout, read_only)?),
             Box::new(Directories::open(layout, read_only)?),
@@ -770,9 +798,38 @@ fn open_tables(
                 read_only,
             )?),
         )),
+        #[cfg(not(feature = "zvec"))]
+        StorageBackend::Zvec => Err(EngineError::unsupported(
+            "this build cannot open native zvec collections; rebuild the index with SQLite",
+        )),
     }
 }
 
+/// Confirms every native collection directory exists before opening them.
+/// # Errors
+/// Returns a storage failure naming the first missing collection.
+#[cfg(feature = "zvec")]
+fn validate_native_collections(
+    layout: IndexLayout<'_>,
+    indexes: &[ContentIndex],
+) -> EngineResult<()> {
+    for collection_path in layout.collection_dirs(indexes) {
+        if !directory_exists(&collection_path)? {
+            let collection = collection_path
+                .strip_prefix(layout.root())
+                .unwrap_or(&collection_path)
+                .display();
+            return Err(EngineError::storage_failure(format!(
+                "index collection {collection} is missing; rebuild the index"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Replays native collection write-ahead logs so a read-only open succeeds.
+/// Only builds with the zvec feature can hold zvec-backed workspaces.
+#[cfg(feature = "zvec")]
 fn recover_wal(
     layout: IndexLayout<'_>,
     options: WorkspaceIndexStorageOptions,
@@ -1120,19 +1177,12 @@ fn load_schema(
             }
         }
         match schema.backend {
-            StorageBackend::Zvec => {
-                for collection_path in layout.collection_dirs(&schema.indexes) {
-                    if !directory_exists(&collection_path)? {
-                        let collection = collection_path
-                            .strip_prefix(layout.root())
-                            .unwrap_or(&collection_path)
-                            .display();
-                        return Err(EngineError::storage_failure(format!(
-                            "index collection {collection} is missing; rebuild the index"
-                        )));
-                    }
-                }
-            }
+            #[cfg(feature = "zvec")]
+            StorageBackend::Zvec => validate_native_collections(layout, &schema.indexes)?,
+            // Without the zvec feature the open path already rejects native
+            // workspaces before this consistency check runs.
+            #[cfg(not(feature = "zvec"))]
+            StorageBackend::Zvec => {}
             StorageBackend::Sqlite => {
                 let database = layout.tables_db_path();
                 if !file_exists(&database)? {

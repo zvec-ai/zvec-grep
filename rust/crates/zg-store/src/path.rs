@@ -4,10 +4,6 @@ use std::path::Path;
 
 use zg_code::{EngineError, EngineResult, domain::SourcePath};
 
-use super::zvec::{native, scalar, wildcard_string};
-use zg_code::domain::{DirectoryId, FileRecord};
-use zvec_rust::{CollectionSchema, DataType, Doc};
-
 /// # Errors
 /// Returns storage access or encoding failures.
 pub fn encode_path(path: &SourcePath) -> EngineResult<String> {
@@ -39,44 +35,6 @@ pub fn query_path(path: &Path) -> Option<String> {
     return Some(value.replace('\\', "/"));
     #[cfg(not(windows))]
     Some(value.to_owned())
-}
-
-/// # Errors
-/// Returns storage access or encoding failures.
-pub fn file_membership_schema(schema: &mut CollectionSchema) -> EngineResult<()> {
-    scalar(
-        schema,
-        "ancestor_directory_ids",
-        DataType::ArrayUint32,
-        false,
-        true,
-    )?;
-    wildcard_string(schema, "file_name", false)
-}
-
-/// # Errors
-/// Returns storage access or encoding failures.
-pub fn file_membership_doc(
-    doc: &mut Doc,
-    file: &FileRecord,
-    directories: &[DirectoryId],
-) -> EngineResult<()> {
-    native(
-        doc.add_array_u32(
-            "ancestor_directory_ids",
-            &directories.iter().map(|id| id.get()).collect::<Vec<_>>(),
-        ),
-        "encode ancestor directories",
-    )?;
-    // Non-Unicode names have no STRING representation. The source-path cache disables name
-    // pushdown in this workspace; exact native paths remain in FileRecord.
-    let name = file
-        .relative_path()
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    native(doc.add_string("file_name", name), "encode file name")?;
-    Ok(())
 }
 
 #[cfg(test)]

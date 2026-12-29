@@ -11,7 +11,10 @@ use zvec_rust::{
 };
 
 use crate::utils::directory_exists;
-use zg_code::{EngineError, EngineResult};
+use zg_code::{
+    EngineError, EngineResult,
+    domain::{DirectoryId, FileRecord},
+};
 
 pub const WRITE_BATCH: usize = 1024;
 pub const WAL_RECOVERY_REQUIRED: &str = "ZG.ENGINE.WAL_RECOVERY_REQUIRED";
@@ -262,9 +265,7 @@ pub fn string_field(doc: &Doc, field: &str) -> EngineResult<String> {
         .ok_or_else(|| corrupt(format!("stored field {field} is missing")))
 }
 
-pub fn corrupt(message: impl std::fmt::Display) -> EngineError {
-    EngineError::storage_failure(message.to_string())
-}
+pub use crate::utils::corrupt;
 #[track_caller]
 /// # Errors
 /// Returns storage access or encoding failures.
@@ -332,6 +333,44 @@ pub fn collect_entity_ids(
         ids.extend(batch);
     }
     Ok(ids.into_iter().collect())
+}
+
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn file_membership_schema(schema: &mut CollectionSchema) -> EngineResult<()> {
+    scalar(
+        schema,
+        "ancestor_directory_ids",
+        DataType::ArrayUint32,
+        false,
+        true,
+    )?;
+    wildcard_string(schema, "file_name", false)
+}
+
+/// # Errors
+/// Returns storage access or encoding failures.
+pub fn file_membership_doc(
+    doc: &mut Doc,
+    file: &FileRecord,
+    directories: &[DirectoryId],
+) -> EngineResult<()> {
+    native(
+        doc.add_array_u32(
+            "ancestor_directory_ids",
+            &directories.iter().map(|id| id.get()).collect::<Vec<_>>(),
+        ),
+        "encode ancestor directories",
+    )?;
+    // Non-Unicode names have no STRING representation. The source-path cache disables name
+    // pushdown in this workspace; exact native paths remain in FileRecord.
+    let name = file
+        .relative_path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    native(doc.add_string("file_name", name), "encode file name")?;
+    Ok(())
 }
 
 #[must_use]

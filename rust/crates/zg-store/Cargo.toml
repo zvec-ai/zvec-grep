@@ -30,10 +30,16 @@ tree-sitter-cpp.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 uuid.workspace = true
-zvec-rust.workspace = true
+# Optional so SQLite-only builds (zg-lite) skip the native runtime and
+# its libzvec_c_api dynamic library entirely.
+zvec-rust = { workspace = true, optional = true }
 zg-code = { path = "../zg-code" }
 zg-graph = { path = "../zg-graph" }
 zg-pattern = { path = "../zg-engine/pattern" }
+
+[features]
+default = ["zvec"]
+zvec = ["dep:zvec-rust"]
 
 [dev-dependencies]
 tempfile.workspace = true

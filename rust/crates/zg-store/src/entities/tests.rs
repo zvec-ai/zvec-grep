@@ -45,7 +45,7 @@ fn entity(file_id: u32, metadata: bool) -> Entity {
 
 #[test]
 fn table_preserves_entities_metadata_and_ownership_across_reopen() {
-    super::super::zvec::initialize().expect("native runtime");
+    crate::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
     let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let entities = [entity(1, true), entity(2, false)];
@@ -98,7 +98,7 @@ fn table_preserves_entities_metadata_and_ownership_across_reopen() {
 
 #[test]
 fn standalone_image_persists_only_metadata_and_source_identity() {
-    super::super::zvec::initialize().expect("native runtime");
+    crate::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
     let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let content = Content::Image(
@@ -140,7 +140,7 @@ fn standalone_image_persists_only_metadata_and_source_identity() {
 
 #[test]
 fn canonical_columns_reject_mismatched_identity_and_corrupt_metadata() {
-    super::super::zvec::initialize().expect("native runtime");
+    crate::zvec::initialize().expect("native runtime");
     let entity = entity(1, true);
     for field in ["primary_key", "file_id", "entity_id"] {
         let mut doc = encode_doc(&entity).expect("valid entity");
@@ -187,7 +187,7 @@ fn indexed_entity(id: &str, file_id: u32) -> Doc {
 
 #[test]
 fn file_ids_are_complete_isolated_and_preserved_across_reopen() {
-    super::super::zvec::initialize().expect("native runtime");
+    crate::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
     let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let ids: Vec<_> = (0..2301)
@@ -241,7 +241,7 @@ fn file_ids_are_complete_isolated_and_preserved_across_reopen() {
 
 #[test]
 fn full_file_id_batch_handles_escaped_range_bounds() {
-    super::super::zvec::initialize().expect("native runtime");
+    crate::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
     let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let ids: Vec<_> = (0..1024)
@@ -264,7 +264,7 @@ fn full_file_id_batch_handles_escaped_range_bounds() {
 
 #[test]
 fn file_id_listing_rejects_inconsistent_indexed_identity() {
-    super::super::zvec::initialize().expect("native runtime");
+    crate::zvec::initialize().expect("native runtime");
     let root = tempfile::tempdir().expect("storage");
     let table = Entities::open(IndexLayout::new(root.path()), false).expect("entities");
     let mut doc = indexed_entity("entity", 1);

@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use super::super::zvec::{WRITE_BATCH, initialize};
 use super::*;
+use crate::zvec::{WRITE_BATCH, initialize};
 use zg_code::domain::FileSnapshot;
 
 fn file(id: u32, path: impl Into<PathBuf>) -> FileRecord {

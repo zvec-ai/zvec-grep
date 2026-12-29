@@ -1,5 +1,5 @@
-use super::super::zvec::initialize;
 use super::*;
+use crate::zvec::initialize;
 
 #[test]
 fn persisted_ancestors_keep_their_identities_after_reopen() {

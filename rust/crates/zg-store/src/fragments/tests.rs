@@ -1,3 +1,4 @@
+use super::super::validate_projections;
 use super::*;
 use std::path::{Path, PathBuf};
 use zg_code::domain::EmbeddingModelInfo;
@@ -45,7 +46,7 @@ fn model() -> EmbeddingModelInfo {
 }
 
 fn metadata_store(path: &Path) -> Fragments {
-    super::super::zvec::initialize().expect("initialize zvec");
+    crate::zvec::initialize().expect("initialize zvec");
     Fragments::open(
         IndexLayout::new(path),
         &[ContentIndex::text(model())],
@@ -57,7 +58,7 @@ fn metadata_store(path: &Path) -> Fragments {
 
 #[test]
 fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_default() {
-    super::super::zvec::initialize().expect("initialize zvec");
+    crate::zvec::initialize().expect("initialize zvec");
     for preset in crate::fts_languages::builtins().into_values() {
         let root = tempfile::tempdir().expect("storage");
         let layout = IndexLayout::new(root.path());
@@ -96,7 +97,7 @@ fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_defaul
 
 #[test]
 fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
-    super::super::zvec::initialize().expect("initialize zvec");
+    crate::zvec::initialize().expect("initialize zvec");
     let cases = [
         (
             "standard",
@@ -763,7 +764,7 @@ fn projection_validation_keeps_one_model_and_one_row_per_fragment() {
 
 #[test]
 fn fragment_ownership_is_checked_across_model_collections() {
-    super::super::zvec::initialize().expect("initialize zvec");
+    crate::zvec::initialize().expect("initialize zvec");
     let home = tempfile::tempdir().expect("storage");
     let mut other = model();
     {
@@ -890,7 +891,7 @@ fn query_limits_preserve_native_boundaries() {
 
 #[test]
 fn exact_symbol_lookup_deduplicates_large_fragment_sets() {
-    super::super::zvec::initialize().expect("initialize zvec");
+    crate::zvec::initialize().expect("initialize zvec");
     let root = tempfile::tempdir().expect("storage");
     let first = model();
     let store = Fragments::open(

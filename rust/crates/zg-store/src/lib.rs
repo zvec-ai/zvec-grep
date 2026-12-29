@@ -11,6 +11,7 @@ pub mod entities;
 pub mod files;
 pub mod fragments;
 pub mod fts_languages;
+#[cfg(feature = "zvec")]
 mod fts_validation;
 pub mod indexing;
 pub mod path;
@@ -22,6 +23,7 @@ pub mod store;
 pub mod types;
 pub mod utils;
 pub mod workspace;
+#[cfg(feature = "zvec")]
 pub mod zvec;
 use std::path::PathBuf;
 
