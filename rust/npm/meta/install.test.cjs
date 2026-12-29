@@ -509,6 +509,11 @@ function interruptedPluginAttempt(fixture, phase, kill, mode = "cuda") {
       if (kill) process.kill(process.pid, 'SIGKILL');
       throw new Error('injected plugin failure: ' + phase);
     }
+    const mkdtemp = fs.mkdtempSync;
+    fs.mkdtempSync = (prefix, ...args) => {
+      if (phase === 'staging' && prefix === join(options.metaRoot, '.plugins-')) interrupt();
+      return mkdtemp(prefix, ...args);
+    };
     const rename = fs.renameSync;
     const files = JSON.parse(fs.readFileSync(join(options.platformRoot, 'plugins.json'))).files;
     const destinations = Object.keys(files).map(file => join(options.metaRoot, file));
@@ -572,7 +577,7 @@ for (const target of ["linux-x64-gnu", "win32-x64-msvc"]) {
 }
 
 for (const mode of ["auto", "cuda"]) {
-  for (const phase of ["activation", "receipt"]) {
+  for (const phase of ["staging", "activation", "receipt"]) {
     test(`${mode} CUDA ${phase} error rolls back plugins without replacing CPU files`, (t) => {
       const fixture = optionalFixture(t);
       materialize(fixture);
