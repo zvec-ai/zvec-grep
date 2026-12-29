@@ -17,6 +17,7 @@ import { summarizeIndexCounts } from "../../benchmarks/zg-retrieval/core/index-c
 import { summarizeIndexSettings } from "../../benchmarks/zg-retrieval/core/index-settings.mjs";
 import { pilotCorpusIds } from "../../benchmarks/zg-retrieval/expansion/datasets.mjs";
 import {
+  LEGACY_PILOT_QA_SCORING,
   PILOT_FILE_RECALL_METRICS,
   PILOT_QA_SCORING,
   PILOT_SUITES,
@@ -104,7 +105,7 @@ function addPilotQa(payload, name) {
     sha256: "a".repeat(64),
   };
   const diagnostic = {
-    eligible_tasks: 1,
+    eligible_tasks: name === "quarry" ? 18 : 1,
     entity: {
       ...Object.fromEntries(QA_ENTITY_METRICS.map(([, key]) => [key, 0.25])),
       metric_task_counts: Object.fromEntries(
@@ -154,6 +155,21 @@ const report = {
 };
 for (const name of Object.keys(PILOT_SUITES)) addPilotQa(report, name);
 
+test("publisher requires 18 undisputed Quarry questions on both sides", () => {
+  const value = structuredClone(report);
+  const pair = value.rows.find((r) => r.suite === "quarry").entity_diagnostic;
+  const checked = validateComparison(value, request);
+  assert.deepEqual(
+    checked.rows.find((r) => r.suite === "quarry").entity_diagnostic,
+    pair,
+  );
+  for (const side of ["baseline", "candidate"]) {
+    pair[side].eligible_tasks = 20;
+    assert.throws(() => validateComparison(value, request), /18 undisputed/);
+    pair[side].eligible_tasks = 18;
+  }
+});
+
 function fiveSuiteReport(profile = "small") {
   const value = structuredClone(report);
   value.schema_version = 4;
@@ -175,6 +191,7 @@ function fiveSuiteReport(profile = "small") {
 
 // Scoring metadata and Quarry Hybrid row from #540, run 50242374815.
 const v2Blob = "5d78048992cf88c13b3ac89fda2c16f37a45d5fb";
+const unreviewedConfig = "3863365b426299353de38d0426730e8c57159a9d";
 const { quarry, ...v2Metadata } = JSON.parse(
   await readFile(
     new URL(
@@ -192,27 +209,48 @@ test("schema 4 publishing follows the pinned scoring protocol", async (t) => {
   );
   const current = fiveSuiteReport();
   current.qa_scoring = { ...QA_SCORING };
+  const unreviewed = {
+    ...historical,
+    qa_scoring: current.qa_scoring,
+    pilot_qa_scoring: LEGACY_PILOT_QA_SCORING,
+  };
   const checked = validateComparison(historical, request, {
     includesPdf: true,
   });
   assert.equal(checked.rows.length, 15);
   assert.deepEqual(checked.qa_scoring, v2Metadata.qa_scoring);
   assert.deepEqual(checked.pilot_qa_scoring, v2Metadata.pilot_qa_scoring);
-  for (const [value, blob, expected] of [
+  for (const [value, blob, expected, config] of [
     [historical, v2Blob, /Entity scoring v2 requires full byte coverage/],
+    [
+      unreviewed,
+      undefined,
+      /Entity scoring v3 requires full line coverage/,
+      unreviewedConfig,
+    ],
     [current, undefined, /Entity scoring v3 requires full line coverage/],
     [historical, undefined, /Failed \/ incomplete/],
     [current, v2Blob, /Failed \/ incomplete/],
+    [current, undefined, /Failed \/ incomplete/, unreviewedConfig],
+    [unreviewed, undefined, /Failed \/ incomplete/],
+    [
+      { ...current, pilot_qa_gold: unreviewed.pilot_qa_gold },
+      undefined,
+      /Failed \/ incomplete/,
+    ],
   ]) {
     const x = await fixture(t);
     x.workflow = currentWorkflow;
     x.suiteBlob = blob;
+    x.configBlob = config;
     await x.write("comparison/summary.json", value);
     await publish(x);
     const body = x.messages()[0][1].body;
     assert.match(body, expected);
     if (value === historical && blob === v2Blob)
       assert.doesNotMatch(body, /full line coverage/);
+    if (value === unreviewed && config === unreviewedConfig)
+      assert.doesNotMatch(body, /disputed queries|exact relative paths/);
   }
   for (const [swe, pilot] of [
     [historical, current],
@@ -238,6 +276,7 @@ function legacyReport({ pdf = true, queries = 10 } = {}) {
   const value = pdf ? fiveSuiteReport() : structuredClone(report);
   value.schema_version = pdf ? 3 : 2;
   value.pilot_qa_scoring = structuredClone(v2Metadata.pilot_qa_scoring);
+  value.pilot_qa_gold = structuredClone(v2Metadata.pilot_qa_gold);
   value.aacr_scope = {
     run_queries: queries,
     semantic_queries: queries === 7 ? 6 : 8,
@@ -259,10 +298,11 @@ function legacyReport({ pdf = true, queries = 10 } = {}) {
     baseline: { file_recall_at_10: 1, entity_recall_at_10: 1 },
     candidate: { file_recall_at_10: 0.5, entity_recall_at_10: null },
   });
-  for (const row of report.rows.filter((row) => row.suite === "quarry"))
+  for (const row of report.rows.filter((row) => row.suite === "beir"))
     value.rows.push({
       ...structuredClone(row),
       suite: "aacr",
+      model: models.sweqa,
       lookup_control: control("Q09"),
       ...(queries === 10
         ? { additional_lookup_controls: [control("Q213")] }
@@ -495,6 +535,21 @@ test("current pinned workflow requires all fifteen rows and validates PDF identi
   const x = await fixture(t);
   x.workflow = currentWorkflow;
   const value = fiveSuiteReport();
+  for (const row of value.rows.filter((item) => item.suite === "pdf"))
+    row.review_diagnostic = {
+      baseline: {
+        version: 1,
+        queries: 48,
+        excluded: { 201: 0, 206: 0.5 },
+        page_recall_at_10: 0.25,
+      },
+      candidate: {
+        version: 1,
+        queries: 48,
+        excluded: { 201: 1, 206: 0.5 },
+        page_recall_at_10: 23.5 / 48,
+      },
+    };
   const checked = validateComparison(value, request, { includesPdf: true });
   assert.equal(checked.rows.length, 15);
   assert.equal(checked.pdf_identity.protocol, "vidore-v3-hr-retrieval-only-v3");
@@ -507,6 +562,11 @@ test("current pinned workflow requires all fifteen rows and validates PDF identi
   assert.match(x.messages()[0][1].body, /✅ Complete/);
   assert.match(x.messages()[0][1].body, /ViDoRe v3 HR · PDF/);
   assert.match(x.messages()[0][1].body, /Page nDCG@10/);
+  assert.match(
+    x.messages()[0][1].body,
+    /Excluding queries 201 and 206 \(48 queries\)/,
+  );
+  assert.match(x.messages()[0][1].body, /25\.00% → 48\.96%/);
   assert.match(
     x.messages()[0][1].body,
     /PDF uses one call per question and mode/,
@@ -544,6 +604,21 @@ test("current pinned workflow requires all fifteen rows and validates PDF identi
     },
     (r) => {
       r.pdf_identity.scoring.scorer_sha256 = "0".repeat(64);
+    },
+    (r) => {
+      r.pdf_identity.scoring.file_scorer_sha256 = "0".repeat(64);
+    },
+    (r) => {
+      delete r.rows[12].review_diagnostic;
+    },
+    (r) => {
+      r.rows[12].review_diagnostic.baseline.queries = 47;
+    },
+    (r) => {
+      r.rows[12].review_diagnostic.baseline.excluded[201] = 0.5;
+    },
+    (r) => {
+      r.rows[12].review_diagnostic.candidate.page_recall_at_10 = 0.5;
     },
     (r) => {
       r.pdf_identity.repetitions = 5;
@@ -649,6 +724,12 @@ async function fixture(t) {
       },
       repos: {
         async getContent(input) {
+          if (input.path === "benchmarks/zg-retrieval/expansion/config.mjs") {
+            assert.equal(input.ref, run.referenced_workflows[0].sha);
+            return {
+              data: { type: "file", sha: x.configBlob ?? "e".repeat(40) },
+            };
+          }
           if (input.path === "benchmarks/zg-retrieval/core/suite.mjs") {
             assert.equal(input.ref, run.referenced_workflows[0].sha);
             return {
@@ -1696,6 +1777,16 @@ test("trusted publisher validates and retains pilot QA comparison data", () => {
     .entity_diagnostic.candidate;
   const validated = validateComparison(payload, request);
   assert.deepEqual(validated.pilot_qa_gold, payload.pilot_qa_gold);
+  assert.equal(
+    validated.pilot_qa_scoring.quarry.file_match,
+    "exact_relative_path",
+  );
+  const legacy = structuredClone(payload);
+  delete legacy.pilot_qa_scoring.quarry.file_match;
+  assert.throws(
+    () => validateComparison(legacy, request),
+    /Unsupported pilot QA scoring rules/,
+  );
   assert.deepEqual(
     validated.rows.find((row) => row.suite === "quarry").entity_diagnostic
       .candidate,

@@ -11,6 +11,7 @@ import { copyHarnessWithoutPdfSources } from "./fixtures/pdf-source-isolation.mj
 import { getPdfProfile } from "../pdf/hr/profiles.mjs";
 import {
   PDF_METRICS,
+  pdfReviewDiagnostic,
   summarizePdfRows,
   validatePdfReport,
   markdownPdfReport,
@@ -125,6 +126,31 @@ test("PDF profiles reject renamed populations, substituted queries and incomplet
   const mislabeledFull = pdfReport();
   mislabeledFull.profile = "small";
   assert.throws(() => validatePdfReport(mislabeledFull));
+});
+
+test("PDF review excludes just #201 and #206 without changing official scores", () => {
+  const report = pdfReport(undefined, 1, "small");
+  const checked = validatePdfReport(report);
+  const original = structuredClone(checked);
+  const review = pdfReviewDiagnostic(checked, "hybrid");
+  assert.equal(review.queries, 48);
+  assert.deepEqual(review.excluded, { 201: 1, 206: 0.5 });
+  const official = checked.summary[0].metrics.page_recall_at_10;
+  assert.ok(
+    Math.abs(official * 50 - review.page_recall_at_10 * 48 - 1.5) < 1e-10,
+  );
+  const markdown = markdownPdfReport(checked);
+  assert.match(
+    markdown,
+    /Official \(50 queries\).*Excluding queries 201 and 206 \(48 queries\)/,
+  );
+  assert.match(markdown, /Query 201.*p\. 24.*0\.9%.*17\.1%/);
+  assert.match(markdown, /Query 206.*146–147.*Table 23.*thousands/);
+  assert.deepEqual(checked, original);
+  checked.rows.shift();
+  assert.throws(() => pdfReviewDiagnostic(checked, "hybrid"), /population/);
+  checked.status = "failed";
+  assert.doesNotMatch(markdownPdfReport(checked), /Excluding queries 201/);
 });
 
 test("PDF aggregation weights single observations equally and cannot assess repeatability", () => {

@@ -17,13 +17,14 @@ import {
   summarizeRepeatedQaRetrieval,
   summarizeQaRetrieval,
 } from "../metrics/entities.mjs";
+import { reviewedEvidence } from "../metrics/evidence-roles.mjs";
 
 export const ZG_MODES = Object.freeze(["hybrid", "fts", "vector"]);
 const FILE_METRICS = ["hit_at_1", "hit_at_5", "hit_at_10", "rr_at_10"];
 const CATEGORIES = ["what", "where", "how", "why"];
 const key = (row) => JSON.stringify([row.task_id, row.mode]);
 
-function validateQaQualityRow(row, pair, label) {
+function validateQaQualityRow(row, pair, label, hasEvidenceRoles) {
   assert.ok(pair, `${label}: missing frozen QA pair`);
   assert.ok(
     Array.isArray(row.qa_observations) && row.qa_observations.length === 5,
@@ -44,6 +45,13 @@ function validateQaQualityRow(row, pair, label) {
       `${label}: QA locations differ from public quality evidence`,
     );
   }
+  assert.deepEqual(
+    row.evidence_roles,
+    hasEvidenceRoles
+      ? reviewedEvidence(row.qa_observations, row.task_id, pair)
+      : undefined,
+    `${label}: changed evidence roles`,
+  );
   assert.deepEqual(
     row.qa_observations[4].items,
     publicQaItems(row.items),
@@ -293,18 +301,29 @@ export function validateZgReport(
   label = "ZG",
   { suite, allowPartial = false } = {},
 ) {
+  const hasEvidenceRoles = Object.hasOwn(report, "evidence_roles_version");
   const hasQa =
+    hasEvidenceRoles ||
     Object.hasOwn(report, "qa_gold") ||
     Object.hasOwn(report, "qa_scoring") ||
     report.tasks?.some((row) =>
-      ["qa_retrieval", "qa_quality_mean", "qa_observations"].some((field) =>
-        Object.hasOwn(row, field),
-      ),
+      [
+        "qa_retrieval",
+        "qa_quality_mean",
+        "qa_observations",
+        "evidence_roles",
+      ].some((field) => Object.hasOwn(row, field)),
     ) ||
     Object.values(report.modes ?? {}).some((mode) =>
       Object.hasOwn(mode, "qa_retrieval"),
     );
   if (hasQa) {
+    if (hasEvidenceRoles)
+      assert.equal(
+        report.evidence_roles_version,
+        1,
+        `${label}: unknown evidence roles version`,
+      );
     assert.ok(
       suite?.qa_pairs && suite?.qa_gold && suite?.qa_scoring,
       `${label}: QA validation requires the frozen QA suite`,
@@ -475,6 +494,7 @@ export function validateZgReport(
       });
     if (invalid) {
       if (hasQa) {
+        assert.equal(row.evidence_roles, undefined);
         assert.equal(
           row.qa_retrieval,
           null,
@@ -504,7 +524,12 @@ export function validateZgReport(
       invalidRows.push(row);
     } else {
       if (hasQa)
-        validateQaQualityRow(row, suite.qa_pairs[row.task_id], context);
+        validateQaQualityRow(
+          row,
+          suite.qa_pairs[row.task_id],
+          context,
+          hasEvidenceRoles,
+        );
       rows.set(key(row), validateQualityRow(row, context));
     }
   }
