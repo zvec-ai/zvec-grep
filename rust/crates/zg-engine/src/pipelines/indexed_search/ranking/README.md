@@ -24,9 +24,11 @@ on distinct query-token coverage; incidental Value matches receive one quarter o
 the weak bonus, except explicit field or constant queries. On multi-term behavioral
 queries, Value symbols also receive a mild 0.85 prior. Exact names retain their full bonus.
 
-Pool-local lexical IDF coverage (up to 0.28) scores each candidate's path, metadata,
-and highest-ranked evidence fragment (bounded to 4 KiB) using discriminative pool-local
-IDF weights over informative query terms.
+Pool-local lexical IDF coverage scores each candidate's path, metadata, and
+highest-ranked evidence fragment (bounded to 4 KiB) using discriminative
+pool-local IDF weights over informative query terms (up to 0.28 when a vector
+route is active, halved to 0.14 for pure-FTS queries whose base score already
+uses BM25).
 
 Definition bonuses require an exact or qualified name match and an eligible
 symbol kind. High-confidence bare symbols receive 0.85; a single explicit
@@ -95,9 +97,7 @@ Each group's own results and stage trace still describe its original selection.
 Before selection, up to three independent definitions in the same file can mutually
 support each other (up to 0.15 each). Support must have name, path, or lexical
 evidence, distinct scoped names, and non-overlapping source ranges. Values and
-unknown ranges cannot supply support. Compact containers (`<= 16 KiB`) whose
-multiple distinct matched child functions carry query evidence can receive bounded
-enclosing-child support (up to 0.15). Support terms are extra terms after the static
+unknown ranges cannot supply support. Support is an extra term after the static
 bonus cap.
 
 For code hits, `score` is the rule selection score. In mixed results, use

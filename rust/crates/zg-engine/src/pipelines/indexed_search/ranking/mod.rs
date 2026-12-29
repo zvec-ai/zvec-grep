@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     api::context::{
-        options::QueryFilter,
+        options::{ContextRouteMode, QueryFilter},
         result::{ContentRange, MatchedBy, SearchRankingTrace},
     },
     domain::{CodeMetadata, Content, ContentKind, EntityMetadata, FileId, Range, SymbolType},
@@ -39,8 +39,8 @@ struct Policy {
     weak_names: bool,
     definition_intent: bool,
     support_weight: f64,
-    enclosing_support_weight: f64,
     lexical_weight: f64,
+    fts_lexical_weight: f64,
     value_prior: f64,
     bonus_cap: f64,
     anchored_functions: bool,
@@ -54,8 +54,8 @@ impl Policy {
         weak_names: true,
         definition_intent: true,
         support_weight: 0.15,
-        enclosing_support_weight: 0.15,
         lexical_weight: 0.28,
+        fts_lexical_weight: 0.14,
         value_prior: 0.85,
         bonus_cap: 1.35,
         anchored_functions: true,
@@ -69,8 +69,8 @@ impl Policy {
         weak_names: false,
         definition_intent: false,
         support_weight: 0.0,
-        enclosing_support_weight: 0.0,
         lexical_weight: 0.0,
+        fts_lexical_weight: 0.0,
         value_prior: 1.0,
         bonus_cap: 0.50,
         anchored_functions: false,
@@ -244,8 +244,18 @@ fn score_code(
         .collect::<Vec<_>>();
     // A common dependency prior carries no information within this search scope.
     overrides.dependency |= roles.iter().all(|r| r.dependency);
-    let lexical_bonuses = if policy.lexical_weight > 0.0 {
-        compute_lexical_bonuses(&hits, &query, policy.lexical_weight)
+    // Pure-FTS results already incorporate BM25 lexical scoring, so dampen the
+    // pool-local lexical coverage bonus relative to vector/hybrid queries.
+    let lexical_weight = if routes
+        .iter()
+        .all(|route| route.mode == ContextRouteMode::Fts)
+    {
+        policy.fts_lexical_weight
+    } else {
+        policy.lexical_weight
+    };
+    let lexical_bonuses = if lexical_weight > 0.0 {
+        compute_lexical_bonuses(&hits, &query, lexical_weight)
     } else {
         vec![0.0; hits.len()]
     };
@@ -317,9 +327,6 @@ fn score_code(
         .collect::<Vec<_>>();
     if policy.support_weight > 0.0 {
         support::apply(&mut scored, policy.support_weight);
-    }
-    if policy.enclosing_support_weight > 0.0 {
-        support::apply_enclosing_child_support(&mut scored, policy.enclosing_support_weight);
     }
     (query, scored)
 }
