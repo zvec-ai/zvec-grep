@@ -50,6 +50,7 @@ use zg_code::domain::{CollectionKind, ContentIndex, FileGraphResult};
 mod read_view;
 mod resolver_access;
 pub use read_view::ReadView;
+pub use resolver_access::files_watermark_digest;
 
 /// The four index tables opened by [`open_tables`], boxed behind their
 /// backend-neutral interfaces so the store state can hold any implementation.
@@ -683,6 +684,21 @@ impl IndexStore {
                 return Ok(0);
             };
             graph.requeue_stale_resolutions().map_err(graph_error)
+        })
+    }
+
+    /// Clears recorded stale-resolution evidence without requeuing edges.
+    ///
+    /// Used after a full build or rebuild where every graph edge is already
+    /// freshly queued as `pending`.
+    ///
+    /// # Errors
+    pub fn clear_stale_resolutions(&self) -> EngineResult<()> {
+        self.write(|state| {
+            let Ok(graph) = state.graph.as_mut() else {
+                return Ok(());
+            };
+            graph.clear_stale_resolutions().map_err(graph_error)
         })
     }
 

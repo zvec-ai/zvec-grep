@@ -23,13 +23,17 @@ mod kotlin;
 mod module_config;
 mod rust_types;
 
+// Re-exported so engine-side resolution tests can drive the C# project-layout
+// sweep helpers against the shared store.
+pub use csharp::{project_layout_changed_for_unchanged_index, sync_project_layout};
+
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 mod preprocessor;
@@ -75,6 +79,365 @@ pub struct ResolutionSweep {
     pub failed: usize,
     /// Ambiguous references whose candidate sets `record_candidates` stored.
     pub candidates_recorded: usize,
+}
+
+const CONFIG_DEPENDENCIES_KEY: &str = "config_dependencies";
+const MAX_CONVERGENCE_PASSES: usize = 64;
+
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigScope {
+    Go,
+    JsTs,
+    Rust,
+}
+
+impl ConfigScope {
+    const ALL: [Self; 3] = [Self::Go, Self::JsTs, Self::Rust];
+
+    const fn edge_languages(self) -> &'static [&'static str] {
+        match self {
+            Self::Go => &["go"],
+            Self::JsTs => &["typescript", "javascript"],
+            Self::Rust => &["rust"],
+        }
+    }
+
+    fn matches_formats(self, formats: &[FileFormat]) -> bool {
+        match self {
+            Self::Go => formats.contains(&FileFormat::Go),
+            Self::JsTs => {
+                !formats.contains(&FileFormat::Json)
+                    && (formats.contains(&FileFormat::TypeScript)
+                        || formats.contains(&FileFormat::JavaScript))
+            }
+            Self::Rust => formats.contains(&FileFormat::Rust),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigFingerprint {
+    Missing,
+    Exists,
+    Content(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ScopeConfigState {
+    /// A config change, mid-sweep drift or read error requires requeuing
+    /// this scope before its next sweep.
+    Dirty,
+    /// External config paths consulted by committed work, including a sweep
+    /// that reached its pass limit before converging.
+    Tracked(BTreeMap<String, ConfigFingerprint>),
+}
+
+type PersistedConfigDependencies = BTreeMap<ConfigScope, ScopeConfigState>;
+
+#[derive(Default)]
+struct ConfigSyncPlan {
+    preserved: PersistedConfigDependencies,
+    changed_scopes: BTreeSet<ConfigScope>,
+}
+
+/// Disk-read external configuration files consulted during a resolution sweep
+/// (`tsconfig.json`, inherited bases, `jsconfig.json`, `package.json`,
+/// `go.mod`, `Cargo.toml`), grouped by affected language scope.
+#[derive(Default)]
+pub struct ConfigDependencies {
+    entries: BTreeMap<ConfigScope, BTreeMap<String, ConfigFingerprint>>,
+    io_errors: BTreeSet<ConfigScope>,
+}
+
+impl ConfigDependencies {
+    pub(super) fn record_missing(&mut self, scope: ConfigScope, path: &str) {
+        self.entries
+            .entry(scope)
+            .or_default()
+            .entry(path.to_owned())
+            .or_insert(ConfigFingerprint::Missing);
+    }
+
+    pub(super) fn record_exists(&mut self, scope: ConfigScope, path: &str) {
+        self.entries
+            .entry(scope)
+            .or_default()
+            .insert(path.to_owned(), ConfigFingerprint::Exists);
+    }
+
+    pub(super) fn record_content(&mut self, scope: ConfigScope, path: &str, contents: &str) {
+        let digest = hex::encode(Sha256::digest(contents.as_bytes()));
+        self.entries
+            .entry(scope)
+            .or_default()
+            .insert(path.to_owned(), ConfigFingerprint::Content(digest));
+    }
+
+    pub(super) fn record_io_error(&mut self, scope: ConfigScope) {
+        self.io_errors.insert(scope);
+    }
+}
+
+fn config_fingerprint_changed(root: &Path, relative: &str, expected: &ConfigFingerprint) -> bool {
+    let full_path = root.join(relative);
+    match expected {
+        ConfigFingerprint::Missing => match std::fs::metadata(&full_path) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        },
+        ConfigFingerprint::Exists => match std::fs::metadata(&full_path) {
+            Ok(metadata) => !metadata.is_file(),
+            Err(_) => true,
+        },
+        ConfigFingerprint::Content(expected_digest) => match std::fs::read_to_string(&full_path) {
+            Ok(source) => hex::encode(Sha256::digest(source.as_bytes())) != *expected_digest,
+            Err(_) => true,
+        },
+    }
+}
+
+fn read_config_dependencies(
+    store: &IndexStore,
+) -> zg_code::EngineResult<Option<PersistedConfigDependencies>> {
+    Ok(store
+        .resolver_state(CONFIG_DEPENDENCIES_KEY)?
+        .and_then(|raw| serde_json::from_str(&raw).ok()))
+}
+
+fn serialize_config_dependencies(
+    dependencies: &PersistedConfigDependencies,
+) -> zg_code::EngineResult<String> {
+    // Persist even an empty map so a completed sweep with no config reads is
+    // distinguishable from an index that has never tracked dependencies.
+    serde_json::to_string(dependencies).map_err(|error| {
+        zg_code::EngineError::storage_failure(format!(
+            "failed to serialize config dependencies: {error}"
+        ))
+    })
+}
+
+fn config_dependencies_changed(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> zg_code::EngineResult<bool> {
+    let Some(root) = source_root else {
+        return Ok(false);
+    };
+    let Some(recorded) = read_config_dependencies(store)? else {
+        return Ok(true);
+    };
+    for state in recorded.values() {
+        match state {
+            ScopeConfigState::Dirty => return Ok(true),
+            ScopeConfigState::Tracked(entries) => {
+                for (relative, expected) in entries {
+                    throw_if_cancelled(signal)?;
+                    if config_fingerprint_changed(root, relative, expected) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn inspect_config_dependencies(
+    store: &IndexStore,
+    root: &Path,
+    signal: Option<&CancellationToken>,
+) -> zg_code::EngineResult<ConfigSyncPlan> {
+    let Some(recorded) = read_config_dependencies(store)? else {
+        // Older indexes can have completed references with missing or malformed
+        // config state. Requeue them once to discover their dependencies, but
+        // avoid language-wide updates on a fresh build.
+        if !store.has_completed_references()? {
+            return Ok(ConfigSyncPlan::default());
+        }
+        return Ok(ConfigSyncPlan {
+            preserved: PersistedConfigDependencies::new(),
+            changed_scopes: ConfigScope::ALL.into_iter().collect(),
+        });
+    };
+    let mut changed_scopes = BTreeSet::new();
+    for (&scope, state) in &recorded {
+        match state {
+            ScopeConfigState::Dirty => {
+                changed_scopes.insert(scope);
+            }
+            ScopeConfigState::Tracked(entries) => {
+                for (relative, expected) in entries {
+                    throw_if_cancelled(signal)?;
+                    if config_fingerprint_changed(root, relative, expected) {
+                        changed_scopes.insert(scope);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ConfigSyncPlan {
+        preserved: recorded,
+        changed_scopes,
+    })
+}
+
+/// Inspects persisted external config dependencies against disk and atomically
+/// requeues resolved/failed references for every scope whose config changed,
+/// marking those scopes `Dirty` until a full sweep converges.
+fn sync_config_dependencies(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> zg_code::EngineResult<Option<ConfigSyncPlan>> {
+    let Some(root) = source_root else {
+        return Ok(None);
+    };
+    let mut plan = inspect_config_dependencies(store, root, signal)?;
+    if !plan.changed_scopes.is_empty() {
+        let mut languages = Vec::new();
+        for &scope in &plan.changed_scopes {
+            languages.extend_from_slice(scope.edge_languages());
+            plan.preserved.insert(scope, ScopeConfigState::Dirty);
+        }
+        let dirty_json = serialize_config_dependencies(&plan.preserved)?;
+        store.requeue_languages_and_update_state(
+            &languages,
+            CONFIG_DEPENDENCIES_KEY,
+            Some(&dirty_json),
+        )?;
+    }
+    Ok(Some(plan))
+}
+
+fn active_config_scopes(snapshot: &ResolutionSnapshot) -> BTreeSet<ConfigScope> {
+    let mut active = BTreeSet::new();
+    for (file_id, _) in snapshot.indexed_paths() {
+        let Some(formats) = snapshot.file_formats(file_id) else {
+            continue;
+        };
+        for scope in ConfigScope::ALL {
+            if scope.matches_formats(formats) {
+                active.insert(scope);
+            }
+        }
+        if active.len() == ConfigScope::ALL.len() {
+            break;
+        }
+    }
+    active
+}
+
+/// Combines previously preserved config dependencies with entries observed in
+/// the current sweep.
+///
+/// Unchanged active scopes keep their prior entries and absorb newly consulted
+/// paths from incremental file edits; requeued scopes replace their prior
+/// entries with only the fresh paths observed during this sweep. A read error
+/// or a change to a preserved fingerprint leaves only that scope dirty.
+fn merge_config_dependencies(
+    plan: &ConfigSyncPlan,
+    observed: &ConfigDependencies,
+    snapshot: &ResolutionSnapshot,
+) -> PersistedConfigDependencies {
+    let active_scopes = active_config_scopes(snapshot);
+    let mut merged = PersistedConfigDependencies::new();
+    for (&scope, state) in &plan.preserved {
+        if !active_scopes.contains(&scope) || plan.changed_scopes.contains(&scope) {
+            continue;
+        }
+        if let ScopeConfigState::Tracked(entries) = state
+            && !entries.is_empty()
+        {
+            merged.insert(scope, ScopeConfigState::Tracked(entries.clone()));
+        }
+    }
+    for (&scope, fresh_entries) in &observed.entries {
+        if fresh_entries.is_empty() {
+            continue;
+        }
+        match merged.entry(scope) {
+            std::collections::btree_map::Entry::Occupied(mut existing) => {
+                let drifted = match existing.get_mut() {
+                    ScopeConfigState::Tracked(entries) => {
+                        let mut changed = false;
+                        for (path, fingerprint) in fresh_entries {
+                            match entries.entry(path.clone()) {
+                                std::collections::btree_map::Entry::Vacant(slot) => {
+                                    slot.insert(fingerprint.clone());
+                                }
+                                std::collections::btree_map::Entry::Occupied(slot) => {
+                                    if slot.get() != fingerprint {
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        changed
+                    }
+                    ScopeConfigState::Dirty => false,
+                };
+                if drifted {
+                    existing.insert(ScopeConfigState::Dirty);
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(ScopeConfigState::Tracked(fresh_entries.clone()));
+            }
+        }
+    }
+    // A failed lookup may already have committed a fallback target. Retry the
+    // entire affected scope even if none of its config reads succeeded.
+    for &scope in &observed.io_errors {
+        merged.insert(scope, ScopeConfigState::Dirty);
+    }
+    merged
+}
+
+/// Returns whether an incremental pass with no file mutations or requeued
+/// stale references still needs a resolution sweep (either because an earlier
+/// sweep did not finish, the graph/file watermark changed, or out-of-band
+/// build/module configuration files changed on disk).
+///
+/// # Errors
+/// Propagates storage errors or [`EngineError::CANCELLED`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn needs_resolution_sweep(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    signal: Option<&CancellationToken>,
+) -> zg_code::EngineResult<bool> {
+    needs_resolution_sweep_with_files_digest(store, source_root, None, signal)
+}
+
+/// Returns whether a resolution sweep is needed, using a caller-provided files digest.
+///
+/// # Errors
+pub fn needs_resolution_sweep_with_files_digest(
+    store: &IndexStore,
+    source_root: Option<&Path>,
+    files_digest: Option<&str>,
+    signal: Option<&CancellationToken>,
+) -> zg_code::EngineResult<bool> {
+    if !store.graph_enabled() {
+        return Ok(false);
+    }
+    throw_if_cancelled(signal)?;
+    if !store.has_completed_sweep(files_digest, signal)? {
+        return Ok(true);
+    }
+    if csharp::project_layout_changed_for_unchanged_index(store, source_root, signal)? {
+        return Ok(true);
+    }
+    config_dependencies_changed(store, source_root, signal)
 }
 
 /// Resolves pending references each sweep: relative import specifiers onto
@@ -127,16 +490,82 @@ pub fn resolve_pending(
     // cancellation during either step ends here instead of growing an index the
     // pass will discard.
     throw_if_cancelled(signal)?;
-    let snapshot = store.resolution_snapshot(signal)?;
+    // Requeue any language whose external config dependencies changed before
+    // projecting `ResolutionSnapshot` so `snapshot.imports` immediately reflects
+    // reset import edges without a redundant import refresh.
+    let config_plan = sync_config_dependencies(store, source_root, signal)?;
+    let mut snapshot = store.resolution_snapshot(signal)?;
     let mut sweep = ResolutionSweep::default();
     let mut caches = RuleCaches {
         source_root: source_root.map(Path::to_path_buf),
         ..RuleCaches::default()
     };
+    // Pages commit before their new config dependencies can be published.
+    // Keep the plan in memory and invalidate both records before the first
+    // writeback so an interrupted sweep rediscovers dependencies on retry.
+    if config_plan.is_some() {
+        store.requeue_languages_and_update_state(&[], CONFIG_DEPENDENCIES_KEY, None)?;
+    } else {
+        store.clear_sweep_complete()?;
+    }
     csharp::sync_project_layout(store, &snapshot, &mut caches, signal)?;
+    let mut converged = false;
+    for pass in 0..MAX_CONVERGENCE_PASSES {
+        if pass > 0 {
+            throw_if_cancelled(signal)?;
+            store.refresh_snapshot_imports(&mut snapshot)?;
+            caches.reset_for_next_pass();
+        }
+        let (pass_resolved, unresolved_refs) =
+            sweep_pending_pass(store, &snapshot, &mut caches, &mut sweep, signal)?;
+        if pass_resolved == 0 || unresolved_refs == 0 {
+            converged = true;
+            break;
+        }
+    }
+    if let Some(plan) = config_plan {
+        let merged = merge_config_dependencies(&plan, &caches.config_deps, &snapshot);
+        let config_json = serialize_config_dependencies(&merged)?;
+        let dirty = merged
+            .values()
+            .any(|state| matches!(state, ScopeConfigState::Dirty));
+        if converged && !dirty {
+            store.mark_sweep_complete_with_state(
+                Some((CONFIG_DEPENDENCIES_KEY, Some(&config_json))),
+                signal,
+            )?;
+        } else {
+            // Preserve successful scopes across read errors or mid-sweep drift.
+            // At the pass limit, save progress without marking completion so
+            // the next sweep resumes instead of requeuing the same work.
+            store.requeue_languages_and_update_state(
+                &[],
+                CONFIG_DEPENDENCIES_KEY,
+                Some(&config_json),
+            )?;
+        }
+    } else if converged {
+        store.mark_sweep_complete_with_state(None, signal)?;
+    }
+    Ok(sweep)
+}
+
+/// Runs one full pending-queue pass and returns `(pass_resolved, unresolved_refs)`:
+/// the count of references resolved and committed in this pass (across all edge
+/// kinds, including `Calls`) and the count of non-`Declares` references left
+/// unresolved.
+fn sweep_pending_pass(
+    store: &IndexStore,
+    snapshot: &ResolutionSnapshot,
+    caches: &mut RuleCaches,
+    sweep: &mut ResolutionSweep,
+    signal: Option<&CancellationToken>,
+) -> zg_code::EngineResult<(usize, usize)> {
+    let mut pass_resolved = 0;
+    let mut unresolved_refs = 0;
     let mut cursor = 0;
     loop {
-        let page = store.list_pending_refs(PENDING_PAGE, cursor, &snapshot)?;
+        let page = store.list_pending_refs(PENDING_PAGE, cursor, snapshot)?;
         sweep.scanned += page.refs.len();
         let mut batch = QueuedBatch::default();
         for stored in &page.refs {
@@ -144,16 +573,21 @@ pub fn resolve_pending(
             // a full page is not a short step; check between references rather
             // than only at the page boundary.
             throw_if_cancelled(signal)?;
-            match classify(store, &snapshot, stored, &mut caches)? {
+            match classify(store, snapshot, stored, caches)? {
                 // Declares edges stay pending as receiver-typed evidence, and
                 // refs no rule reaches wait for a later sweep.
-                Outcome::Deferred => {}
+                Outcome::Deferred => {
+                    if stored.reference.ref_kind != GraphEdgeKind::Declares {
+                        unresolved_refs += 1;
+                    }
+                }
                 Outcome::Failed => batch.failures.push(stored.id),
                 Outcome::Resolved { resolution, rule } => {
                     sweep.record(rule);
                     batch.resolutions.push(resolution);
                 }
                 Outcome::Ambiguous(candidates) => {
+                    unresolved_refs += 1;
                     // An unchanged candidate set is already durable evidence:
                     // rewriting the same JSON every sweep only burns WAL writes.
                     if stored.candidates.as_deref() != Some(candidates.as_slice()) {
@@ -165,14 +599,16 @@ pub fn resolve_pending(
         // Write back at the page boundary: everything decided so far is
         // durable, so a cancelled or failing later page leaves its references
         // pending without discarding the work already done.
-        batch.write_back(store, &snapshot, &mut sweep)?;
+        let (batch_resolved, batch_stale) = batch.write_back(store, snapshot, sweep)?;
+        pass_resolved += batch_resolved;
+        unresolved_refs += batch_stale;
         let Some(next) = page.next_cursor else {
             break;
         };
         throw_if_cancelled(signal)?;
         cursor = next;
     }
-    Ok(sweep)
+    Ok((pass_resolved, unresolved_refs))
 }
 
 /// References per queue page: large enough to amortize the cursor query and
@@ -189,7 +625,8 @@ struct QueuedBatch {
 }
 
 impl QueuedBatch {
-    /// Applies this page's decisions and folds their counts into `sweep`.
+    /// Applies this page's decisions and folds their counts into `sweep`,
+    /// returning `(resolved, stale)` for this batch.
     /// Storage revalidates every row, so proposals whose reference or endpoint
     /// a concurrent write hid are dropped into the stale count instead of
     /// binding.
@@ -198,11 +635,15 @@ impl QueuedBatch {
         store: &IndexStore,
         snapshot: &ResolutionSnapshot,
         sweep: &mut ResolutionSweep,
-    ) -> zg_code::EngineResult<()> {
+    ) -> zg_code::EngineResult<(usize, usize)> {
+        let mut resolved = 0;
+        let mut stale = 0;
         if !self.resolutions.is_empty() {
             let stats = store.apply_resolutions(&self.resolutions, snapshot)?;
             sweep.resolved += stats.resolved;
             sweep.stale += stats.stale;
+            resolved = stats.resolved;
+            stale = stats.stale;
         }
         if !self.failures.is_empty() {
             sweep.failed += store.apply_failures(&self.failures, snapshot)?;
@@ -210,7 +651,7 @@ impl QueuedBatch {
         if !self.candidates.is_empty() {
             sweep.candidates_recorded += store.record_candidates(&self.candidates, snapshot)?;
         }
-        Ok(())
+        Ok((resolved, stale))
     }
 }
 
@@ -254,8 +695,9 @@ pub enum Rule {
 #[derive(Default)]
 pub struct RuleCaches {
     pub source_root: Option<std::path::PathBuf>,
+    pub config_deps: ConfigDependencies,
     pub module_configs: HashMap<String, Result<Option<Arc<serde_json::Value>>, ()>>,
-    pub tsconfigs: HashMap<String, Result<Option<Arc<module_config::TsConfig>>, ()>>,
+    pub tsconfigs: module_config::TsConfigCache,
     pub go_modules: HashMap<String, Option<String>>,
     pub importing_paths: HashMap<u32, Option<String>>,
     pub importing_files: HashMap<u32, Vec<u32>>,
@@ -306,6 +748,25 @@ pub struct RuleCaches {
 }
 
 impl RuleCaches {
+    /// Clears graph-derived per-pass memos between convergence passes while
+    /// preserving disk-read project/config layout snapshots so every pass uses
+    /// the same filesystem view recorded in `csharp_projects` and `config_deps`.
+    pub fn reset_for_next_pass(&mut self) {
+        let mut csharp = std::mem::take(&mut self.csharp);
+        csharp.reset_for_next_pass();
+        let mut rust_types = std::mem::take(&mut self.rust_types);
+        rust_types.reset_for_next_pass();
+        *self = Self {
+            source_root: self.source_root.take(),
+            config_deps: std::mem::take(&mut self.config_deps),
+            module_configs: std::mem::take(&mut self.module_configs),
+            go_modules: std::mem::take(&mut self.go_modules),
+            rust_types,
+            csharp,
+            ..Self::default()
+        };
+    }
+
     // The workspace writer serializes the sweep, so imports cannot change
     // until it finishes. Drop this cache before the next indexing pass.
     fn imports(
@@ -370,7 +831,9 @@ impl ResolutionSweep {
 /// Rust's `use` and Java's `import` name an entity, so they continue into the
 /// name rules; an import that addresses a module instead defers rather than
 /// guessing at a same-named symbol when the path rules could not place it.
-fn classify(
+///
+/// # Errors
+pub fn classify(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
     stored: &StoredPendingRef,

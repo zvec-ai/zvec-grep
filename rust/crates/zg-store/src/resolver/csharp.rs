@@ -89,6 +89,8 @@ pub fn canonical_path(path: &str) -> std::borrow::Cow<'_, str> {
 /// Detects whether the `.csproj` project layout for indexed C# files changed
 /// since the previous sweep and requeues resolved/failed C# references so
 /// incremental refreshes stay consistent with a full rebuild.
+///
+/// # Errors
 pub fn sync_project_layout(
     store: &IndexStore,
     snapshot: &ResolutionSnapshot,
@@ -139,7 +141,9 @@ pub fn sync_project_layout(
 
 /// Checks whether the `.csproj` project layout for already-indexed C#
 /// directories changed on disk, without projecting a full `ResolutionSnapshot`.
-pub(super) fn project_layout_changed_for_unchanged_index(
+///
+/// # Errors
+pub fn project_layout_changed_for_unchanged_index(
     store: &IndexStore,
     source_root: Option<&Path>,
     signal: Option<&CancellationToken>,

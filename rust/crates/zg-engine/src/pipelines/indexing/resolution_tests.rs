@@ -3417,3 +3417,71 @@ fn rust_cargo_toml_rebinds_resolved_edges_and_recovers_from_dirty_or_corrupt_sta
         "deleting all Rust files must prune Rust config dependencies"
     );
 }
+
+#[test]
+fn reset_for_next_pass_preserves_csharp_project_layout_snapshot_when_csproj_flickers() {
+    use zg_store::resolver::{
+        Outcome, RuleCaches, classify, project_layout_changed_for_unchanged_index,
+        sync_project_layout,
+    };
+
+    let home = tempfile::tempdir().expect("csharp layout flicker workspace");
+    std::fs::create_dir(home.path().join("Lib")).expect("lib dir");
+    std::fs::write(home.path().join("App.csproj"), "<Project/>").expect("app csproj");
+    let lib_csproj = home.path().join("Lib/Lib.csproj");
+    std::fs::write(&lib_csproj, "<Project/>").expect("lib csproj");
+
+    let store = open(&home.path().join("index"));
+    index_source(
+        &store,
+        "Lib/Worker.cs",
+        "class Worker { public static void Run() {} }",
+    );
+    let caller = index_source(
+        &store,
+        "Caller.cs",
+        "class Caller { void Go() { Worker.Run(); } }",
+    );
+
+    let snapshot = store.resolution_snapshot(None).expect("snapshot");
+    let mut caches = RuleCaches {
+        source_root: Some(home.path().to_path_buf()),
+        ..RuleCaches::default()
+    };
+    sync_project_layout(&store, &snapshot, &mut caches, None).expect("sync project layout");
+    let pending = store
+        .list_pending_refs(64, 0, &snapshot)
+        .expect("pending refs");
+    let call_ref = pending
+        .refs
+        .iter()
+        .find(|r| r.file_id == caller.get() && r.name_tail == "Run")
+        .expect("Worker.Run pending ref");
+
+    // Pass 0 sees two separate projects and keeps Worker.Run() pending.
+    assert!(matches!(
+        classify(&store, &snapshot, call_ref, &mut caches).expect("pass 0 classify"),
+        Outcome::Deferred
+    ));
+
+    // Simulate `Lib/Lib.csproj` briefly disappearing during atomic replace
+    // before Pass 1; resetting caches must retain the Pass-0 project layout
+    // snapshot instead of re-probing disk and folding Lib/Worker.cs into App.
+    let hidden = home.path().join("Lib/Lib.csproj.tmp");
+    std::fs::rename(&lib_csproj, &hidden).expect("hide lib csproj");
+    caches.reset_for_next_pass();
+    assert!(
+        matches!(
+            classify(&store, &snapshot, call_ref, &mut caches).expect("pass 1 classify"),
+            Outcome::Deferred
+        ),
+        "Pass 1 must keep using the synced C# project layout snapshot"
+    );
+
+    // Once Lib/Lib.csproj is back, disk matches the persisted fingerprint.
+    std::fs::rename(&hidden, &lib_csproj).expect("restore lib csproj");
+    assert!(
+        !project_layout_changed_for_unchanged_index(&store, Some(home.path()), None)
+            .expect("layout check")
+    );
+}

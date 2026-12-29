@@ -2,10 +2,14 @@
 //! zg-lite. The bindings tests stay here because they depend on the engine's
 //! resolution test support module.
 
+pub(crate) use zg_store::resolver::needs_resolution_sweep_with_files_digest;
 pub(crate) use zg_store::resolver::resolve_pending;
 
 #[cfg(test)]
 pub(crate) use zg_store::resolver::import_names_a_missing_module;
+
+#[cfg(test)]
+pub(crate) use zg_store::resolver::needs_resolution_sweep;
 
 #[cfg(test)]
 mod bindings {

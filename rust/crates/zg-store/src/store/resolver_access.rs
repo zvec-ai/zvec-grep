@@ -13,13 +13,14 @@
 
 use std::collections::HashSet;
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::{IndexStore, StoreState, graph_disabled, graph_error};
 use zg_code::{
     EngineError, EngineResult,
     domain::{
-        FileId,
+        FileId, FileIndexStatus, FileRecord,
         resolution::{PathIndex, ResolutionSnapshot, SymbolIndex},
     },
 };
@@ -46,6 +47,19 @@ impl IndexStore {
             let imports = graph(state)?.resolved_imports().map_err(graph_error)?;
             Ok(ResolutionSnapshot::new(paths, symbols, imports))
         })
+    }
+
+    /// Refreshes `snapshot.imports` from committed `resolved` import edges
+    /// without re-reading canonical symbols from zvec. Called between
+    /// convergence passes so subsequent passes observe newly resolved import
+    /// scopes identically to a follow-up sweep.
+    pub(crate) fn refresh_snapshot_imports(
+        &self,
+        snapshot: &mut ResolutionSnapshot,
+    ) -> EngineResult<()> {
+        let imports = self.read(|state| graph(state)?.resolved_imports().map_err(graph_error))?;
+        snapshot.refresh_imports(imports);
+        Ok(())
     }
 
     /// Read one bounded page, hiding refs whose source file is not Indexed.
@@ -249,16 +263,116 @@ impl IndexStore {
         self.read(|state| graph(state)?.resolver_state(key).map_err(graph_error))
     }
 
-    /// Persists one resolver-owned state entry across sweeps.
+    /// Whether any cross-file reference has already resolved or failed.
     ///
     /// # Errors
-    pub fn set_resolver_state(&self, key: &str, value: &str) -> EngineResult<()> {
+    pub fn has_completed_references(&self) -> EngineResult<bool> {
+        self.read(|state| {
+            graph(state)?
+                .has_completed_references()
+                .map_err(graph_error)
+        })
+    }
+
+    /// Returns whether a full resolution sweep has completed since the most
+    /// recent graph mutation, canonical file-store change, or requeue.
+    ///
+    /// # Errors
+    pub fn has_completed_sweep(
+        &self,
+        cached_files_digest: Option<&str>,
+        signal: Option<&CancellationToken>,
+    ) -> EngineResult<bool> {
+        self.read(|state| {
+            let Ok(graph) = state.graph.as_ref() else {
+                return Ok(true);
+            };
+            let computed;
+            let files_digest = if let Some(digest) = cached_files_digest {
+                digest
+            } else {
+                computed = files_watermark_digest(&state.files.list()?, signal)?;
+                computed.as_str()
+            };
+            graph
+                .has_completed_sweep_with_files_digest(files_digest)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Persists that a full resolution sweep finished for the current graph
+    /// and canonical file-store state, atomically updating or clearing one
+    /// companion resolver-state entry.
+    ///
+    /// # Errors
+    pub fn mark_sweep_complete_with_state(
+        &self,
+        companion: Option<(&str, Option<&str>)>,
+        signal: Option<&CancellationToken>,
+    ) -> EngineResult<()> {
+        self.write(|state| {
+            let files_digest = files_watermark_digest(&state.files.list()?, signal)?;
+            let Ok(graph) = state.graph.as_mut() else {
+                return Ok(());
+            };
+            graph
+                .mark_sweep_complete_with_state(&files_digest, companion)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Removes the sweep-completion marker so an interrupted sweep always
+    /// resumes on the next pass.
+    ///
+    /// # Errors
+    pub fn clear_sweep_complete(&self) -> EngineResult<()> {
+        self.write(|state| {
+            let Ok(graph) = state.graph.as_mut() else {
+                return Ok(());
+            };
+            graph.clear_sweep_complete().map_err(graph_error)
+        })
+    }
+
+    /// Atomically updates a language layout fingerprint, invalidates
+    /// `sweep_complete`, and optionally requeues resolved/failed references for
+    /// `language`.
+    ///
+    /// # Errors
+    pub fn update_language_layout_state(
+        &self,
+        language: &str,
+        key: &str,
+        value: &str,
+        requeue_language: bool,
+    ) -> EngineResult<usize> {
         self.write(|state| {
             state
                 .graph
                 .as_mut()
                 .map_err(|_| graph_disabled())?
-                .set_resolver_state(key, value)
+                .update_language_layout_state(language, key, value, requeue_language)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Atomically requeues resolved/failed references for `languages`,
+    /// invalidates `sweep_complete`, and updates or removes one resolver-state
+    /// entry.
+    ///
+    /// # Errors
+    pub fn requeue_languages_and_update_state(
+        &self,
+        languages: &[&str],
+        key: &str,
+        value: Option<&str>,
+    ) -> EngineResult<usize> {
+        self.write(|state| {
+            state
+                .graph
+                .as_mut()
+                .map_err(|_| graph_disabled())?
+                .requeue_languages_and_update_state(languages, key, value)
                 .map_err(graph_error)
         })
     }
@@ -273,20 +387,6 @@ impl IndexStore {
                 .as_mut()
                 .map_err(|_| graph_disabled())?
                 .delete_resolver_state(key)
-                .map_err(graph_error)
-        })
-    }
-
-    /// Requeues every resolved or failed reference for `language`.
-    ///
-    /// # Errors
-    pub fn requeue_language_resolutions(&self, language: &str) -> EngineResult<usize> {
-        self.write(|state| {
-            state
-                .graph
-                .as_mut()
-                .map_err(|_| graph_disabled())?
-                .requeue_language_resolutions(language)
                 .map_err(graph_error)
         })
     }
@@ -376,4 +476,57 @@ fn eligible_ref_ids(
         .filter(|r| snapshot.visible_file_id(&r.reference.owner_id) == Some(r.file_id))
         .map(|r| r.id)
         .collect())
+}
+
+fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        Err(EngineError::cancelled("indexing was cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Computes a deterministic SHA-256 digest over canonical file-store state
+/// (file id, normalized path, indexing status, entity count, and content hash)
+/// so an older binary replacing or clearing a file without emitting graph
+/// edges or `zg_stale_names` still invalidates `sweep_complete`.
+///
+/// # Errors
+pub fn files_watermark_digest(
+    files: &[FileRecord],
+    signal: Option<&CancellationToken>,
+) -> EngineResult<String> {
+    check_cancelled(signal)?;
+    let mut ordered: Vec<&FileRecord> = files.iter().collect();
+    ordered.sort_by_key(|file| file.id().get());
+    let mut hasher = Sha256::new();
+    for file in ordered {
+        check_cancelled(signal)?;
+        hasher.update(file.id().get().to_le_bytes());
+        let path = file
+            .relative_path()
+            .as_path()
+            .to_string_lossy()
+            .replace('\\', "/");
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        let (status_tag, entity_count): (u8, u64) = match file.index_status() {
+            FileIndexStatus::NotIndexed => (0, 0),
+            FileIndexStatus::Indexed { entity_count, .. } => (1, *entity_count),
+            FileIndexStatus::Skipped => (2, 0),
+            FileIndexStatus::Deleting => (3, 0),
+            FileIndexStatus::Failed { .. } => (4, 0),
+        };
+        hasher.update([status_tag]);
+        hasher.update(entity_count.to_le_bytes());
+        match file.snapshot().content_hash.as_deref() {
+            Some(hash) => {
+                hasher.update([1_u8]);
+                hasher.update((hash.len() as u64).to_le_bytes());
+                hasher.update(hash.as_bytes());
+            }
+            None => hasher.update([0_u8]),
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
 }

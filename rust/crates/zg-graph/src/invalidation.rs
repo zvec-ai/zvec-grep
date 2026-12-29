@@ -216,6 +216,9 @@ impl SqliteGraphStorage {
 
     /// Probe the partial `edges_name_tail` index. A fresh build has only
     /// pending references and file-local edges, so there is nothing to requeue.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
     pub fn has_completed_references(&self) -> Result<bool> {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM edges
@@ -244,6 +247,10 @@ impl SqliteGraphStorage {
         Ok(stored == current_sweep_watermark(&self.connection, files_digest)?)
     }
 
+    /// Returns whether a complete resolution sweep succeeded.
+    ///
+    /// # Errors
+    /// Propagates SQLite errors.
     #[cfg(test)]
     pub fn has_completed_sweep(&self) -> Result<bool> {
         self.has_completed_sweep_with_files_digest("")

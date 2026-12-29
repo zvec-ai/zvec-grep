@@ -7,6 +7,7 @@ pub(crate) mod read_session;
 mod store;
 
 pub(crate) use store::{IndexStore, IndexedSourceFile, InspectPublished, ReadView};
+pub(crate) use zg_store::store::files_watermark_digest;
 
 #[cfg(test)]
 pub(crate) use store::IndexedSourceEntity;
