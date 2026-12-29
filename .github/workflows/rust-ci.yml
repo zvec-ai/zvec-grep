@@ -183,6 +183,12 @@ jobs:
           binary=zg
           if [[ "$RUNNER_OS" == Windows ]]; then binary=zg.exe; fi
           cp "target/lite/$binary" "$RUNNER_TEMP/$binary"
+          # zg-lite links libzvec_c_api dynamically; the build script stages
+          # the runtime library in target/lite, and the @executable_path rpath
+          # expects it beside the executable once it leaves Cargo's tree.
+          for lib in target/lite/libzvec_c_api.* target/lite/zvec_c_api.*; do
+            if [[ -e "$lib" ]]; then cp "$lib" "$RUNNER_TEMP/"; fi
+          done
           cd "$RUNNER_TEMP"
           wc -c "$binary"
           printf 'zg-lite\n' | "./$binary" --rg --no-config -qP '(?<=zg-)lite' -

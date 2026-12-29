@@ -7031,6 +7031,8 @@ dependencies = [
  "zg-code",
  "zg-pattern",
  "zg-store",
+ "zvec-rust",
+ "zvec-rust-build",
 ]
 
 [[package]]

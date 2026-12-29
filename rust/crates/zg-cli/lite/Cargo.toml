@@ -17,11 +17,19 @@ required-features = ["cli"]
 cli = []
 
 [dependencies]
+# Direct dependency so the build script receives DEP_ZVEC_RUST_LIB_DIR and
+# can stage libzvec_c_api next to the binary, as the full CLI does.
 ripgrep.workspace = true
 uuid.workspace = true
+zvec-rust.workspace = true
 zg-code = { path = "../../zg-code" }
 zg-pattern = { path = "../../zg-engine/pattern" }
 zg-store = { path = "../../zg-store" }
+
+[build-dependencies]
+# zg-store pulls in zvec-rust, so the `zg` binary links libzvec_c_api
+# dynamically; give it the same rpath/staging treatment as the full CLI.
+zvec-rust-build.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
