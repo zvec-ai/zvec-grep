@@ -156,11 +156,12 @@ fn text_in_where<'a>(field: &str, values: impl Iterator<Item = &'a str>) -> Stri
 
 /// SQL string literals quote apostrophes by doubling. A NUL cannot travel in a
 /// literal, so callers reject it before reaching this point.
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn like_literal(value: &str) -> String {
+/// Escapes SQL LIKE wildcards so a value matches literally under `ESCAPE '\'`.
+pub(super) fn like_literal(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('%', "\\%")

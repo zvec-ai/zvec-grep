@@ -20,7 +20,9 @@ use super::{
     Tables, corrupt, encode_ancestor_ids, file_name_projection, filter, query_rows, sqlite_error,
 };
 use crate::fragments::FragmentsTable;
-use crate::types::{DirectoryResolver, IndexedFragment, StorageSearchFilter, StorageSearchHit};
+use crate::types::{
+    DirectoryResolver, IndexedFragment, StorageSearchFilter, StorageSearchHit, StorageSearchPath,
+};
 
 const QUERY_BATCH: usize = 1024;
 
@@ -181,10 +183,93 @@ impl FragmentsTable for Fragments {
         filter: Option<&StorageSearchFilter>,
         resolve_directory: DirectoryResolver<'_>,
     ) -> EngineResult<Vec<StorageSearchHit>> {
-        let _ = (query, limit, filter, resolve_directory);
-        Err(EngineError::unsupported(
-            "full-text search is unavailable in the SQLite backend",
-        ))
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Tokenized full-text search needs the native analyzer; this
+        // case-insensitive scan keeps best-effort recall (symbol suggestions)
+        // working without it. The query splits on non-alphanumeric separators
+        // so scoped names like "lib/view" match any token the way the native
+        // tokenizer would; wildcards in the tokens match literally, and rows
+        // whose symbol name contains the longest token rank first so the
+        // caller's bounded recall keeps the relevant definitions.
+        let query = replace_nul_with_space(query).into_owned();
+        let tokens = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>();
+        let contains = |pattern: &str| {
+            format!(
+                " LIKE {} ESCAPE '\\' COLLATE NOCASE",
+                filter::quote(pattern)
+            )
+        };
+        let wrapped = |text: &str| format!("%{}%", filter::like_literal(text));
+        let mut sql = String::from(
+            "SELECT document_id, entity_id, file_id FROM fragments WHERE kind = ?1 AND (",
+        );
+        if tokens.is_empty() {
+            sql.push_str("fts_text");
+            sql.push_str(&contains(&wrapped(&query)));
+        } else {
+            let matches = tokens
+                .iter()
+                .map(|token| format!("fts_text{}", contains(&wrapped(token))))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            sql.push_str(&matches);
+        }
+        sql.push(')');
+        if let Some(where_clause) = filter::build_where(filter, resolve_directory)? {
+            sql.push_str(" AND (");
+            sql.push_str(&where_clause);
+            sql.push(')');
+        }
+        let ranked = tokens
+            .iter()
+            .max_by_key(|token| token.chars().count())
+            .copied()
+            .unwrap_or_default();
+        // Shorter documents carry a higher token density, approximating the
+        // native ranking where compact definitions surface before long files.
+        sql.push_str(" ORDER BY CASE WHEN symbol_name = ");
+        sql.push_str(&filter::quote(ranked));
+        sql.push_str(" COLLATE NOCASE THEN 0 WHEN symbol_name ");
+        sql.push_str(&contains(&wrapped(ranked)));
+        sql.push_str(" THEN 1 ELSE 2 END, length(fts_text), document_id LIMIT ?2");
+        let connection = self.tables.lock()?;
+        let rows = query_rows(
+            &connection,
+            "search fragment text",
+            &sql,
+            params![
+                CollectionKind::Text.as_str(),
+                i64::try_from(limit).map_err(|_| EngineError::invalid_argument(
+                    "full-text search limit exceeds i64"
+                ))?
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
+        rows.into_iter()
+            .map(|(document_id, entity_id, file_id)| {
+                let file_id = u32::try_from(file_id)
+                    .map_err(|_| corrupt("fragment ownership is outside the u32 range"))?;
+                Ok(StorageSearchHit {
+                    collection: CollectionKind::Text,
+                    document_id,
+                    entity_id: EntityId::from_string(entity_id),
+                    file_id: FileId::new(file_id),
+                    path: StorageSearchPath::Fts,
+                    score: 0.0,
+                })
+            })
+            .collect()
     }
 
     fn find_symbol_entity_ids(

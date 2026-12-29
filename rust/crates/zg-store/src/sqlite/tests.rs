@@ -192,10 +192,17 @@ fn tables_round_trip_and_reopen_in_both_modes() {
         .put(&file_record(file.id(), "src/nested/helper.rs"), &[])
         .expect_err("read-only files reject writes");
     assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
-    let error = fragments
-        .search_fts("text", 1, None, &|_path: &SourcePath| Ok(None))
-        .expect_err("fts is unsupported");
-    assert_eq!(error.code(), EngineError::UNSUPPORTED);
+    let hits = fragments
+        .search_fts("TEXT", 10, None, &|_path: &SourcePath| Ok(None))
+        .expect("substring full-text recall");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entity_id, *entity.id());
+    assert_eq!(hits[0].file_id, file.id());
+    assert!(hits[0].document_id.contains(entity.id().as_str()));
+    let hits = fragments
+        .search_fts("missing", 10, None, &|_path: &SourcePath| Ok(None))
+        .expect("absent terms recall nothing");
+    assert!(hits.is_empty());
     let error = fragments
         .search_vector(
             zg_code::domain::CollectionKind::Text,

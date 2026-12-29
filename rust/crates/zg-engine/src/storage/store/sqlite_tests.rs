@@ -166,7 +166,7 @@ fn sqlite_storage_rejects_zvec_writers_and_vice_versa() {
 }
 
 #[test]
-fn sqlite_storage_reports_search_as_unsupported() {
+fn sqlite_storage_recalls_text_without_native_collections() {
     let directory = tempfile::tempdir().expect("workspace");
     let storage = open_sqlite(directory.path(), false);
     let (file, entity, fragment) = sqlite_fixture(&storage, "src/orchard.rs");
@@ -177,10 +177,11 @@ fn sqlite_storage_reports_search_as_unsupported() {
             std::slice::from_ref(&fragment),
         )
         .expect("index file");
-    let error = storage
+    let hits = storage
         .search_fts("orchard", 10, None)
-        .expect_err("full-text search needs the native collections");
-    assert_eq!(error.code(), EngineError::UNSUPPORTED);
+        .expect("substring full-text recall works without the native analyzer");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entity_id, *entity.id());
     let error = storage
         .search_vector(CollectionKind::Text, &[1.0, 0.0, 0.0], 10, None)
         .expect_err("vector search needs the native collections");
