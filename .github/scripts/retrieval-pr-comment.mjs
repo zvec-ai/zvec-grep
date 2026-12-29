@@ -256,9 +256,10 @@ function comparisonSuites({ includesAacr, includesPdf }) {
   ];
 }
 
-// Schema 4 spans two scoring protocols. Identify the historical harness by
-// its pinned suite blob without importing code from the workflow run.
+// Identify historical scoring by pinned harness blobs, independently of the
+// artifact and without importing code from the workflow run.
 const V2_SUITE_BLOB = "5d78048992cf88c13b3ac89fda2c16f37a45d5fb";
+const V3_PDF_RUNNER_BLOB = "3302edbe08fd7005df6bbb526b2f132d991abf36";
 const V2_QA_SCORING = { version: 2, entity_match: "contains" };
 const V2_PILOT_QA_SCORING = {
   ...V2_QA_SCORING,
@@ -272,6 +273,7 @@ export function validateComparison(
   {
     harnessCommit,
     includesPdf = false,
+    pdfRunnerBlob,
     includesAacr = false,
     aacrGoldBlob,
     scoringVersion = report.qa_scoring?.version ??
@@ -300,7 +302,9 @@ export function validateComparison(
   if (hasControls) assert.deepEqual(report.aacr_scope, legacy.scope);
   else assert.ok(!Object.hasOwn(report, "aacr_scope"), "Unexpected AACR scope");
   const pdfIdentity = includesPdf
-    ? validatePdfIdentity(report.pdf_identity ?? {})
+    ? validatePdfIdentity(report.pdf_identity ?? {}, {
+        legacyNativeRanks: pdfRunnerBlob === V3_PDF_RUNNER_BLOB,
+      })
     : null;
   if (includesPdf) {
     assert.equal(
@@ -744,6 +748,20 @@ async function readComparisonVersion(github, repo, run) {
     includesAacr,
     scoringVersion: suite.sha === V2_SUITE_BLOB ? 2 : QA_SCORING.version,
   };
+  if (includesPdf) {
+    const { data: runner } = await github.rest.repos.getContent({
+      ...repo,
+      ref: harnessCommit,
+      path: "benchmarks/zg-retrieval/pdf/ci-run.mjs",
+    });
+    assert.equal(runner.type, "file", "Invalid PDF runner file");
+    assert.match(
+      runner.sha ?? "",
+      /^[a-f0-9]{40}$/,
+      "Missing PDF runner blob identity",
+    );
+    version.pdfRunnerBlob = runner.sha;
+  }
   if (includesAacr) {
     const { data: gold } = await github.rest.repos.getContent({
       ...repo,

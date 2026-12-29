@@ -150,6 +150,21 @@ fn pages(range: &ContentRange) -> &[u32] {
     pages
 }
 
+fn survey_pages(items: &[ContextItem]) -> BTreeMap<u32, &ContextItem> {
+    let mut found = BTreeMap::new();
+    for item in items
+        .iter()
+        .filter(|i| i.relative_path == Path::new("survey.pdf"))
+    {
+        let [page] = pages(&item.range) else {
+            panic!("one physical page per indexed PDF result")
+        };
+        assert_eq!(item.content_range, item.range);
+        assert!(found.insert(*page, item).is_none(), "duplicate page {page}");
+    }
+    found
+}
+
 #[tokio::test]
 async fn overlap_keeps_independent_stem_and_identifier_matches() {
     let english = crate::config::fts_languages::builtins()
@@ -205,22 +220,17 @@ async fn default_fts_deduplicates_a_word_next_to_a_cut_suffix() {
     let result = engine.context(fts(root, "employment")).await.expect("FTS");
     let distinct = engine.context(fts(root, "wages")).await.expect("FTS");
     engine.close();
-    assert_eq!(result.items.len(), 1);
-    assert!(pages(&result.items[0].range).contains(&2));
+    // The surviving window contributes two pages, but only one occurrence.
+    assert_eq!(result.items.len(), 2);
+    let hits = survey_pages(&result.items);
+    assert!(hits[&2].content.ends_with("\nemployment"));
+    assert_eq!(result.items[0].entity_id, result.items[1].entity_id);
     // Identical terms on opposite sides of the overlap are separate hits.
-    assert_eq!(distinct.items.len(), 2);
-    assert!(
-        distinct
-            .items
-            .iter()
-            .any(|item| pages(&item.range) == [1, 2])
-    );
-    assert!(
-        distinct
-            .items
-            .iter()
-            .any(|item| pages(&item.range) == [2, 3])
-    );
+    let hits = survey_pages(&distinct.items);
+    assert_eq!(hits.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(hits[&1].content.ends_with("wages"));
+    assert!(hits[&3].content.ends_with("wages"));
+    assert_ne!(hits[&1].entity_id, hits[&3].entity_id);
 }
 
 #[tokio::test]
@@ -247,7 +257,9 @@ async fn whitespace_token_survives_pdf_overlap_cut() {
     let whole = engine.context(fts(root, "red-blue")).await.expect("whole");
     let suffix = engine.context(fts(root, "blue")).await.expect("suffix");
     engine.close();
-    assert_eq!(whole.items.len(), 1);
+    let hits = survey_pages(&whole.items);
+    assert_eq!(hits.len(), 2);
+    assert!(hits[&2].content.starts_with("red-blue "));
     assert!(suffix.items.is_empty());
 }
 
@@ -341,17 +353,19 @@ async fn queries_reopen_pdf_page_windows_and_find_the_cross_page_phrase() {
         .context(fts(root, "Tamarisk Juniper"))
         .await
         .expect("cross-page FTS");
-    let mut complete = crossing
-        .items
-        .iter()
-        .filter(|item| item.content.contains("Tamarisk\n\nJuniper"));
-    let hit = complete.next().expect("phrase in indexed context");
-    assert!(complete.next().is_none());
-    assert_eq!(pages(&hit.range), [116, 117]);
-    assert_eq!(
-        pages(hit.excerpt_range.as_ref().expect("fragment")),
-        [116, 117]
-    );
+    let hits = survey_pages(&crossing.items);
+    assert_eq!(hits.len(), 2);
+    assert!(hits[&116].content.ends_with("Tamarisk"));
+    assert!(hits[&117].content.starts_with("Juniper"));
+    for (page, term) in [(116, "Tamarisk"), (117, "Juniper")] {
+        let hit = hits[&page];
+        let fragment = hit.excerpt_range.as_ref().expect("fragment");
+        assert_eq!(pages(fragment), [page]);
+        let origin = hit.range.start_byte_offset().expect("page start");
+        let start = fragment.start_byte_offset().expect("fragment start") - origin;
+        let end = fragment.end_byte_offset().expect("fragment end") - origin;
+        assert!(hit.content[start..end].contains(term));
+    }
 
     let last = engine
         .context(fts(root, "Observatory"))
@@ -360,7 +374,9 @@ async fn queries_reopen_pdf_page_windows_and_find_the_cross_page_phrase() {
     let [hit] = last.items.as_slice() else {
         panic!("one final-page hit")
     };
-    assert_eq!(pages(&hit.range), [116, 117]);
+    assert_eq!(pages(&hit.range), [117]);
+    assert!(hit.content.starts_with("Juniper"));
+    assert!(hit.content.ends_with("Observatory"));
     assert_eq!(pages(hit.excerpt_range.as_ref().expect("fragment")), [117]);
 
     for (query, expected_pages) in [
@@ -468,28 +484,25 @@ async fn fts_overlap_preserves_real_terms_without_indexing_partial_or_duplicate_
         .context(fts(root, "unemployment"))
         .await
         .expect("word");
-    assert_eq!(terms.items.len(), 2);
-    for name in ["long.md", "survey.pdf"] {
-        assert!(
-            terms
-                .items
-                .iter()
-                .any(|item| item.relative_path == Path::new(name)
-                    && item.content.contains("unemployment")),
-            "missing whole word in {name}"
-        );
-    }
+    assert_eq!(terms.items.len(), 3);
+    let pdf = survey_pages(&terms.items);
+    assert!(pdf[&116].content.contains("unemployment"));
+    assert!(
+        terms
+            .items
+            .iter()
+            .any(|i| i.relative_path == Path::new("long.md") && i.content.contains("unemployment"))
+    );
     let shared = engine
         .context(fts(root, "needle"))
         .await
         .expect("shared term");
-    let [hit] = shared.items.as_slice() else {
-        panic!("a single occurrence must not consume two result slots")
-    };
+    let hits = survey_pages(&shared.items);
+    assert_eq!(hits.len(), 2);
+    let hit = hits[&116];
     assert!(hit.content.contains("needle"));
-    assert!(pages(&hit.range).contains(&116));
     let evidence = hit.excerpt_range.as_ref().unwrap_or(&hit.range);
-    assert!(pages(evidence).contains(&116));
+    assert_eq!(pages(evidence), [116]);
     let distinct = engine
         .context(fts(root, "raven"))
         .await

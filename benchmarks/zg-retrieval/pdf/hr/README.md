@@ -238,17 +238,18 @@ indexes and matching models and scoring protocols. The environment variables
 above identify the candidate and harness to the combined reporter; CI supplies
 them automatically. Use the harness commit that generated the supplied reports.
 
-Each call retains the native Top 10 file paths and ranks so File MRR@10 can be
-checked against the frozen file Gold. Older reports without this evidence must
-be rebuilt from their original acquisition before validation with this harness.
+Each call retains the original first ten results in `native_top10` and each distinct
+path with its first native position in `file_ranking`. The one-based
+`file_first_hit_rank` counts distinct files, including hits beyond the cutoff.
+To rescore an older run, use the full saved acquisition. Its first ten results
+and first 100 pages can both omit files needed for scoring.
 
 ## Page scoring and failure semantics
 
-Suite protocol `vidore-v3-hr-retrieval-only-v3` adds the explicit frozen profile
-identity. It keeps one call per query/mode, the same full corpus, embedding
-choice, limits and scoring rules. Historical v2 used all 318 queries once;
-v1 used all 318 five times. Preserve their artifacts and compare base/head only
-under the same protocol and profile. The four code/text suites retain five calls.
+Suite protocol `vidore-v3-hr-retrieval-only-v4` changes only PDF file scoring.
+V3 used native result positions and introduced frozen profiles. V2 used all
+318 queries once and v1 used all 318 five times. Preserve earlier artifacts
+and compare both candidates under the same protocol and profile.
 
 The page protocol remains `pdf-matched-pages-v2` and the scorer remains
 `pdf-page-pytrec-eval-v1`. Explicit Matched page
@@ -265,8 +266,10 @@ count as relevant for Recall and RR; nDCG uses original linear grades. Within
 each mode, metrics give each selected query's single call equal weight
 (50 small / 318 full):
 
-- **File MRR@10** uses relevant files derived from positive page qrels and native
-  entity positions. It does not collapse results into a new distinct-file rank.
+- **File MRR@10** scans all returned hits in native order and keeps each path
+  once. The first file with any positive page judgment earns the reciprocal
+  of its distinct-file rank if it is among the first ten files, otherwise zero.
+  The returned page itself need not be relevant.
 - **Page Recall@10, MRR@10 and nDCG@10** use the first ten distinct page results.
 - **Page Recall@100 and MRR@100** use the first 100 distinct page results.
   MRR@100 averages each query’s reciprocal rank at that cutoff; MRR@10 uses

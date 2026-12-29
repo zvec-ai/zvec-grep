@@ -17,24 +17,19 @@ export function pdfReport(
 ) {
   const selected = getPdfProfile(profile);
   const fullGold = getPdfProfile("full").gold;
-  const fullFiles = [
-    ...new Set([...fullGold.values()].flat().map((g) => g.path)),
-  ];
+  const byFile = new Map([...fullGold.values()].flat().map((g) => [g.path, g]));
   const rows = PDF_MODES.flatMap((mode) =>
     selected.queries.map(({ id, query }) => {
       const gold = selected.gold.get(id);
       const target = gold[0];
       const goldFiles = new Set(gold.map((g) => g.path));
-      const nonGoldFile = fullFiles.find((path) => !goldFiles.has(path));
-      const negatives = [
-        ...new Map(
-          [...fullGold.values()].flat().map((g) => [g.id, g]),
-        ).values(),
-      ].filter((g) => !gold.some((item) => item.id === g.id));
+      const negatives = [...byFile.values()].filter(
+        (g) => !goldFiles.has(g.path),
+      );
       const ordered =
         firstRank === null
           ? []
-          : [...negatives.slice(0, firstRank - 1).map((g) => g.id), target.id];
+          : [...negatives.slice(0, firstRank - 1), target];
       const ideal = [...gold]
         .sort((a, b) => b.grade - a.grade)
         .slice(0, 10)
@@ -44,15 +39,15 @@ export function pdfReport(
         status: "success",
         latency_ms: 12,
         output_bytes: 2048,
-        native_top10: Array.from(
-          { length: firstRank === null ? 0 : Math.min(firstRank, 10) },
-          (_, index) => ({
-            rank: index + 1,
-            path: index + 1 === firstRank ? target.path : nonGoldFile,
-          }),
-        ),
+        native_top10: ordered
+          .slice(0, 10)
+          .map(({ path }, i) => ({ path, rank: i + 1 })),
+        file_ranking: ordered.map(({ path }, i) => ({
+          path,
+          native_rank: i + 1,
+        })),
         file_first_hit_rank: firstRank,
-        ordered_page_ids: ordered,
+        ordered_page_ids: ordered.map(({ id }) => id),
         evidence: {
           path: `evidence/${id}-${mode}.json.gz`,
           sha256: "d".repeat(64),

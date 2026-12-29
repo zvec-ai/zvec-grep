@@ -8,7 +8,6 @@ import { fileHash, readJson, run, writeJson } from "../core/io.mjs";
 import { summarizeIndexCounts } from "../core/index-counts.mjs";
 import { summarizeIndexSettings } from "../core/index-settings.mjs";
 import { packageCandidate } from "../engines/zg/run.mjs";
-import { scoreFileRetrieval } from "../metrics/files.mjs";
 import {
   PDF_CORPUS_ID,
   PDF_MODEL,
@@ -19,6 +18,7 @@ import {
   validatePdfReport,
   markdownPdfReport,
 } from "../reports/pdf.mjs";
+import { scorePdfFiles } from "./file-ranking.mjs";
 import { PAGE_PROTOCOL } from "./page-ranking.mjs";
 import { executePageRun } from "./page-run.mjs";
 import { getPdfProfile, serializeProfileJson } from "./hr/profiles.mjs";
@@ -31,6 +31,7 @@ const suiteRoot = resolve(here, "..");
 const INPUT_FILES = ["manifest.json", "queries.json", "qrels.json"];
 const HARNESS_FILES = [
   "pdf/ci-run.mjs",
+  "pdf/file-ranking.mjs",
   "pdf/page-score.py",
   "pdf/page-score-requirements.txt",
   "pdf/hr/prepare.py",
@@ -42,8 +43,6 @@ const HARNESS_FILES = [
   "pdf/hr/small.json",
   "pdf/hr/select-small.mjs",
   "reports/pdf.mjs",
-  "metrics/files.mjs",
-  "metrics/ndcg.mjs",
   "core/io.mjs",
   "core/embedding.mjs",
   "core/index-counts.mjs",
@@ -66,7 +65,7 @@ export async function recordInvocation(invoke, command, args, path) {
   }
 }
 
-/** Preserve native file positions and separate whole-entity and selected pages. */
+/** Derive file and page ranks independently from the same native results. */
 export function normalizePdfCall(call, score, manifest, judgments) {
   const byId = new Map(manifest.pages.map((page) => [page.id, page]));
   const targets = Object.entries(judgments)
@@ -75,10 +74,7 @@ export function normalizePdfCall(call, score, manifest, judgments) {
       assert.ok(byId.has(id), `unknown Gold page ${id}`);
       return { ...byId.get(id), grade };
     });
-  const fileTargets = [...new Set(targets.map((page) => page.path))].map(
-    (path) => ({ path }),
-  );
-  const file = scoreFileRetrieval(call.entities, fileTargets);
+  const file = scorePdfFiles(call.entities, targets);
   const pages = call.pages;
   const status =
     call.execution_status === "success" ? "success" : "product_error";
@@ -87,7 +83,6 @@ export function normalizePdfCall(call, score, manifest, judgments) {
     "unscorable acquisition call",
   );
   assert.ok(score, `missing pytrec score for ${call.query_id}`);
-  const positiveFileRanks = file.target_ranks.filter((rank) => rank !== null);
   return {
     repetition: call.repetition,
     status,
@@ -103,10 +98,8 @@ export function normalizePdfCall(call, score, manifest, judgments) {
     native_top10: call.entities
       .slice(0, 10)
       .map(({ rank, path }) => ({ rank, path })),
-    // The full acquisition can locate a file beyond rank 10; only Top 10 earns MRR credit.
-    file_first_hit_rank: positiveFileRanks.length
-      ? Math.min(...positiveFileRanks)
-      : null,
+    file_ranking: file.files,
+    file_first_hit_rank: file.first_hit_rank,
     latency_ms: call.elapsed_ms,
     output_bytes: call.output_bytes,
     evidence: {
@@ -327,7 +320,7 @@ export async function executePdfSuite(
     scoring: {
       backend: { name: "pytrec-eval-terrier", version: "0.5.11" },
       scorer_sha256: await fileHash(join(here, "page-score.py")),
-      file_scorer_sha256: await fileHash(join(suiteRoot, "metrics/files.mjs")),
+      file_scorer_sha256: await fileHash(join(here, "file-ranking.mjs")),
     },
     stage_capture: {
       requested: options["gold-stages"] ?? false,

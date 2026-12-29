@@ -243,10 +243,14 @@ function call() {
   };
 }
 
-test("PDF CI keeps native file ranks and distinguishes context from selected Gold pages", () => {
+test("PDF CI ranks distinct files and keeps native evidence for selected and context pages", () => {
   const row = normalizePdfCall(call(), score, manifest, { b1: 1, b3: 2 });
-  assert.equal(row.metrics.file_mrr_at_10, 1 / 3);
-  assert.equal(row.file_first_hit_rank, 3);
+  assert.equal(row.metrics.file_mrr_at_10, 1 / 2);
+  assert.equal(row.file_first_hit_rank, 2);
+  assert.deepEqual(row.file_ranking, [
+    { path: "a.pdf", native_rank: 1 },
+    { path: "b.pdf", native_rank: 3 },
+  ]);
   assert.deepEqual(row.native_top10, [
     { rank: 1, path: "a.pdf" },
     { rank: 2, path: "a.pdf" },
@@ -268,7 +272,7 @@ test("PDF CI keeps native file ranks and distinguishes context from selected Gol
   assert.equal(row.evidence.path, "acquisition/evidence/query-1.json.gz");
 });
 
-test("PDF file evidence includes non-Gold pages and truncates without compacting repeated files", () => {
+test("PDF file evidence uses the first occurrence even on a non-Gold page", () => {
   const firstFile = call();
   firstFile.entities[0] = { rank: 1, path: "b.pdf", pages: [2] };
   const first = normalizePdfCall(firstFile, score, manifest, { b1: 1, b3: 2 });
@@ -276,23 +280,63 @@ test("PDF file evidence includes non-Gold pages and truncates without compacting
   assert.equal(first.metrics.file_mrr_at_10, 1);
   assert.ok(first.gold.every((target) => target.native_entity_rank === 3));
   assert.deepEqual(first.native_top10[0], { rank: 1, path: "b.pdf" });
+  assert.deepEqual(first.file_ranking, [
+    { path: "b.pdf", native_rank: 1 },
+    { path: "a.pdf", native_rank: 2 },
+  ]);
+});
 
+test("PDF file ranking includes native rank 11 after ten results from one file", () => {
   const deepFile = call();
-  deepFile.entities = Array.from({ length: 11 }, (_, index) => ({
+  const nativeTop10 = Array.from({ length: 10 }, (_, index) => ({
     rank: index + 1,
-    path: index === 10 ? "b.pdf" : "a.pdf",
-    pages: [1],
+    path: "a.pdf",
   }));
+  deepFile.entities = [
+    ...nativeTop10.map((hit) => ({ ...hit, pages: [1] })),
+    { ...deepFile.entities[2], rank: 11 },
+  ];
+  deepFile.pages[1].source_entity_rank = 11;
   const deep = normalizePdfCall(deepFile, score, manifest, { b1: 1, b3: 2 });
-  assert.equal(deep.file_first_hit_rank, 11);
-  assert.equal(deep.metrics.file_mrr_at_10, 0);
-  assert.deepEqual(
-    deep.native_top10,
-    Array.from({ length: 10 }, (_, index) => ({
-      rank: index + 1,
-      path: "a.pdf",
+  assert.equal(deep.file_first_hit_rank, 2);
+  assert.equal(deep.metrics.file_mrr_at_10, 1 / 2);
+  assert.deepEqual(deep.file_ranking, [
+    { path: "a.pdf", native_rank: 1 },
+    { path: "b.pdf", native_rank: 11 },
+  ]);
+  assert.deepEqual(deep.native_top10, nativeTop10);
+});
+
+test("PDF File RR@10 uses the earliest relevant file and preserves ranks past the cutoff", () => {
+  const pages = Array.from({ length: 12 }, (_, i) => ({
+    id: `p${i + 1}`,
+    path: `${i + 1}.pdf`,
+    page: 1,
+  }));
+  const hits = pages.slice(0, 11);
+  const result = {
+    ...call(),
+    entities: hits.map(({ path }, i) => ({ rank: i + 1, path, pages: [1] })),
+    pages: hits.map((page, i) => ({
+      ...page,
+      rank: i + 1,
+      source_entity_rank: i + 1,
+      source: "entity_fallback",
     })),
-  );
+  };
+  for (const [judgments, rank, rr] of [
+    [{ p11: 2, p10: 1 }, 10, 1 / 10],
+    [{ p11: 1 }, 11, 0],
+    [{ p1: 0, p12: 1 }, null, 0],
+  ]) {
+    const row = normalizePdfCall(result, score, { pages }, judgments);
+    assert.equal(row.file_first_hit_rank, rank);
+    assert.equal(row.metrics.file_mrr_at_10, rr);
+    assert.deepEqual(
+      row.file_ranking,
+      hits.map(({ path }, i) => ({ path, native_rank: i + 1 })),
+    );
+  }
 });
 
 test("PDF CI preserves confirmed product failures but refuses unknown output", () => {
@@ -309,6 +353,7 @@ test("PDF CI preserves confirmed product failures but refuses unknown output", (
   assert.ok(Object.values(row.metrics).every((value) => value === 0));
   assert.equal(row.file_first_hit_rank, null);
   assert.deepEqual(row.native_top10, []);
+  assert.deepEqual(row.file_ranking, []);
   assert.match(row.error, /exit 1/);
   assert.throws(
     () =>

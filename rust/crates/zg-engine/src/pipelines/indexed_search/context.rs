@@ -483,7 +483,7 @@ fn context_item_from_hit(
     group: &NormalizedContextGroup,
 ) -> Result<ContextItem, EngineError> {
     let target = context_item_target(hit)?;
-    Ok(ContextItem {
+    let mut item = ContextItem {
         kind: ContextItemKind::IndexedEntity,
         rank: hit.rank,
         absolute_path: workspace_root.join(hit.file.relative_path()),
@@ -517,7 +517,11 @@ fn context_item_from_hit(
         }],
         selection_reason: None,
         coverage_group: None,
-    })
+    };
+    if let Some(page) = hit.pdf_page {
+        super::pdf_pages::select_page(&mut item, hit, page)?;
+    }
+    Ok(item)
 }
 
 /// A group can omit a shortlisted method because its class contains it. If
@@ -569,7 +573,8 @@ fn merge_group_items(
         let kept = search
             .hits
             .iter()
-            .filter(|hit| selected_ids.contains(hit.entity.id().as_str()))
+            // A page merged across groups can be represented by a different window.
+            .filter(|hit| hit.pdf_page.is_some() || selected_ids.contains(hit.entity.id().as_str()))
             .count();
         let mut available = group_limit.saturating_sub(kept);
         for hit in candidates {
@@ -748,10 +753,20 @@ fn context_group_number(id: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn context_item_dedupe_key(item: &ContextItem) -> String {
-    item.entity_id.as_ref().map_or_else(
-        || format!("range:{}:{:?}", item.absolute_path.display(), item.range),
-        |id| format!("entity:{id}"),
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum ContextItemKey<'a> {
+    Entity(&'a str),
+    Pdf(&'a Path, &'a [u32]),
+    Range(String),
+}
+
+fn context_item_dedupe_key(item: &ContextItem) -> ContextItemKey<'_> {
+    if let ContentRange::Pdf { pages, .. } = &item.range {
+        return ContextItemKey::Pdf(&item.absolute_path, pages);
+    }
+    item.entity_id.as_deref().map_or_else(
+        || ContextItemKey::Range(format!("{}:{:?}", item.absolute_path.display(), item.range)),
+        ContextItemKey::Entity,
     )
 }
 
@@ -842,8 +857,7 @@ mod tests {
 
     use super::{ContentKind, normalize_context_request, select_and_rank_context_items};
 
-    #[test]
-    fn pdf_context_returns_full_entity_and_maps_fragment_to_its_physical_page() {
+    fn pdf_hit(file: u32) -> super::SearchHit {
         use crate::{
             domain::{
                 ByteRange, Content, Entity, EntityFragment, EntityId, FileId, FileIndexStatus,
@@ -862,7 +876,12 @@ mod tests {
                 id,
                 page_width: 612.0,
                 page_height: 792.0,
-                bbox: None,
+                bbox: Some(crate::domain::PdfRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 40.0,
+                    height: 15.0,
+                }),
             },
         };
         let map = PdfSourceMap {
@@ -871,7 +890,7 @@ mod tests {
             parts: vec![part(0..split, 2, 1), part(split..text.len(), 4, 2)],
         };
         let source_range = Range::Pdf(map.locate(0..map.text_len).expect("location").into());
-        let file_id = FileId::new(1);
+        let file_id = FileId::new(file);
         let id = EntityId::new(file_id, &content, &source_range).expect("ID");
         let fragment = EntityFragment {
             id: FragmentId::new(&id, 0),
@@ -883,7 +902,7 @@ mod tests {
                 .expect("range"),
             ),
         };
-        let hit = SearchHit {
+        SearchHit {
             entity: Entity::new(
                 id,
                 file_id,
@@ -898,7 +917,7 @@ mod tests {
             .search_projection(),
             file: FileRecord::new(
                 file_id,
-                SourcePath::new("manual.pdf").expect("path"),
+                SourcePath::new(format!("manual-{file}.pdf")).expect("path"),
                 FileSnapshot {
                     size_bytes: 42,
                     modified_epoch_ms: None,
@@ -909,14 +928,24 @@ mod tests {
             .expect("file"),
             evidence: vec![SearchEvidence { fragment }],
             nested_excerpt: None,
+            pdf_page: None,
             covered_hits: Vec::new(),
             rank: 1,
             score: 1.0,
             matched_by: MatchedBy::Fts,
             trace: None,
+        }
+    }
+
+    #[test]
+    fn pdf_source_ranges_distinguish_the_whole_entity_from_its_fragment() {
+        let hit = pdf_hit(1);
+        let super::Content::Text(text) = hit.entity.content() else {
+            panic!("PDF text");
         };
+        let split = text.find("continuation").expect("split");
         let target = super::context_item_target(&hit).expect("context");
-        assert_eq!(target.content, text);
+        assert_eq!(&target.content, text);
         assert_eq!(
             target.content_range,
             ContentRange::Pdf {
@@ -934,6 +963,91 @@ mod tests {
             })
         );
         assert_eq!(target.content_range.start_line(), None);
+    }
+
+    fn pdf_results(hits: Vec<super::SearchHit>, limit: usize) -> Vec<ContextItem> {
+        use crate::pipelines::indexed_search::{pdf_pages, pipeline::ResolvedSearchRoute};
+        let request = normalize_context_request(&ContextOptions {
+            query: Some("continuation".into()),
+            ..ContextOptions::default()
+        })
+        .expect("hybrid");
+        let group = &request.groups[0];
+        let routes = group
+            .routes
+            .iter()
+            .map(|route| ResolvedSearchRoute {
+                id: group.id.clone(),
+                mode: route.mode,
+                query: route.query.clone(),
+            })
+            .collect::<Vec<_>>();
+        pdf_pages::project(hits, &routes, limit)
+            .expect("pages")
+            .into_iter()
+            .take(limit)
+            .map(|hit| {
+                super::context_item_from_hit(&hit, std::path::Path::new("."), group).expect("item")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pdf_pages_clip_content_and_geometry_without_inventing_fragment_matches() {
+        let mut hit = pdf_hit(1);
+        let matched = pdf_results(vec![hit.clone()], 10);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].excerpt_range.as_ref(), Some(&matched[0].range));
+        assert_eq!(matched[0].content, "continuation on the next physical page");
+        assert_eq!(matched[0].pdf_boxes.len(), 1);
+        assert_eq!(matched[0].pdf_boxes[0].page, 4);
+
+        hit.evidence.clear();
+        let items = pdf_results(vec![hit.clone(), hit], 10);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].range, matched[0].range);
+        assert_eq!(items[1].pdf_boxes[0].page, 2);
+        assert_eq!(items[1].content, "# Recovery\n\n等待 starts here\n");
+        assert_eq!(items[0].entity_id, items[1].entity_id);
+        assert!(items.iter().all(|item| item.excerpt_range.is_none()));
+        assert_eq!(select_and_rank_context_items(items, &[]).len(), 2);
+    }
+
+    #[test]
+    fn pdf_groups_merge_different_windows_of_one_page_but_keep_other_files() {
+        let mut items = pdf_results(vec![pdf_hit(1), pdf_hit(2)], 10);
+        let mut other_window = items[0].clone();
+        other_window.entity_id = Some("other-window".into());
+        other_window.query_groups = vec![group("Q2", 1, MatchedBy::Vector)];
+        items.push(other_window);
+
+        let selected = select_and_rank_context_items(items, &[]);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].query_groups.len(), 2);
+        assert_eq!(selected[0].matched_by, MatchedBy::FtsAndVector);
+        assert_ne!(selected[0].absolute_path, selected[1].absolute_path);
+    }
+
+    #[test]
+    fn pdf_reranking_preserves_non_pdf_slots_and_the_tail_beyond_twenty_pages() {
+        let mut hits: Vec<_> = (2..=13).map(pdf_hit).collect();
+        for hit in &mut hits[1..] {
+            hit.evidence.clear();
+        }
+        hits.insert(1, super::fragment_tests::hit_with_fragment("code", 0, 4));
+        let first = pdf_results(hits.clone(), 1);
+        let items = pdf_results(hits, 30);
+        assert_eq!(items.len(), 24);
+        assert_eq!(first[0].range, items[0].range);
+        assert_eq!(items[1].content, "code");
+        assert!(items[1].pdf_boxes.is_empty());
+        // The 20th and 21st pages belong to the same entity. Only the
+        // prefix is reranked, even when the 21st has a lexical match.
+        assert_eq!(items[20].relative_path, PathBuf::from("manual-12.pdf"));
+        assert_eq!(items[20].pdf_boxes[0].page, 2);
+        assert_eq!(items[21].pdf_boxes[0].page, 4);
+        assert_eq!(items[22].pdf_boxes[0].page, 2);
+        assert_eq!(items[23].pdf_boxes[0].page, 4);
     }
 
     #[test]
@@ -991,6 +1105,7 @@ mod tests {
                 SearchEvidence { fragment: full },
             ],
             nested_excerpt: None,
+            pdf_page: None,
             covered_hits: Vec::new(),
             rank: 1,
             score: 1.0,
@@ -1093,6 +1208,7 @@ mod tests {
                 .expect("file"),
                 evidence: vec![SearchEvidence { fragment }],
                 nested_excerpt: None,
+                pdf_page: None,
                 covered_hits: Vec::new(),
                 rank: 1,
                 score: 1.0,
@@ -1179,6 +1295,7 @@ mod tests {
                 file: file.clone(),
                 evidence: Vec::new(),
                 nested_excerpt: None,
+                pdf_page: None,
                 covered_hits: Vec::new(),
                 rank: 1,
                 score: 1.0,

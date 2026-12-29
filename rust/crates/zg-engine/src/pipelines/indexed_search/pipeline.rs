@@ -84,6 +84,8 @@ pub(crate) struct SearchHit {
     pub evidence: Vec<SearchEvidence>,
     /// Source coordinates of a nested result represented by this hit.
     pub nested_excerpt: Option<ContentRange>,
+    /// A single physical page from this indexed entity, when it came from a PDF.
+    pub pdf_page: Option<u32>,
     /// Shortlisted descendants to reconsider if another group displaces this hit.
     pub covered_hits: Vec<SearchHit>,
     pub rank: usize,
@@ -203,12 +205,11 @@ async fn search_with_stage_trace(
     watched: Option<&HashSet<PathBuf>>,
 ) -> Result<SearchPlanResult, EngineError> {
     let total_started = Instant::now();
-    let plan_started = Instant::now();
     let routes = resolve_routes(&plan.routes)?;
     validate_modified_range(&plan)?;
     let selection = plan.group_selection();
     let limit = selection.limit;
-    let plan_duration = plan_started.elapsed();
+    let plan_duration = total_started.elapsed();
 
     let filter_started = Instant::now();
     let filter = search_plan_to_storage_filter(workspace_root, &plan, storage)?;
@@ -277,8 +278,9 @@ async fn search_with_stage_trace(
         .iter()
         .map(|_| 1.0 / (RRF_K + 1.0))
         .sum();
+    let hits = overlap::deduplicate(hits, &routes, plan.fts.as_ref());
     let hits = super::ranking::rank(
-        overlap::deduplicate(hits, &routes, plan.fts.as_ref()),
+        super::pdf_pages::project(hits, &routes, limit)?,
         if plan.query_image.is_some() {
             &[]
         } else {
@@ -716,6 +718,7 @@ fn candidate_to_hit(
         file: stored.file,
         evidence: loaded_evidence,
         nested_excerpt: None,
+        pdf_page: None,
         covered_hits: Vec::new(),
         rank: candidate.rank,
         score: candidate.score,

@@ -287,17 +287,11 @@ async fn inherited_titles_leave_room_for_real_hits_and_distinct_sections() {
                 .iter()
                 .any(|i| i.relative_path == Path::new("also.md"))
         );
-        let pdf: Vec<_> = result
-            .items
-            .iter()
-            .filter(|i| i.relative_path == Path::new("survey.pdf"))
-            .collect();
-        assert_eq!(pdf.len(), 3);
+        // Three source windows contribute five distinct physical pages.
+        let pdf = survey_pages(&result.items);
+        assert_eq!(pdf.keys().copied().collect::<Vec<_>>(), [4, 5, 14, 15, 16]);
         for page in [4, 15, 16] {
-            assert!(
-                pdf.iter()
-                    .any(|i| pages(&i.range).contains(&page) && i.content.contains("Juniper"))
-            );
+            assert!(pdf[&page].content.contains("Juniper"));
         }
     }
     engine.close();

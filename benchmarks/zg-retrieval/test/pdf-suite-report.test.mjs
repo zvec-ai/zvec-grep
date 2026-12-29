@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { pdfReport } from "./fixtures/pdf-suite.mjs";
 import { copyHarnessWithoutPdfSources } from "./fixtures/pdf-source-isolation.mjs";
 import { getPdfProfile } from "../pdf/hr/profiles.mjs";
+import { sourceDirectory } from "../pdf/hr/select-small.mjs";
 import {
   PDF_METRICS,
   summarizePdfRows,
@@ -22,7 +23,7 @@ import { renderGoldTrace } from "../reports/trace-html.mjs";
 test("full PDF contract preserves 318 questions, graded nDCG and distinct RR cutoffs", () => {
   const report = pdfReport(undefined, 11);
   const checked = validatePdfReport(report);
-  assert.equal(checked.protocol, "vidore-v3-hr-retrieval-only-v3");
+  assert.equal(checked.protocol, "vidore-v3-hr-retrieval-only-v4");
   assert.equal(checked.profile, "full");
   assert.equal(checked.repetitions, 1);
   assert.equal(checked.page_protocol.repetitions, 1);
@@ -178,6 +179,8 @@ test("PDF validation refuses legacy five-repeat reports and incomplete scoring r
   for (const mutate of [
     (r) => (r.protocol = "vidore-v3-hr-retrieval-only-v1"),
     (r) => (r.protocol = "vidore-v3-hr-retrieval-only-v2"),
+    (r) => (r.protocol = "vidore-v3-hr-retrieval-only-v3"),
+    (r) => (r.scoring.file_scorer_sha256 = "0".repeat(64)),
     (r) => (r.repetitions = 5),
     (r) => (r.page_protocol.repetitions = 5),
     (r) => {
@@ -196,7 +199,7 @@ test("PDF validation refuses legacy five-repeat reports and incomplete scoring r
   }
 });
 
-test("PDF File MRR is recomputed from native Top 10 and trusted file Gold", () => {
+test("PDF File MRR is recomputed from distinct files and trusted file Gold", () => {
   const original = pdfReport(undefined, 3, "small");
   assert.equal(
     validatePdfReport(original).rows[0].calls[0].metrics.file_mrr_at_10,
@@ -213,6 +216,18 @@ test("PDF File MRR is recomputed from native Top 10 and trusted file Gold", () =
     },
     (call) => {
       delete call.native_top10;
+    },
+    (call) => {
+      delete call.file_ranking;
+    },
+    (call) => {
+      call.file_ranking[1].path = call.file_ranking[0].path;
+    },
+    (call) => {
+      call.file_ranking[1].native_rank = 1;
+    },
+    (call) => {
+      call.file_ranking[2].native_rank = 11;
     },
     (call) => {
       call.native_top10[1].rank = 1;
@@ -236,6 +251,17 @@ test("PDF File MRR is recomputed from native Top 10 and trusted file Gold", () =
   const earlierFile = structuredClone(original);
   const call = earlierFile.rows[0].calls[0];
   call.native_top10[0].path = call.gold[0].path;
+  call.file_ranking = [
+    { path: call.gold[0].path, native_rank: 1 },
+    call.file_ranking[1],
+  ];
+  const otherPage = [...getPdfProfile("full").gold.values()]
+    .flat()
+    .find(
+      (g) =>
+        g.path === call.gold[0].path && !call.gold.some((t) => t.id === g.id),
+    );
+  call.ordered_page_ids[0] = otherPage.id;
   call.file_first_hit_rank = 1;
   call.metrics.file_mrr_at_10 = 1;
   earlierFile.summary = summarizePdfRows(earlierFile.rows, "small");
@@ -244,6 +270,42 @@ test("PDF File MRR is recomputed from native Top 10 and trusted file Gold", () =
     1,
   );
   assert.equal(call.gold[0].native_entity_rank, 3);
+});
+
+test("file rank 2 can fall beyond both native Top 10 and page Top 100", async () => {
+  const report = pdfReport(undefined, 1, "small");
+  const call = report.rows[0].calls[0];
+  const target = call.gold[0];
+  const pages = JSON.parse(
+    await readFile(join(sourceDirectory(), "manifest.frozen.json")),
+  ).pages;
+  const file = pages.find(
+    (p) => !call.gold.some((g) => g.path === p.path) && p.page >= 100,
+  );
+  call.native_top10 = Array.from({ length: 10 }, (_, i) => ({
+    rank: i + 1,
+    path: file.path,
+  }));
+  call.file_ranking = [
+    { path: file.path, native_rank: 1 },
+    { path: target.path, native_rank: 101 },
+  ];
+  call.file_first_hit_rank = 2;
+  call.ordered_page_ids = pages
+    .filter((p) => p.path === file.path)
+    .slice(0, 100)
+    .map((p) => p.id);
+  Object.assign(target, {
+    native_entity_rank: 101,
+    selected_entity_rank: 101,
+    page_rank: null,
+  });
+  for (const key of PDF_METRICS) call.metrics[key] = 0;
+  call.metrics.file_mrr_at_10 = 0.5;
+  report.summary = summarizePdfRows(report.rows, "small");
+  validatePdfReport(report);
+  call.file_ranking.pop();
+  assert.throws(() => validatePdfReport(report), /PDF/);
 });
 
 test("PDF deep file ranks remain diagnostic and cannot contradict Top 10 or retrieved Gold", () => {
@@ -258,6 +320,12 @@ test("PDF deep file ranks remain diagnostic and cannot contradict Top 10 or retr
     },
     (call) => {
       call.file_first_hit_rank = 12;
+    },
+    (call) => {
+      call.file_ranking.pop();
+    },
+    (call) => {
+      call.file_ranking[10].native_rank = 12;
     },
     (call) => {
       call.native_top10.pop();
@@ -377,6 +445,10 @@ for (const profile of ["full", "small"])
     assert.match(element("question").innerHTML, /Repetition 1/);
     assert.doesNotMatch(element("question").innerHTML, /Repetition [2-9]/);
     assert.match(element("call-detail").innerHTML, /Full entity pool/);
+    assert.match(
+      element("call-detail").innerHTML,
+      /First relevant file rank 1/,
+    );
     element("question").listeners.change({
       target: { id: "repetition", value: "1" },
     });

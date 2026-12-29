@@ -1234,7 +1234,7 @@
         if (s?.kind === "pdf") {
           $("overview-title").textContent = `${s.label} · Page retrieval`;
           $("overview-note").textContent =
-            "Public CLI detail · one call per question/mode · 1,000 native entities → at most 100 distinct pages";
+            "Public CLI detail · one call per question/mode · up to 1,000 results · first 10 distinct files · first 100 distinct pages";
           $("aggregate-table").innerHTML =
             pdfMetricTable(
               (mode, side) =>
@@ -1463,7 +1463,7 @@
         }
         const rank = (value) => (value === null ? "Miss" : number(value));
         $("call-detail").innerHTML =
-          `<p class="capture-note">${esc(v.state)}${v.error ? ` · ${esc(v.error)}` : ""}</p><div class="table-wrap"><table class="target-table"><thead><tr><th>Gold page</th><th>Grade</th><th>Full entity pool<br>First native rank</th><th>Selected pages<br>First native rank</th><th>Page rank</th><th>Selection source</th></tr></thead><tbody>${(v.gold ?? []).map((g) => `<tr><td>${esc(g.path)} · p${esc(g.page)}<div class="target-path">ID ${esc(g.id)}</div></td><td>${esc(g.grade)}</td><td>${rank(g.native_entity_rank)}</td><td>${rank(g.selected_entity_rank)}</td><td>${rank(g.page_rank)}</td><td>${esc(g.source ?? "N/A")}</td></tr>`).join("")}</tbody></table></div><p class="heading-note">Miss means absent from this observed candidate/page run, not proof that the PDF text is absent from the index. Page order retains native order; supporting entities do not vote. Matched describes the displayed fragment, not all relevant pages. RR@100 and RR@10 use different cutoffs. The overview averages per-query RR values to report MRR.</p>${v.evidence ? `<details><summary>Raw evidence identity</summary><p><code>${esc(v.evidence.path)}</code></p><p>SHA-256 <code>${esc(v.evidence.sha256)}</code></p></details>` : ""}`;
+          `<p class="capture-note">${esc(v.state)}${v.error ? ` · ${esc(v.error)}` : ""} · First relevant file rank ${v.metrics ? rank(v.file_first_hit_rank) : "N/A"}</p><div class="table-wrap"><table class="target-table"><thead><tr><th>Gold page</th><th>Grade</th><th>Full entity pool<br>First native rank</th><th>Selected pages<br>First native rank</th><th>Page rank</th><th>Selection source</th></tr></thead><tbody>${(v.gold ?? []).map((g) => `<tr><td>${esc(g.path)} · p${esc(g.page)}<div class="target-path">ID ${esc(g.id)}</div></td><td>${esc(g.grade)}</td><td>${rank(g.native_entity_rank)}</td><td>${rank(g.selected_entity_rank)}</td><td>${rank(g.page_rank)}</td><td>${esc(g.source ?? "N/A")}</td></tr>`).join("")}</tbody></table></div><p class="heading-note">File RR@10 counts each path once, in order of first appearance. Native ranks count every hit. A miss only indicates absence from the observed results. Page order retains native order. Supporting entities do not vote. Matched describes the displayed fragment, not all relevant pages. RR@100 and RR@10 use different cutoffs. The overview averages per-query RR values to report MRR.</p>${v.evidence ? `<details><summary>Raw evidence identity</summary><p><code>${esc(v.evidence.path)}</code></p><p>SHA-256 <code>${esc(v.evidence.sha256)}</code></p></details>` : ""}`;
       }
       function renderAll() {
         renderTabs();
