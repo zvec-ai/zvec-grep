@@ -120,6 +120,17 @@ fn find_definition(args: &[OsString]) -> ExitCode {
         return print_error(error);
     }
     let root = root.map_or_else(|| PathBuf::from("."), PathBuf::from);
+    // A file or missing root silently searched nothing; the full engine
+    // resolves the root as a directory before scanning.
+    match std::fs::metadata(&root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return print_error(format!("path must be a directory: {}", root.display()));
+        }
+        Err(error) => {
+            return print_error(format!("resolve directory '{}': {error}", root.display()));
+        }
+    }
     let query = candidate_query(&symbol, &globs);
     let hits = match pattern_search(&root, query) {
         Ok(hits) => hits,

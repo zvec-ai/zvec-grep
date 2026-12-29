@@ -413,6 +413,26 @@ fn find_definition_validates_globs() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn find_definition_requires_a_directory_root() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
+    // A file root previously searched nothing and exited 0 on a miss.
+    let file = fixture.run(ZG, &["--find-definition", "needle", "a.rs"], 2);
+    assert_eq!(
+        String::from_utf8(file.stderr.clone())?,
+        "error: path must be a directory: a.rs\n"
+    );
+    let missing = fixture.run(ZG, &["--find-definition", "needle", "absent"], 2);
+    let message = String::from_utf8(missing.stderr.clone())?;
+    assert!(
+        message.starts_with("error: resolve directory 'absent': "),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[test]
 fn find_definition_marks_omitted_matches_beyond_the_limit() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
     let root = fixture.root.path();
