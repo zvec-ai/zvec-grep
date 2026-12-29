@@ -250,32 +250,15 @@ fn score_code(
         vec![0.0; hits.len()]
     };
     let prefer_behavioral = query.prefers_behavioral_symbols();
-    let direct_symbol_queries = hits
-        .iter()
-        .map(|hit| match hit.entity.metadata() {
-            Some(EntityMetadata::Code(code)) => query.directly_named_query_indices(code),
-            _ => Vec::new(),
-        })
-        .collect::<Vec<_>>();
-    let non_test_direct_queries = roles
-        .iter()
-        .zip(&direct_symbol_queries)
-        .filter(|(role, _)| !role.tests)
-        .flat_map(|(_, matched)| matched.iter().copied())
-        .collect::<HashSet<_>>();
+    let test_waivers = direct_symbol_test_waivers(&hits, &roles, &query);
     let mut scored = hits
         .into_iter()
         .zip(roles)
         .zip(lexical_bonuses)
-        .zip(direct_symbol_queries)
-        .map(|(((hit, roles), lexical_bonus), matched_queries)| {
+        .zip(test_waivers)
+        .map(|(((hit, roles), lexical_bonus), waive_test)| {
             let mut candidate_overrides = overrides;
-            // Waive the test-path penalty for an exact symbol lookup unless a
-            // non-test candidate also matches the same full query directly.
-            if matched_queries
-                .iter()
-                .any(|index| !non_test_direct_queries.contains(index))
-            {
+            if waive_test {
                 candidate_overrides.tests = true;
             }
             let path = hit.file.relative_path().display().to_string();
@@ -339,6 +322,36 @@ fn score_code(
         support::apply_enclosing_child_support(&mut scored, policy.enclosing_support_weight);
     }
     (query, scored)
+}
+
+/// Waive the test-path penalty for an exact symbol lookup unless a non-test
+/// candidate also matches the same full query directly.
+fn direct_symbol_test_waivers(
+    hits: &[SearchHit],
+    roles: &[Roles],
+    query: &QueryFeatures,
+) -> Vec<bool> {
+    let direct_symbol_queries = hits
+        .iter()
+        .map(|hit| match hit.entity.metadata() {
+            Some(EntityMetadata::Code(code)) => query.directly_named_query_indices(code),
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let non_test_direct_queries = roles
+        .iter()
+        .zip(&direct_symbol_queries)
+        .filter(|(role, _)| !role.tests)
+        .flat_map(|(_, matched)| matched.iter().copied())
+        .collect::<HashSet<_>>();
+    direct_symbol_queries
+        .into_iter()
+        .map(|matched_queries| {
+            matched_queries
+                .iter()
+                .any(|index| !non_test_direct_queries.contains(index))
+        })
+        .collect()
 }
 
 fn bounded_best_evidence_slice(hit: &SearchHit, max_bytes: usize) -> Option<&str> {
