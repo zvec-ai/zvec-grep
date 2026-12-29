@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use super::super::record::{decode, encode, invalid_record};
 use crate::{
     EngineResult,
-    domain::{FileId, FileIndexStatus, FileRecord, FileSnapshot, SourcePath},
+    domain::{
+        FileDerivedStatus, FileId, FileIndexStatus, FileRecord, FileSnapshot, MediaOccurrence,
+        SourcePath,
+    },
 };
 
 pub(super) fn encode_file(file: &FileRecord) -> EngineResult<String> {
@@ -25,6 +28,12 @@ struct FilePayload<'a> {
     relative_path: Cow<'a, SourcePath>,
     snapshot: SnapshotRecord<'a>,
     index_status: IndexStatusRecord<'a>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    derivation_fingerprint: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    derived_status: Option<FileDerivedStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media_occurrences: Vec<MediaOccurrence>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,11 +109,14 @@ impl<'a> FilePayload<'a> {
                 modified_epoch_ms: file.snapshot().modified_epoch_ms,
                 content_hash: file.snapshot().content_hash.as_deref().map(Cow::Borrowed),
             },
+            derivation_fingerprint: file.derivation_fingerprint().map(Cow::Borrowed),
+            derived_status: file.derived_status(),
+            media_occurrences: file.media_occurrences().to_vec(),
         }
     }
 
     fn into_file(self) -> EngineResult<FileRecord> {
-        FileRecord::new(
+        let mut record = FileRecord::new(
             FileId::new(self.id),
             self.relative_path.into_owned(),
             FileSnapshot {
@@ -113,7 +125,11 @@ impl<'a> FilePayload<'a> {
                 content_hash: self.snapshot.content_hash.map(Cow::into_owned),
             },
             self.index_status.into(),
-        )
+        )?;
+        record.set_derivation_fingerprint(self.derivation_fingerprint.map(Cow::into_owned));
+        record.set_derived_status(self.derived_status);
+        record.set_media_occurrences(self.media_occurrences);
+        Ok(record)
     }
 }
 

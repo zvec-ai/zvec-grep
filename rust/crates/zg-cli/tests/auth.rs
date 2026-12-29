@@ -323,7 +323,7 @@ fn indexing_requires_consent_before_credentials_or_network() {
 }
 
 #[test]
-fn rejects_unsupported_scope_capability_and_destination_specific_flags() {
+fn rejects_unsupported_scope_capability_and_incomplete_destinations() {
     let fixture = Fixture::new();
     for args in [
         vec![
@@ -865,4 +865,375 @@ fn assert_drop_clears_and_reuses_external_storage(
         String::from_utf8_lossy(&reuse.stderr)
     );
     assert!(canonical_storage.join("manifest.json").is_file());
+}
+
+fn cli_crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn cli_adler32(bytes: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    (s2 << 16) | s1
+}
+
+fn cli_four_color_png_16x16() -> Vec<u8> {
+    let mut raw = Vec::with_capacity(16 * (1 + 16 * 3));
+    for y in 0..16u8 {
+        raw.push(0);
+        for x in 0..16u8 {
+            let rgb = match (x < 8, y < 8) {
+                (true, true) => [220, 40, 40],
+                (false, true) => [40, 200, 40],
+                (true, false) => [40, 80, 220],
+                (false, false) => [230, 200, 30],
+            };
+            raw.extend_from_slice(&rgb);
+        }
+    }
+    let mut zlib = Vec::with_capacity(2 + 5 + raw.len() + 4);
+    zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+    let len = u16::try_from(raw.len()).expect("raw len");
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&cli_adler32(&raw).to_be_bytes());
+    let write_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_in = Vec::with_capacity(4 + data.len());
+        crc_in.extend_from_slice(tag);
+        crc_in.extend_from_slice(data);
+        out.extend_from_slice(&cli_crc32_ieee(&crc_in).to_be_bytes());
+    };
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    write_chunk(&mut png, b"IHDR", &ihdr);
+    write_chunk(&mut png, b"IDAT", &zlib);
+    write_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn cli_build_store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, data) in entries {
+        let offset = u32::try_from(out.len()).expect("offset");
+        let crc = cli_crc32_ieee(data);
+        let size = u32::try_from(data.len()).expect("size");
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).expect("name len");
+
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&name_len.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+    let cd_offset = u32::try_from(out.len()).expect("cd offset");
+    let cd_size = u32::try_from(cd.len()).expect("cd size");
+    let count = u16::try_from(entries.len()).expect("count");
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn s02_r3_cli_media_consent_preflight_runtime_gate_and_one_time_scope_independence() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let text_inputs = Arc::new(AtomicUsize::new(0));
+    let image_inputs = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock qwen");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint = format!("http://{addr}/embeddings");
+
+    let srv_text = Arc::clone(&text_inputs);
+    let srv_image = Arc::clone(&image_inputs);
+    let srv_stop = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !srv_stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&req[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && req.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let body_bytes = header_end
+                        .map_or(&[][..], |end| &req[end..req.len().min(end + content_len)]);
+                    let body: serde_json::Value =
+                        serde_json::from_slice(body_bytes).unwrap_or_default();
+                    let dim =
+                        usize::try_from(body["parameters"]["dimension"].as_u64().unwrap_or(1024))
+                            .unwrap_or(1024);
+                    let contents = body["input"]["contents"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let embeddings: Vec<serde_json::Value> = contents
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            if item.get("image").is_some() {
+                                srv_image.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                srv_text.fetch_add(1, Ordering::SeqCst);
+                            }
+                            serde_json::json!({
+                                "index": idx,
+                                "embedding": vec![0.25f32; dim],
+                            })
+                        })
+                        .collect();
+                    let resp_body = serde_json::to_vec(&serde_json::json!({
+                        "output": { "embeddings": embeddings }
+                    }))
+                    .expect("json");
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&resp_body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let fixture = Fixture::new();
+    let png = cli_four_color_png_16x16();
+    let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+
+    // 1. Pure-text DOCX mentioning "GeoMath" + unreferenced `word/media/unused.png` -> TextCode-only grant succeeds!
+    let pure_docx = cli_build_store_zip(&[
+        ("[Content_Types].xml", ct),
+        ("_rels/.rels", root_rels),
+        (
+            "word/document.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>GeoMath plain prose only.</w:t></w:r></w:p></w:body></w:document>"#,
+        ),
+        ("word/media/unused.png", &png),
+    ]);
+    fs::write(fixture.root.path().join("pure.docx"), &pure_docx).expect("write pure");
+    fixture.success(&[
+        "--auth",
+        "grant",
+        ".",
+        "--capability",
+        "embedding",
+        "--scope",
+        "workspace",
+        "--embedding",
+        "qwen/qwen3-vl-embedding",
+        "--endpoint",
+        &endpoint,
+    ]);
+    let ok_pure = fixture.run(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--embedding",
+        "qwen/qwen3-vl-embedding",
+        "--endpoint",
+        &endpoint,
+        "--api-key",
+        "test-key",
+    ]);
+    assert!(
+        ok_pure.status.success(),
+        "S02-R3: pure-text GeoMath DOCX + unreferenced unused.png must succeed with TextCode-only grant: {}",
+        String::from_utf8_lossy(&ok_pure.stderr)
+    );
+    assert!(text_inputs.load(Ordering::SeqCst) >= 1);
+    assert_eq!(image_inputs.load(Ordering::SeqCst), 0);
+
+    // 2. Oversized-XML `Uncertain` DOCX (>4 MiB XML with `<m:oMath>` at the end): preflight defers
+    //    to runtime RemoteMediaAuthGate, which MUST reject with actionable document_media consent
+    //    error and ZERO image uploads!
+    let mut big_xml = String::with_capacity(4_300_000);
+    big_xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#);
+    let pad_para = format!("<w:p><w:r><w:t>{}</w:t></w:r></w:p>", "P".repeat(4000));
+    while big_xml.len() < 4_250_000 {
+        big_xml.push_str(&pad_para);
+    }
+    big_xml.push_str("<w:p><m:oMathPara><m:oMath><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath></m:oMathPara></w:p></w:body></w:document>");
+    let uncertain_docx = cli_build_store_zip(&[
+        ("[Content_Types].xml", ct),
+        ("_rels/.rels", root_rels),
+        ("word/document.xml", big_xml.as_bytes()),
+    ]);
+    fs::write(
+        fixture.root.path().join("uncertain_formula.docx"),
+        &uncertain_docx,
+    )
+    .expect("write uncertain");
+    let denied_uncertain = fixture.run(&["--index", "--mode", "direct", "--api-key", "test-key"]);
+    assert!(
+        !denied_uncertain.status.success(),
+        "S02-R3: Uncertain oversized DOCX with formula must be blocked by runtime media gate!"
+    );
+    let stderr_uncertain = String::from_utf8_lossy(&denied_uncertain.stderr);
+    assert!(
+        stderr_uncertain.contains("document_media")
+            || stderr_uncertain.contains("--allow-remote-media"),
+        "expected actionable document_media consent error, got: {stderr_uncertain}"
+    );
+    assert_eq!(
+        image_inputs.load(Ordering::SeqCst),
+        0,
+        "S02-R3: ZERO image/formula payloads may upload when runtime media gate rejects!"
+    );
+    fs::remove_file(fixture.root.path().join("uncertain_formula.docx")).expect("rm uncertain");
+
+    // 3. Add referenced embedded-image DOCX: without `--allow-remote-media`, CLI rejects with 0 image uploads;
+    //    with `--allow-remote-media`, CLI succeeds and uploads image!
+    let img_docx = cli_build_store_zip(&[
+        ("[Content_Types].xml", ct),
+        ("_rels/.rels", root_rels),
+        (
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.png"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig1"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#,
+        ),
+        ("word/media/fig1.png", &png),
+    ]);
+    fs::write(fixture.root.path().join("with_fig.docx"), &img_docx).expect("write fig");
+    let denied_img = fixture.run(&["--index", "--mode", "direct", "--api-key", "test-key"]);
+    assert!(!denied_img.status.success());
+    assert_eq!(image_inputs.load(Ordering::SeqCst), 0);
+
+    let ok_img = fixture.run(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--api-key",
+        "test-key",
+        "--allow-remote-media",
+    ]);
+    assert!(
+        ok_img.status.success(),
+        "S02-R3: --allow-remote-media with persisted TextCode grant must succeed: {}",
+        String::from_utf8_lossy(&ok_img.stderr)
+    );
+    assert!(image_inputs.load(Ordering::SeqCst) >= 1);
+
+    // 4. Revoke grants: `--allow-remote-media` ALONE (without `--allow-remote`) MUST NOT authorize TextCode!
+    fixture.success(&["--auth", "revoke"]);
+    let before_text = text_inputs.load(Ordering::SeqCst);
+    let before_img = image_inputs.load(Ordering::SeqCst);
+    let denied_media_only = fixture.run(&[
+        "--index",
+        "--mode",
+        "direct",
+        "--rebuild",
+        "--embedding",
+        "qwen/qwen3-vl-embedding",
+        "--endpoint",
+        &endpoint,
+        "--api-key",
+        "test-key",
+        "--allow-remote-media",
+    ]);
+    assert!(
+        !denied_media_only.status.success(),
+        "S02-R3: --allow-remote-media alone MUST NOT satisfy TextCode consent!"
+    );
+    assert_eq!(text_inputs.load(Ordering::SeqCst), before_text);
+    assert_eq!(image_inputs.load(Ordering::SeqCst), before_img);
+
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
 }

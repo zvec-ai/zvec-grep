@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::{
-    domain::{CodeMetadata, Content, EntityMetadata, MarkdownMetadata},
+    domain::{CodeMetadata, Content, EntityMetadata, MarkdownMetadata, WordMetadata},
     utils::{collapse_whitespace, take_utf16, utf16_len},
 };
 
@@ -16,19 +16,52 @@ pub(crate) fn vector_content_for_fragment(
     vector_content_for_fragment_with_path(content, metadata, None, max_chars)
 }
 
+#[cfg(test)]
 pub(crate) fn vector_content_for_fragment_with_path(
     content: &Content,
     metadata: Option<&EntityMetadata>,
     code_path: Option<&Path>,
     max_chars: Option<usize>,
 ) -> Vec<Content> {
+    vector_content_for_fragment_with_prefix(content, metadata, code_path, None, max_chars)
+}
+
+pub(crate) fn vector_content_for_fragment_with_prefix(
+    content: &Content,
+    metadata: Option<&EntityMetadata>,
+    code_path: Option<&Path>,
+    fragment_prefix: Option<&str>,
+    max_chars: Option<usize>,
+) -> Vec<Content> {
+    // Visual projections (`Content::Image` / `Content::MediaRef`) MUST stay single-element
+    // inputs without `[Text(meta), Image]` fusion per v2.2 §5.3 (Qwen3-VL contract).
+    if matches!(content, Content::Image(_) | Content::MediaRef(_)) {
+        return vec![content.clone()];
+    }
+
     let mut contents = vec![content.clone()];
-    let metadata = vector_metadata_text(metadata, code_path, metadata_budget(max_chars));
-    if !metadata.is_empty() {
+    let mut prefix_parts = Vec::new();
+    let metadata_text = vector_metadata_text(metadata, code_path, metadata_budget(max_chars));
+    if !metadata_text.is_empty() {
+        prefix_parts.push(metadata_text);
+    }
+    if let Some(extra) = fragment_prefix
+        && !extra.trim().is_empty()
+    {
+        let extra_budget = metadata_budget(max_chars);
+        let fitted = extra_budget.map_or_else(
+            || extra.trim().to_owned(),
+            |limit| fit_text_to_chars(extra.trim(), limit),
+        );
+        if !fitted.is_empty() {
+            prefix_parts.push(fitted);
+        }
+    }
+
+    if !prefix_parts.is_empty() {
+        let combined_prefix = prefix_parts.join("\n");
         if let Some(Content::Text(text) | Content::Code(text)) = contents.first_mut() {
-            *text = format!("{metadata}\n{text}");
-        } else {
-            contents.insert(0, Content::Text(metadata));
+            *text = format!("{combined_prefix}\n{text}");
         }
     }
     contents
@@ -107,11 +140,19 @@ fn vector_metadata_text(
                 .as_ref()
                 .map(|value| format!("doc: {}", collapse_whitespace(value))),
         ],
-        Some(EntityMetadata::Markdown(MarkdownMetadata {
-            heading,
-            level,
-            scope,
-        })) => vec![
+        Some(
+            EntityMetadata::Markdown(MarkdownMetadata {
+                heading,
+                level,
+                scope,
+            })
+            | EntityMetadata::Word(WordMetadata {
+                heading,
+                level,
+                scope,
+                ..
+            }),
+        ) => vec![
             heading.as_ref().map(|value| format!("heading: {value}")),
             level.map(|value| format!("heading_level: {value}")),
             scope.as_ref().map(|value| format!("scope: {value}")),

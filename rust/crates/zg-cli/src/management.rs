@@ -345,12 +345,12 @@ pub fn write_authorization_status(
     if terminal {
         crate::write_message(
             &mut writer,
-            if status.granted {
+            if status.granted || !status.grants.is_empty() {
                 crate::MessageKind::Success
             } else {
                 crate::MessageKind::Warning
             },
-            if status.granted {
+            if status.granted || !status.grants.is_empty() {
                 "Remote embedding authorized"
             } else {
                 "Remote embedding is not authorized"
@@ -359,7 +359,7 @@ pub fn write_authorization_status(
             color,
             terminal,
         )?;
-        if status.granted {
+        if status.granted || !status.grants.is_empty() {
             writeln!(writer, "  {TARGET}")?;
             writeln!(writer, "  {DATA}")?;
             writeln!(
@@ -381,7 +381,7 @@ pub fn write_authorization_status(
     writeln!(
         writer,
         "{}",
-        if status.granted {
+        if status.granted || !status.grants.is_empty() {
             theme.success("✓ Remote Embedding is authorized")
         } else {
             theme.warning("○ Remote Embedding is not authorized")
@@ -389,7 +389,7 @@ pub fn write_authorization_status(
     )?;
     writeln!(writer, "  {}", theme.path(&display_path(&status.root)))?;
     writeln!(writer)?;
-    if !status.granted {
+    if !status.granted && status.grants.is_empty() {
         writeln!(writer, "{}", StatusTheme::accent("Run"))?;
         return writeln!(
             writer,
@@ -398,9 +398,39 @@ pub fn write_authorization_status(
         );
     }
     writeln!(writer, "{}", StatusTheme::accent("Authorization"))?;
-    write_status_field(&mut writer, theme, "Scope", &[theme.success("Workspace")])?;
-    write_status_field(&mut writer, theme, "Target", &[TARGET.into()])?;
-    write_status_field(&mut writer, theme, "Data", &[DATA.into()])?;
+    if status.granted {
+        write_status_field(&mut writer, theme, "Scope", &[theme.success("Workspace")])?;
+        write_status_field(&mut writer, theme, "Target", &[TARGET.into()])?;
+        write_status_field(&mut writer, theme, "Data", &[DATA.into()])?;
+    }
+    for (index, grant) in status.grants.iter().enumerate() {
+        if index > 0 {
+            writeln!(writer)?;
+        }
+        write_status_field(&mut writer, theme, "Scope", &[theme.success("Workspace")])?;
+        write_status_field(
+            &mut writer,
+            theme,
+            "Target",
+            std::slice::from_ref(&grant.model),
+        )?;
+        write_status_field(
+            &mut writer,
+            theme,
+            "Endpoint",
+            std::slice::from_ref(&grant.endpoint_host),
+        )?;
+        let scope_labels = grant
+            .data_scopes
+            .iter()
+            .map(|scope| match scope {
+                zg_engine::authorization::AuthorizationDataScope::TextCode => "text_code",
+                zg_engine::authorization::AuthorizationDataScope::DocumentMedia => "document_media",
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        write_status_field(&mut writer, theme, "Data", &[scope_labels])?;
+    }
     writeln!(writer)?;
     writeln!(writer, "{}", StatusTheme::accent("Storage"))?;
     write_status_field(
@@ -701,6 +731,7 @@ mod tests {
             root: "/workspace".into(),
             path: "/workspace/.zvec-grep/authorization.json".into(),
             granted: true,
+            grants: Vec::new(),
         };
         let mut bytes = Vec::new();
         write_authorization_status(&mut bytes, &status, ColorMode::Never, true)
@@ -722,6 +753,7 @@ mod tests {
             root: "/workspace".into(),
             path: "/workspace/.zvec-grep/authorization.json".into(),
             granted: false,
+            grants: Vec::new(),
         };
         let mut bytes = Vec::new();
         write_authorization_status(&mut bytes, &status, ColorMode::Never, false)

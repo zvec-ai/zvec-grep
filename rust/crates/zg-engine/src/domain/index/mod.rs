@@ -113,6 +113,11 @@ pub(crate) struct IndexDescriptor {
     embedding_routes: BTreeMap<ContentKind, EmbeddingModelInfo>,
     default_embedding_model: EmbeddingModelInfo,
     graph: bool,
+    /// Published workspace-level expected Word derivation fingerprint (v2.2 §6.2 / D20).
+    /// Read-only status checks compare per-file fingerprints against this published workspace
+    /// expectation rather than the local query machine's runtime environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    word_derivation_fingerprint: Option<String>,
     image_indexing: ImageIndexing,
 }
 
@@ -132,6 +137,7 @@ impl IndexDescriptor {
             embedding_routes,
             default_embedding_model,
             graph,
+            word_derivation_fingerprint: None,
             image_indexing,
         };
         descriptor.validate_embedding_config()?;
@@ -187,6 +193,14 @@ impl IndexDescriptor {
         model.model().supports_content(kind).then_some(model)
     }
 
+    /// Word text and its embedded visuals are batched as one document.
+    pub(crate) fn word_image_model(&self) -> Option<&EmbeddingModelInfo> {
+        self.embedding_model_for(ContentKind::Image)
+            .filter(|model| {
+                model.model().reference() == self.text_embedding_model().model().reference()
+            })
+    }
+
     pub(crate) fn content_indexes(&self) -> Vec<ContentIndex> {
         let mut indexes = vec![ContentIndex::text(self.text_embedding_model().clone())];
         if let Some(embedding) = self.embedding_model_for(ContentKind::Image) {
@@ -212,6 +226,15 @@ impl IndexDescriptor {
 
     pub(crate) fn graph(&self) -> bool {
         self.graph
+    }
+
+    pub(crate) fn word_derivation_fingerprint(&self) -> Option<&str> {
+        self.word_derivation_fingerprint.as_deref()
+    }
+
+    pub(crate) fn with_word_derivation_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.word_derivation_fingerprint = fingerprint;
+        self
     }
 
     #[cfg(test)]
@@ -247,6 +270,8 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             default_embedding_model: EmbeddingModelInfo,
             graph: bool,
             #[serde(default)]
+            word_derivation_fingerprint: Option<String>,
+            #[serde(default)]
             image_indexing: ImageIndexing,
         }
 
@@ -259,6 +284,7 @@ impl<'de> Deserialize<'de> for IndexDescriptor {
             fields.graph,
             fields.image_indexing,
         )
+        .map(|desc| desc.with_word_derivation_fingerprint(fields.word_derivation_fingerprint))
         .map_err(serde::de::Error::custom)
     }
 }

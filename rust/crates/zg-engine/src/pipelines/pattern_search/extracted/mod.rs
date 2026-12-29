@@ -29,6 +29,7 @@ pub(crate) struct ExtractedFileState {
 /// Per-entity observations, with matching-line identity in the source document.
 #[derive(Clone)]
 pub(super) struct SourceMatches {
+    pub excluded: Vec<std::ops::Range<usize>>,
     pub offset: u64,
     pub seen: BTreeSet<u64>,
     pub first: Option<u64>,
@@ -64,6 +65,7 @@ impl ExtractedMatcher {
         &mut self,
         text: &str,
         source_offset: u64,
+        excluded_ranges: &[std::ops::Range<usize>],
         state: &mut ExtractedFileState,
     ) -> Result<Vec<PatternMatch>, EngineError> {
         check_cancelled(&self.request)?;
@@ -73,6 +75,7 @@ impl ExtractedMatcher {
         let reporter = self.worker.printer();
         reporter.count = state.count;
         reporter.source = Some(SourceMatches {
+            excluded: excluded_ranges.to_vec(),
             offset: source_offset,
             seen: std::mem::take(&mut state.seen),
             first: None,

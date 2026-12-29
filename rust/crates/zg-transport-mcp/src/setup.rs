@@ -198,6 +198,13 @@ impl SetupState {
                 // A model/provider NOT_FOUND must not become an index creation prompt.
                 return Err(original_error);
             }
+            if request.is_pure_fts() {
+                // Pure FTS queries run strictly offline and must never start interactive index setup (S01 / T25).
+                return Err(EngineError::not_found(format!(
+                    "No index found in {}. Pure FTS queries run offline and do not start index setup. Run `zg --index --embedding <model>` or `zvec_grep_index` first, then retry. No index was created.",
+                    zg_app::output_path(&info.root).display()
+                )));
+            }
             if info.index_policy == WorkspaceIndexPolicy::Disabled {
                 return Err(EngineError::not_found("Workspace indexing is disabled; index creation requires an explicit zg --index command"));
             }
@@ -608,15 +615,11 @@ fn form(phase: &Phase, version: Option<&ProtocolVersion>) -> (String, Value) {
         }
         Phase::Authorization { target, .. } => (
             format!(
-                "Allow remote embedding for {}? {} at {} may receive selected workspace {}. API charges may apply. Allow once covers this background build only. {} Cancel to exit.",
+                "Allow remote embedding for {}? {} at {} may receive {}. API charges may apply. Allow once covers this background build only. {} Cancel to exit.",
                 zg_app::output_path(&target.root).display(),
                 target.model,
                 target.endpoint,
-                if target.images {
-                    "text and images"
-                } else {
-                    "text"
-                },
+                zg_app::setup_authorization_data(target, false),
                 consent::WORKSPACE_SCOPE,
             ),
             json!({"type": "object", "properties": {"decision": choice_property("Remote embedding authorization", &[

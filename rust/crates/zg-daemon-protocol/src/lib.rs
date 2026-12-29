@@ -10,6 +10,7 @@ use zg_engine::api::{
     definitions::{DefinitionOptions, DefinitionResult},
     index::{IndexOptions, IndexResult, progress::IndexProgress},
     info::{DropResult, InfoOptions, InfoResult},
+    media::{ReadMediaOptions, ReadMediaResult},
     relationships::{RelationshipOptions, RelationshipResult},
 };
 
@@ -27,6 +28,7 @@ pub enum DaemonCommand {
     GrantIndexAuthorization(zg_engine::authorization::IndexAuthorization),
     DropIndex(InfoOptions),
     Info(InfoOptions),
+    ReadMedia(ReadMediaOptions),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -58,6 +60,7 @@ pub enum DaemonReply {
     GrantIndexAuthorization,
     DropIndex(DropResult),
     Info(Box<InfoResult>),
+    ReadMedia(Box<ReadMediaResult>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -534,5 +537,58 @@ mod tests {
         let decoded: ExecutionResult =
             serde_json::from_value(value).expect("error reply should deserialize");
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn t18_read_media_command_and_reply_round_trip() {
+        use zg_engine::api::{
+            context::result::{LocalPageLocation, MediaKind, WordPageLocatorMethod},
+            media::{MediaRendition, ReadMediaOptions, ReadMediaResult},
+        };
+
+        let command = DaemonCommand::ReadMedia(ReadMediaOptions {
+            root: Some("/workspace".into()),
+            handle: "zgmv1.payload.sig".into(),
+            rendition: MediaRendition::Preview,
+            max_bytes: Some(524_288),
+            max_dimension: Some(1_280),
+        });
+        let encoded_cmd = serde_json::to_value(&command).expect("serialize read_media cmd");
+        assert_eq!(encoded_cmd["kind"], "read_media");
+        let decoded_cmd: DaemonCommand =
+            serde_json::from_value(encoded_cmd).expect("deserialize read_media cmd");
+        assert_eq!(decoded_cmd, command);
+
+        let reply = super::DaemonReply::ReadMedia(Box::new(ReadMediaResult {
+            relative_path: "spec.docx".into(),
+            occurrence_id: "occ-1".into(),
+            kind: MediaKind::Formula,
+            blob_sha256: "a".repeat(64),
+            mime: "image/png".into(),
+            width: 320,
+            height: 80,
+            byte_size: 4,
+            rendition: MediaRendition::Preview,
+            resized: true,
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            alt_text: None,
+            title: None,
+            caption: Some("Equation (1)".into()),
+            formula_linear: Some("E = mc^2".into()),
+            formula_label: Some("(1)".into()),
+            section_path: Some("Physics → Energy".into()),
+            nearby_context: Some("Energy equivalence derivation:".into()),
+            location: zg_engine::api::context::result::MediaLocation::Word(
+                LocalPageLocation::VerifiedSpan {
+                    pages: vec![8],
+                    method: WordPageLocatorMethod::DirectLayout,
+                },
+            ),
+        }));
+        let encoded_reply = serde_json::to_value(&reply).expect("serialize read_media reply");
+        assert_eq!(encoded_reply["kind"], "read_media");
+        let decoded_reply: super::DaemonReply =
+            serde_json::from_value(encoded_reply).expect("deserialize read_media reply");
+        assert_eq!(decoded_reply, reply);
     }
 }

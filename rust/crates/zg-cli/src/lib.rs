@@ -49,7 +49,7 @@ use zg_engine::api::{
         ContextOptions,
         options::{
             CollectionKind, ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter,
-            QueryImage, SymbolType,
+            QueryImage, RefreshPolicy, SymbolType,
         },
     },
     definitions::{DefinitionOptions, DefinitionPreview},
@@ -106,6 +106,8 @@ pub enum CommandLine {
     Callers(RelationshipArgs),
     /// Show persisted outgoing call sites for a symbol.
     Callees(RelationshipArgs),
+    /// Read one indexed media resource (embedded image or formula PNG) by signed handle.
+    Media(MediaArgs),
     /// Build, rebuild, or drop the workspace index.
     Index(IndexArgs),
     /// Show workspace and index status.
@@ -129,10 +131,49 @@ pub enum CommandLine {
     Version,
 }
 
+#[derive(Clone, Debug, Args)]
+pub struct MediaArgs {
+    /// Signed media handle returned by an MCP search. CLI previews omit handles.
+    pub handle: String,
+    /// Optional workspace root (defaults to current working directory).
+    #[arg(long)]
+    pub root: Option<PathBuf>,
+    /// Write the image bytes to this path instead of printing metadata only.
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub output: Option<PathBuf>,
+    /// Rendition to fetch: controlled readable preview (default) or persisted normalized blob.
+    #[arg(long, value_enum, default_value = "preview")]
+    pub rendition: MediaRenditionArg,
+    #[arg(long)]
+    pub mode: Option<ClientMode>,
+    #[arg(long, env = "ZVEC_GREP_HOME")]
+    pub home: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum MediaRenditionArg {
+    #[default]
+    Preview,
+    Persisted,
+}
+
+impl From<MediaRenditionArg> for zg_engine::api::media::MediaRendition {
+    fn from(value: MediaRenditionArg) -> Self {
+        match value {
+            MediaRenditionArg::Preview => Self::Preview,
+            MediaRenditionArg::Persisted => Self::Persisted,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct AuthArgs {
     #[command(subcommand)]
     pub action: AuthAction,
+    #[arg(long, global = true)]
+    pub embedding: Option<String>,
+    #[arg(long, global = true)]
+    pub endpoint: Option<String>,
     #[arg(global = true)]
     pub root: Option<PathBuf>,
     #[arg(long, global = true, value_enum)]
@@ -146,6 +187,10 @@ pub enum AuthAction {
         capability: String,
         #[arg(long, value_parser = ["workspace"], required = true)]
         scope: String,
+        /// Explicitly authorize uploading embedded document images and rendered formula PNGs
+        /// (`document_media`) in addition to `text_code`.
+        #[arg(long = "allow-media")]
+        allow_media: bool,
     },
     Status,
     Revoke,
@@ -591,6 +636,12 @@ pub struct QueryArgs {
     pub device: Option<DeviceArg>,
     #[arg(long = "allow-remote")]
     pub allow_remote: bool,
+    /// Explicitly allow uploading embedded document images and rendered formulas for this command.
+    #[arg(long = "allow-remote-media")]
+    pub allow_remote_media: bool,
+    /// Export hit media resources (Word figures & rendered display formulas) into a directory.
+    #[arg(long = "export-media", value_name = "DIR")]
+    pub export_media: Option<PathBuf>,
     #[command(flatten)]
     pub files: QueryFileArgs,
     #[arg(value_name = "QUERY", allow_hyphen_values = true)]
@@ -700,6 +751,9 @@ pub struct IndexArgs {
     pub embedding_concurrency: Option<usize>,
     #[arg(long = "allow-remote")]
     pub allow_remote: bool,
+    /// Explicitly allow uploading embedded document images and rendered formulas for this command.
+    #[arg(long = "allow-remote-media")]
+    pub allow_remote_media: bool,
     #[command(flatten)]
     pub files: ScanArgs,
     /// Include formats inferred from file names, using the same catalog as indexed queries.
@@ -802,7 +856,14 @@ pub enum CliPlan {
         path_lookup: bool,
         /// A missing index may lead to interactive model selection and a build.
         prompt_for_missing_index: bool,
+        export_media: Option<PathBuf>,
         output: OutputOptions,
+    },
+    ReadMedia {
+        mode: ClientMode,
+        home: Option<PathBuf>,
+        request: zg_engine::api::media::ReadMediaOptions,
+        output: Option<PathBuf>,
     },
     Index {
         mode: ClientMode,
@@ -1035,6 +1096,18 @@ impl Cli {
             }
             CommandLine::Callers(args) => relationship_plan(args, &current_dir, Direction::In),
             CommandLine::Callees(args) => relationship_plan(args, &current_dir, Direction::Out),
+            CommandLine::Media(args) => Ok(CliPlan::ReadMedia {
+                mode: resolve_client_mode(args.mode)?,
+                home: args.home,
+                request: zg_engine::api::media::ReadMediaOptions {
+                    root: Some(resolve_from(&current_dir, args.root.as_deref())),
+                    handle: args.handle,
+                    rendition: args.rendition.into(),
+                    max_bytes: None,
+                    max_dimension: None,
+                },
+                output: args.output.map(|p| resolve_from(&current_dir, Some(&p))),
+            }),
             CommandLine::Rg(args) => Ok(CliPlan::Rg(args)),
             CommandLine::Query(args) => query_plan(args, current_dir),
             CommandLine::Index(args) => index_plan(args, &current_dir),
@@ -1080,6 +1153,7 @@ fn action_for_flag(value: &OsStr) -> Option<&'static str> {
         "--find-definition" => Some("find-definition"),
         "--callers" => Some("callers"),
         "--callees" => Some("callees"),
+        "--media" => Some("media"),
         "--status" => Some("status"),
         "--install" => Some("install"),
         "--standalone" => Some("standalone"),
@@ -1394,6 +1468,7 @@ fn query_option_without_value(value: &str) -> bool {
             | "--check-workspace"
             | "--prefer-symbol"
             | "--allow-remote"
+            | "--allow-remote-media"
             | "--hidden"
             | "--no-ignore"
             | "--nested-git"
@@ -1434,41 +1509,19 @@ fn query_option_with_value(value: &str) -> bool {
             | "--ignore-file"
             | "--max-depth"
             | "--max-filesize"
+            | "--export-media"
     )
 }
 
 fn query_attached_option(value: &str) -> bool {
-    value.starts_with("--mode=")
-        || value.starts_with("--preview=")
-        || value.starts_with("--color=")
-        || value.starts_with("--limit=")
-        || value.starts_with("--hybrid=")
-        || value.starts_with("--input=")
-        || value.starts_with("--fts=")
-        || value.starts_with("--vector=")
-        || value.starts_with("--refresh=")
-        || value.starts_with("--symbol-type=")
-        || value.starts_with("--modified-after=")
-        || value.starts_with("--modified-before=")
-        || value.starts_with("--home=")
-        || value.starts_with("--api-key=")
-        || value.starts_with("--model-cache=")
-        || value.starts_with("--device=")
-        || value.starts_with("--glob=")
-        || value.starts_with("--iglob=")
-        || value.starts_with("--type=")
-        || value.starts_with("--type-not=")
-        || value.starts_with("--kind=")
-        || value.starts_with("--category=")
-        || value.starts_with("--category-not=")
-        || value.starts_with("--hidden=")
-        || value.starts_with("--no-ignore=")
-        || value.starts_with("--nested-git=")
-        || value.starts_with("--follow=")
-        || value.starts_with("--ignore-file=")
-        || value.starts_with("--max-depth=")
-        || value.starts_with("--max-filesize=")
-        || (value.starts_with("-g") && value.len() > 2)
+    value.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with("--")
+            && (query_option_with_value(name)
+                || matches!(
+                    name,
+                    "--hidden" | "--no-ignore" | "--nested-git" | "--follow"
+                ))
+    }) || (value.starts_with("-g") && value.len() > 2)
         || (value.starts_with("-t") && value.len() > 2)
         || (value.starts_with("-T") && value.len() > 2)
 }
@@ -1476,6 +1529,11 @@ fn query_attached_option(value: &str) -> bool {
 /// Applies refresh semantics after automatic transport selection.
 pub fn finalize_refresh(request: &mut ContextOptions, server: bool) {
     use zg_engine::api::context::options::RefreshPolicy;
+    // Never mask explicit conflicting `--refresh background` on pure FTS in direct mode:
+    // both direct and server must reject it uniformly with INVALID_ARGUMENT (S01 / T25).
+    if request.is_pure_fts() {
+        return;
+    }
     if !server && request.refresh == Some(RefreshPolicy::Background) {
         request.refresh = Some(RefreshPolicy::Off);
         request.auto_update = false;
@@ -1607,6 +1665,21 @@ fn query_plan(args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError
     if queries.is_empty() && routes.is_empty() && args.input.is_none() {
         return Err(CliError::MissingQuery);
     }
+    let pure_fts = args.input.is_none()
+        && queries.is_empty()
+        && !routes.is_empty()
+        && routes.iter().all(|r| r.mode == ContextRouteMode::Fts);
+    let refresh_policy = if pure_fts {
+        // Pure FTS runs strictly offline by default; preserve explicit Wait/Background
+        // verbatim (without direct-mode rewrite) so direct and server reject conflicts identically (S01 / T25).
+        match args.refresh {
+            None | Some(RefreshMode::Off) => RefreshPolicy::Off,
+            Some(RefreshMode::Wait) => RefreshPolicy::Wait,
+            Some(RefreshMode::Background) => RefreshPolicy::Background,
+        }
+    } else {
+        context_refresh_policy(mode, args.refresh)
+    };
     let mut request = ContextOptions {
         query_image: args.input.map(|path| QueryImage::Path {
             path: resolve_from(&current_dir, Some(&path)),
@@ -1615,8 +1688,9 @@ fn query_plan(args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError
         routes,
         fuse: args.fuse,
         limit: args.limit,
-        refresh: Some(context_refresh_policy(mode, args.refresh)),
-        auto_update: !matches!(args.refresh, Some(RefreshMode::Off))
+        refresh: Some(refresh_policy),
+        auto_update: !pure_fts
+            && !matches!(args.refresh, Some(RefreshMode::Off))
             && (mode != ClientMode::Direct || matches!(args.refresh, Some(RefreshMode::Wait))),
         trace: args.trace,
         prefer_symbol: args.prefer_symbol,
@@ -1629,6 +1703,7 @@ fn query_plan(args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError
         ..ContextOptions::default()
     };
     request.allow_remote = args.allow_remote;
+    request.allow_remote_media = args.allow_remote_media;
     request.api_key = args.api_key;
     request.device = args.device.map(Into::into);
     request.model_cache = args
@@ -1643,12 +1718,16 @@ fn query_plan(args: QueryArgs, current_dir: PathBuf) -> Result<CliPlan, CliError
     }
     request.root = Some(current_dir);
     args.files.apply_context(&mut request)?;
+    let export_media = args
+        .export_media
+        .map(|dir| resolve_from(request.root.as_deref().expect("query root"), Some(&dir)));
     Ok(CliPlan::Query {
         mode,
         home,
         request: Box::new(request),
         path_lookup,
         prompt_for_missing_index: std::io::stdin().is_terminal() && stderr_supports_ansi(),
+        export_media,
         output,
     })
 }
@@ -1759,6 +1838,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             || args.endpoint.is_some()
             || args.embedding_concurrency.is_some()
             || args.allow_remote
+            || args.allow_remote_media
             || args.debug
             || !args.files.is_empty()
             || !args.file_types.is_empty()
@@ -1818,6 +1898,7 @@ fn index_plan(mut args: IndexArgs, current_dir: &Path) -> Result<CliPlan, CliErr
             text_embedding: models.text,
             image_embedding: models.image,
             allow_remote: args.allow_remote,
+            allow_remote_media: args.allow_remote_media,
             api_key: args.api_key,
             endpoint: args.endpoint.clone(),
             device: args.device.map(Into::into),
@@ -4060,5 +4141,66 @@ mod tests {
             1_700_000_000_000
         );
         assert!(parse_modified_time("2026-13-40").is_err());
+    }
+
+    #[test]
+    fn query_media_options_survive_argument_reordering() {
+        let CliPlan::Query { request, .. } = plan(&[
+            "zg",
+            "needle",
+            "--refresh",
+            "wait",
+            "--allow-remote",
+            "--allow-remote-media",
+            "--mode",
+            "direct",
+        ]) else {
+            panic!("expected query")
+        };
+        assert!(request.allow_remote && request.allow_remote_media);
+        assert_eq!(request.queries, ["needle"]);
+        for args in [
+            &[
+                "zg",
+                "--fts",
+                "needle",
+                "--export-media=out",
+                "--mode",
+                "direct",
+            ][..],
+            &[
+                "zg",
+                "--export-media",
+                "out",
+                "--fts",
+                "needle",
+                "--mode",
+                "direct",
+            ][..],
+        ] {
+            let CliPlan::Query { export_media, .. } = plan(args) else {
+                panic!("expected query")
+            };
+            assert_eq!(export_media, Some(std::env::temp_dir().join("out")));
+        }
+    }
+
+    #[test]
+    fn s11_index_command_rejects_query_only_export_media_flag() {
+        let parsed = Cli::try_parse_from(["zg", "--index", "--export-media", "/tmp/media-out"]);
+        assert!(
+            parsed.is_err(),
+            "S11-R2: `--index` must reject query-only `--export-media` flag"
+        );
+        // Query command still accepts `--export-media`.
+        let query = Cli::try_parse_from(["zg", "needle", "--export-media", "/tmp/media-out"])
+            .expect("query accepts --export-media");
+        let CliPlan::Query { export_media, .. } = query
+            .into_plan(PathBuf::from("/workspace"))
+            .expect("query plan")
+        else {
+            panic!("expected query plan");
+        };
+        assert_eq!(export_media, Some(PathBuf::from("/tmp/media-out")));
     }
 }

@@ -148,7 +148,7 @@ file_formats! {
     Wma => ("wma", [Audio], ["wma", "WMA", "Wma"], []),
     Wmv => ("wmv", [Video], ["wmv", "WMV", "Wmv"], []),
     Woff => ("woff", [Unknown], ["woff", "woff2"], []),
-    Word => ("word", [Document], ["doc", "docm", "docx", "dotm", "dotx", "dot", "DOC", "DOCM", "DOCX", "DOTM", "DOTX", "DOT", "Doc", "Docm", "Docx", "Dotm", "Dotx", "Dot"], []),
+    Word => ("word", [Document], ["doc", "docm", "docx", "docX", "doCx", "doCX", "dOcx", "dOcX", "dOCx", "dOCX", "Docx", "DocX", "DoCx", "DoCX", "DOcx", "DOcX", "DOCx", "DOCX", "dotm", "dotx", "dot", "DOC", "DOCM", "DOTM", "DOTX", "DOT", "Doc", "Docm", "Dotm", "Dotx", "Dot"], []),
     WpsPresentation => ("wps-presentation", [Document], ["dps", "dpt"], []),
     WpsSpreadsheet => ("wps-spreadsheet", [Document], ["et", "ett"], []),
     WpsWriter => ("wps-writer", [Document], ["wpt", "wps"], []),

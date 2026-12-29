@@ -853,9 +853,11 @@ async fn missing_graph_requires_rebuild_and_restores_unchanged_relationships() -
         engine
             .context(ContextOptions {
                 root: Some(nested.clone()),
+                query: Some("stable_caller".into()),
+                routes: Vec::new(),
                 refresh: Some(RefreshPolicy::Wait),
                 allow_remote: true,
-                ..search.clone()
+                ..ContextOptions::default()
             })
             .await
             .expect_err("nested refresh must report the parent workspace's missing graph"),

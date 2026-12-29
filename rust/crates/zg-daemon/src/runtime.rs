@@ -295,15 +295,7 @@ async fn execute_command(
     Json(command): Json<DaemonCommand>,
 ) -> (StatusCode, Json<ExecutionResult>) {
     if !has_loopback_host(&headers) {
-        let error =
-            zg_engine::EngineError::permission_denied("request is not authorized for this daemon");
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ExecutionResult::Failure(ErrorReply {
-                report: error.report(),
-                retryable: false,
-            })),
-        );
+        return unauthorized_command_response();
     }
     let result = match command {
         DaemonCommand::IndexSetup(options) => engine_execution(
@@ -367,6 +359,13 @@ async fn execute_command(
         DaemonCommand::Callees(request) => {
             execute_relationships(&state, Direction::Out, request, DaemonReply::Callees).await
         }
+        DaemonCommand::ReadMedia(request) => engine_execution(
+            state
+                .engine
+                .read_media(request)
+                .await
+                .map(|reply| DaemonReply::ReadMedia(Box::new(reply))),
+        ),
         DaemonCommand::Index(mut request) => {
             // HTTP bodies cannot carry in-process cancellation tokens. Tie this
             // wait to request disposal and daemon shutdown, as streaming index does.
@@ -392,6 +391,18 @@ async fn execute_command(
         ),
     };
     (StatusCode::OK, Json(result))
+}
+
+fn unauthorized_command_response() -> (StatusCode, Json<ExecutionResult>) {
+    let error =
+        zg_engine::EngineError::permission_denied("request is not authorized for this daemon");
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ExecutionResult::Failure(ErrorReply {
+            report: error.report(),
+            retryable: false,
+        })),
+    )
 }
 
 async fn execute_index(

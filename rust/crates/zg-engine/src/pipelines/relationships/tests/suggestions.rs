@@ -18,10 +18,7 @@ async fn definitions_without_text_locations_do_not_suppress_suggestions() {
         );
         let entity = &mut entities[0];
         let id = EntityId::new(entity.file_id(), entity.content(), &range).expect("identity");
-        let fragments = vec![EntityFragment {
-            id: FragmentId::new(&id, 0),
-            range: Range::Full,
-        }];
+        let fragments = vec![EntityFragment::simple(FragmentId::new(&id, 0), Range::Full)];
         *entity = Entity::new(
             id,
             entity.file_id(),

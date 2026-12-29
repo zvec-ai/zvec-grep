@@ -8,5 +8,6 @@ mod ranking;
 pub(crate) mod service;
 mod stage_trace;
 pub(crate) mod storage;
+mod word_evidence;
 
 pub(crate) mod writer;

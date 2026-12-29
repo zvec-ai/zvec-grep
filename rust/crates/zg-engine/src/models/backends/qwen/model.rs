@@ -18,6 +18,8 @@ use crate::models::{
 
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MULTIMODAL_IMAGES: usize = 5;
+/// Serialized JSON request byte ceiling for Qwen3-VL multimodal batches (v2.2 §5.3 / T09).
+const MAX_MULTIMODAL_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct QwenEmbeddingModel {
     entry: QwenConfig,
@@ -32,7 +34,7 @@ impl QwenEmbeddingModel {
         Self::with_http(entry, options, Arc::new(ReqwestQwenHttpClient::new()?))
     }
 
-    fn with_http(
+    pub(crate) fn with_http(
         entry: QwenConfig,
         options: ModelConfig,
         http: Arc<dyn QwenHttpClient>,
@@ -93,8 +95,7 @@ impl QwenEmbeddingModel {
             return Err(provider_error(self.entry, &response, &body));
         }
         let data = body.get("data").and_then(Value::as_array).ok_or_else(|| {
-            ModelError::new(
-                crate::EngineError::INTERNAL,
+            invalid_response(
                 format!("{} response did not include data", model_name(self.entry)),
                 Some(format!("model={}", self.entry.reference)),
             )
@@ -103,15 +104,24 @@ impl QwenEmbeddingModel {
         for item in data {
             let object = item
                 .as_object()
-                .ok_or_else(|| invalid_text_index(self.entry, "unknown"))?;
+                .ok_or_else(|| invalid_response_index(self.entry, "unknown"))?;
             let index = object
                 .get("index")
                 .and_then(json_integer)
-                .ok_or_else(|| invalid_text_index(self.entry, "unknown"))?;
+                .ok_or_else(|| invalid_response_index(self.entry, "unknown"))?;
             let index = usize::try_from(index)
                 .map_err(|_| index_out_of_range(self.entry, index, inputs.len()))?;
             if index >= inputs.len() {
                 return Err(index_out_of_range(self.entry, index, inputs.len()));
+            }
+            if vectors[index].is_some() {
+                return Err(invalid_response(
+                    format!(
+                        "{} response included duplicate embedding index {index}",
+                        model_name(self.entry)
+                    ),
+                    Some(format!("model={} index={index}", self.entry.reference)),
+                ));
             }
             let vector = parse_vector(object.get("embedding"), self.entry, index)?;
             vectors[index] = Some(vector);
@@ -128,97 +138,109 @@ impl QwenEmbeddingModel {
         signal: Option<CancellationToken>,
         trace_headers: Option<EmbeddingTraceHeaders>,
     ) -> Result<EmbeddingResult, ModelError> {
-        validate_multimodal_inputs(self.entry, inputs)?;
-        // The provider accepts 20 independent items, with at most five images
-        // in any one HTTP request. Keep text-only batches at their normal size.
-        let mut remaining = inputs;
-        let mut vectors = Vec::with_capacity(inputs.len());
-        while !remaining.is_empty() {
-            let next_image = remaining
-                .iter()
-                .enumerate()
-                .filter(|(_, input)| matches!(input.as_slice(), [Content::Image(_)]))
-                .nth(MAX_MULTIMODAL_IMAGES)
-                .map_or(remaining.len(), |(index, _)| index);
-            let (batch, rest) = remaining.split_at(next_image);
-            vectors.extend(
-                self.embed_multimodal_batch(batch, signal.clone(), trace_headers.clone())
-                    .await?,
-            );
-            remaining = rest;
-        }
-        Ok(EmbeddingResult {
-            vectors,
-            truncated: Vec::new(),
-        })
+        self.embed_multimodal_with_request_limit(
+            inputs,
+            MAX_MULTIMODAL_REQUEST_BYTES,
+            signal,
+            trace_headers,
+        )
+        .await
     }
 
-    async fn embed_multimodal_batch(
+    #[allow(clippy::too_many_lines)]
+    async fn embed_multimodal_with_request_limit(
         &self,
         inputs: &[Vec<Content>],
+        max_request_bytes: usize,
         signal: Option<CancellationToken>,
         trace_headers: Option<EmbeddingTraceHeaders>,
-    ) -> Result<Vec<Vec<f32>>, ModelError> {
-        let request_contents = inputs
-            .iter()
-            .map(|input| match input.as_slice() {
-                [Content::Text(text) | Content::Code(text)] => Ok(json!({ "text": text })),
-                [Content::Image(image)] => Ok(json!({ "image": format!("data:image/{};base64,{}", image.format().as_str(), Base64Display::new(image.data(), &STANDARD)) })),
-                _ => Err(ModelError::unsupported(
-                    "Qwen multimodal embedding requires one text or image content per input",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let request = json!({
-            "model": self.entry.model,
-            "input": { "contents": request_contents },
-            "parameters": { "dimension": self.info.dimension() },
-        });
-        let response = self.send(request, signal, trace_headers).await?;
-        let body = parse_response_body(&response, self.entry)?;
-        if !response.success() {
-            return Err(provider_error(self.entry, &response, &body));
-        }
-        let items = body
-            .get("output")
-            .and_then(|output| output.get("embeddings"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ModelError::new(
-                    crate::EngineError::INTERNAL,
-                    "Qwen3 VL embedding response did not include embeddings",
+    ) -> Result<EmbeddingResult, ModelError> {
+        validate_multimodal_inputs(self.entry, inputs)?;
+        let batches = split_multimodal_batches(
+            self.entry.model,
+            self.info.dimension(),
+            inputs,
+            self.entry.max_batch_size,
+            MAX_MULTIMODAL_IMAGES,
+            max_request_bytes,
+        )?;
+        let mut all_vectors = Vec::with_capacity(inputs.len());
+        for batch in batches {
+            let batch_len = batch.items.len();
+            let request = json!({
+                "model": self.entry.model,
+                "input": { "contents": batch.items },
+                "parameters": {
+                    "dimension": self.info.dimension(),
+                    "enable_fusion": false,
+                },
+            });
+            let actual_bytes = serde_json::to_vec(&request)
+                .map_err(|err| ModelError::internal(format!("serialize Qwen3 VL request: {err}")))?
+                .len();
+            if actual_bytes > max_request_bytes {
+                return Err(ModelError::new(
+                    crate::EngineError::INVALID_ARGUMENT,
+                    format!(
+                        "Qwen3 VL multimodal request serialized to {actual_bytes} bytes, exceeding limit {max_request_bytes}"
+                    ),
                     Some(format!("model={}", self.entry.reference)),
-                )
-            })?;
-        let mut vectors = vec![None; inputs.len()];
-        for (fallback_index, item) in items.iter().enumerate() {
-            let object = item.as_object().ok_or_else(|| {
-                ModelError::new(
-                    crate::EngineError::INTERNAL,
-                    "Qwen3 VL embedding response included an invalid embedding item",
-                    Some(format!(
-                        "model={} index={fallback_index}",
-                        self.entry.reference
-                    )),
-                )
-            })?;
-            let raw_index = object
-                .get("index")
-                .and_then(json_integer)
-                .or_else(|| object.get("text_index").and_then(json_integer))
-                .unwrap_or_else(|| i64::try_from(fallback_index).unwrap_or(i64::MAX));
-            let index = usize::try_from(raw_index)
-                .map_err(|_| multimodal_index_out_of_range(self.entry, raw_index, inputs.len()))?;
-            if index >= inputs.len() {
-                return Err(multimodal_index_out_of_range(
-                    self.entry,
-                    index,
-                    inputs.len(),
                 ));
             }
-            vectors[index] = Some(parse_vector(object.get("embedding"), self.entry, index)?);
+            let response = self
+                .send(request, signal.clone(), trace_headers.clone())
+                .await?;
+            let body = parse_response_body(&response, self.entry)?;
+            if !response.success() {
+                return Err(provider_error(self.entry, &response, &body));
+            }
+            let items = body
+                .get("output")
+                .and_then(|output| output.get("embeddings"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    invalid_response(
+                        "Qwen3 VL embedding response did not include embeddings",
+                        Some(format!("model={}", self.entry.reference)),
+                    )
+                })?;
+            let mut vectors = vec![None; batch_len];
+            for (fallback_index, item) in items.iter().enumerate() {
+                let object = item.as_object().ok_or_else(|| {
+                    invalid_response(
+                        "Qwen3 VL embedding response included an invalid embedding item",
+                        Some(format!(
+                            "model={} index={fallback_index}",
+                            self.entry.reference
+                        )),
+                    )
+                })?;
+                let raw_index = match object.get("index").or_else(|| object.get("text_index")) {
+                    Some(value) => json_integer(value)
+                        .ok_or_else(|| invalid_response_index(self.entry, "unknown"))?,
+                    None => i64::try_from(fallback_index).unwrap_or(i64::MAX),
+                };
+                let index = usize::try_from(raw_index)
+                    .map_err(|_| multimodal_index_out_of_range(self.entry, raw_index, batch_len))?;
+                if index >= batch_len {
+                    return Err(multimodal_index_out_of_range(self.entry, index, batch_len));
+                }
+                if vectors[index].is_some() {
+                    return Err(invalid_response(
+                        format!(
+                            "Qwen3 VL embedding response included duplicate embedding index {index}"
+                        ),
+                        Some(format!("model={} index={index}", self.entry.reference)),
+                    ));
+                }
+                vectors[index] = Some(parse_vector(object.get("embedding"), self.entry, index)?);
+            }
+            all_vectors.extend(collect_vectors(vectors, self.entry)?);
         }
-        collect_vectors(vectors, self.entry)
+        Ok(EmbeddingResult {
+            vectors: all_vectors,
+            truncated: Vec::new(),
+        })
     }
 
     async fn send(
@@ -278,23 +300,23 @@ impl EmbeddingModel for QwenEmbeddingModel {
         } else {
             self.embed_text(inputs, signal, trace_headers).await?
         };
-        validate_result(&self.info, inputs.len(), &result)?;
+        validate_result(&self.info, inputs.len(), &result).map_err(ModelError::shared)?;
         Ok(result)
     }
 }
 
-struct QwenHttpRequest {
-    endpoint: String,
-    bearer_token: String,
-    body: Value,
-    signal: Option<CancellationToken>,
-    trace_headers: Option<EmbeddingTraceHeaders>,
+pub(crate) struct QwenHttpRequest {
+    pub(crate) endpoint: String,
+    pub(crate) bearer_token: String,
+    pub(crate) body: Value,
+    pub(crate) signal: Option<CancellationToken>,
+    pub(crate) trace_headers: Option<EmbeddingTraceHeaders>,
 }
 
-struct QwenHttpResponse {
-    status: u16,
-    retry_after: Option<String>,
-    body: Vec<u8>,
+pub(crate) struct QwenHttpResponse {
+    pub(crate) status: u16,
+    pub(crate) retry_after: Option<String>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl QwenHttpResponse {
@@ -304,7 +326,7 @@ impl QwenHttpResponse {
 }
 
 #[async_trait]
-trait QwenHttpClient: Send + Sync {
+pub(crate) trait QwenHttpClient: Send + Sync {
     async fn post(&self, request: QwenHttpRequest) -> Result<QwenHttpResponse, ModelError>;
 }
 
@@ -432,7 +454,7 @@ fn parse_response_body(
         );
         let failure = ModelError::new(code, message, Some(context));
         let failure = if response.success() {
-            failure.with_cause(error)
+            failure.with_cause(error).shared()
         } else {
             failure
         };
@@ -665,14 +687,20 @@ fn retry_after_millis(value: &str) -> Option<u128> {
     )
 }
 
+// A malformed success response invalidates the provider's input-to-vector mapping.
+// Retrying individual inputs or dropping media would hide a protocol failure.
+#[track_caller]
+fn invalid_response(message: impl Into<String>, context: Option<String>) -> ModelError {
+    ModelError::new(crate::EngineError::INTERNAL, message, context).shared()
+}
+
 fn parse_vector(
     value: Option<&Value>,
     entry: QwenConfig,
     index: usize,
 ) -> Result<Vec<f32>, ModelError> {
     let values = value.and_then(Value::as_array).ok_or_else(|| {
-        ModelError::new(
-            crate::EngineError::INTERNAL,
+        invalid_response(
             format!(
                 "{} response included an invalid embedding",
                 model_name(entry)
@@ -700,9 +728,8 @@ fn collect_vectors(
         .enumerate()
         .map(|(index, vector)| {
             vector.ok_or_else(|| {
-                ModelError::new(
-                    crate::EngineError::INTERNAL,
-                    "Embedding model returned a non-array vector",
+                invalid_response(
+                    "Embedding response omitted an input vector",
                     Some(format!("model={} vectorIndex={index}", entry.reference)),
                 )
             })
@@ -720,9 +747,8 @@ fn json_integer(value: &Value) -> Option<i64> {
     })
 }
 
-fn invalid_text_index(entry: QwenConfig, index: &str) -> ModelError {
-    ModelError::new(
-        crate::EngineError::INTERNAL,
+fn invalid_response_index(entry: QwenConfig, index: &str) -> ModelError {
+    invalid_response(
         format!("{} response included an invalid index", model_name(entry)),
         Some(format!("model={} index={index}", entry.reference)),
     )
@@ -733,8 +759,7 @@ fn index_out_of_range(
     index: impl std::fmt::Display,
     count: usize,
 ) -> ModelError {
-    ModelError::new(
-        crate::EngineError::INTERNAL,
+    invalid_response(
         format!("{} response index was out of range", model_name(entry)),
         Some(format!(
             "model={} index={index} inputCount={count}",
@@ -748,8 +773,7 @@ fn multimodal_index_out_of_range(
     index: impl std::fmt::Display,
     count: usize,
 ) -> ModelError {
-    ModelError::new(
-        crate::EngineError::INTERNAL,
+    invalid_response(
         "Qwen3 VL embedding response index was out of range",
         Some(format!(
             "model={} index={index} inputCount={count}",
@@ -789,6 +813,110 @@ fn validate_multimodal_inputs(
         }
     }
     Ok(())
+}
+
+struct MultimodalSerializedBatch {
+    items: Vec<Value>,
+}
+
+/// Partition multimodal inputs across three dimensions using **exact** `serde_json` serialized
+/// byte measurements (D19 / v2.2 §5.3 / T09):
+/// 1. `max_items` (`max_batch_size`),
+/// 2. `max_images` (`MAX_MULTIMODAL_IMAGES = 5`),
+/// 3. `max_request_bytes` (exact serialized UTF-8 JSON payload including JSON escaping,
+///    Base64 4/3 expansion, Data URI prefix, comma separators, and request envelope).
+///
+/// Rejects any single item that exceeds `max_request_bytes` on its own with `INVALID_ARGUMENT`
+/// rather than silently emitting an oversized HTTP payload.
+fn split_multimodal_batches(
+    model: &str,
+    dimension: usize,
+    inputs: &[Vec<Content>],
+    max_items: usize,
+    max_images: usize,
+    max_request_bytes: usize,
+) -> Result<Vec<MultimodalSerializedBatch>, ModelError> {
+    let empty_envelope = json!({
+        "model": model,
+        "input": { "contents": [] },
+        "parameters": {
+            "dimension": dimension,
+            "enable_fusion": false,
+        },
+    });
+    let envelope_bytes = serde_json::to_vec(&empty_envelope)
+        .map_err(|err| ModelError::internal(format!("serialize Qwen3 VL envelope: {err}")))?
+        .len();
+
+    let mut batches: Vec<MultimodalSerializedBatch> = Vec::new();
+    let mut current: Vec<Value> = Vec::new();
+    let mut cur_images = 0usize;
+    let mut cur_bytes = envelope_bytes;
+
+    for (idx, input) in inputs.iter().enumerate() {
+        let (is_image, item) = match input.as_slice() {
+            [Content::Text(t) | Content::Code(t)] => (false, json!({ "text": t })),
+            [Content::Image(img)] => (
+                true,
+                json!({ "image": image_to_data_uri(img.format(), img.data()) }),
+            ),
+            _ => {
+                return Err(ModelError::unsupported(
+                    "Qwen multimodal embedding requires one text or image content per input",
+                ));
+            }
+        };
+        let item_bytes = serde_json::to_vec(&item)
+            .map_err(|err| ModelError::internal(format!("serialize Qwen3 VL item {idx}: {err}")))?
+            .len();
+        let solo_bytes = envelope_bytes.saturating_add(item_bytes);
+        if solo_bytes > max_request_bytes {
+            return Err(ModelError::new(
+                crate::EngineError::INVALID_ARGUMENT,
+                format!(
+                    "Qwen3 VL multimodal item {idx} serialized to {solo_bytes} bytes, exceeding max request byte limit {max_request_bytes}"
+                ),
+                Some(format!("model={model} inputIndex={idx}")),
+            ));
+        }
+        let comma_bytes = usize::from(!current.is_empty());
+        let would_overflow = !current.is_empty()
+            && (current.len() >= max_items.max(1)
+                || (is_image && cur_images >= max_images.max(1))
+                || cur_bytes
+                    .saturating_add(comma_bytes)
+                    .saturating_add(item_bytes)
+                    > max_request_bytes);
+        if would_overflow {
+            batches.push(MultimodalSerializedBatch {
+                items: std::mem::take(&mut current),
+            });
+            cur_images = 0;
+            cur_bytes = envelope_bytes;
+        }
+        let comma = usize::from(!current.is_empty());
+        current.push(item);
+        if is_image {
+            cur_images += 1;
+        }
+        cur_bytes = cur_bytes.saturating_add(comma).saturating_add(item_bytes);
+    }
+    if !current.is_empty() {
+        batches.push(MultimodalSerializedBatch { items: current });
+    }
+    Ok(batches)
+}
+
+fn image_to_data_uri(format: FileFormat, bytes: &[u8]) -> String {
+    let mime = match format {
+        FileFormat::Jpeg => "image/jpeg",
+        FileFormat::Webp => "image/webp",
+        _ => "image/png",
+    };
+    format!(
+        "data:{mime};base64,{}",
+        Base64Display::new(bytes, &STANDARD)
+    )
 }
 
 fn model_name(entry: QwenConfig) -> &'static str {

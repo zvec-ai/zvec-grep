@@ -23,9 +23,11 @@ fn make_entity(
     let fragments = ranges
         .iter()
         .enumerate()
-        .map(|(ordinal, range)| EntityFragment {
-            id: FragmentId::new(&id, u32::try_from(ordinal).expect("fragment ordinal")),
-            range: range.clone(),
+        .map(|(ordinal, range)| {
+            EntityFragment::simple(
+                FragmentId::new(&id, u32::try_from(ordinal).expect("fragment ordinal")),
+                range.clone(),
+            )
         })
         .collect();
     Entity::new(id, file_id, source_range, content, metadata, fragments).expect("entity")

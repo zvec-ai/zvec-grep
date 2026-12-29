@@ -813,10 +813,7 @@ fn fixture(
 
 fn fixture_entity(file_id: FileId, content: Content, metadata: Option<EntityMetadata>) -> Entity {
     let id = EntityId::new(file_id, &content, &Range::Full).expect("entity id");
-    let fragment = EntityFragment {
-        id: FragmentId::new(&id, 0),
-        range: Range::Full,
-    };
+    let fragment = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
     Entity::new(id, file_id, Range::Full, content, metadata, vec![fragment]).expect("valid entity")
 }
 
@@ -1221,10 +1218,10 @@ fn invalid_file_states_and_owners_leave_storage_unchanged() {
         entry.entity.source_range(),
         entry.entity.content().clone(),
         entry.entity.metadata().cloned(),
-        vec![EntityFragment {
-            id: FragmentId::new(entry.entity.id(), 1),
-            range: Range::Full,
-        }],
+        vec![EntityFragment::simple(
+            FragmentId::new(entry.entity.id(), 1),
+            Range::Full,
+        )],
     )
     .expect("valid entity with duplicate ID");
     let mut duplicate_fragment = entry.clone();
@@ -1595,10 +1592,7 @@ fn finalization_builds_every_model_index_in_reopened_flush_only_storage() {
 
     let writer = open_multi_model(home.path());
     for entry in &entries {
-        assert!(
-            vector_index_completeness(&writer, CollectionKind::from(entry.entity.content().kind()))
-                < 1.0
-        );
+        assert!(vector_index_completeness(&writer, entry.entity.content().collection()) < 1.0);
     }
     writer.finalize_writes().expect("finish existing indexes");
     writer.finalize_writes().expect("unchanged finalization");
@@ -1606,17 +1600,9 @@ fn finalization_builds_every_model_index_in_reopened_flush_only_storage() {
 
     let reader = open(home.path(), true);
     for entry in &entries {
-        assert!(
-            vector_index_completeness(&reader, CollectionKind::from(entry.entity.content().kind()))
-                >= 1.0
-        );
+        assert!(vector_index_completeness(&reader, entry.entity.content().collection()) >= 1.0);
         let hits = reader
-            .search_vector(
-                CollectionKind::from(entry.entity.content().kind()),
-                &entry.vector,
-                10,
-                None,
-            )
+            .search_vector(entry.entity.content().collection(), &entry.vector, 10, None)
             .expect("optimized model retrieval");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].document_id, entry.entity.fragments()[0].id.as_str());
@@ -1756,12 +1742,7 @@ fn collection_kinds_partition_fragments_and_failed_files_clear_every_partition()
     for entry in &entries {
         assert!(
             writer
-                .search_vector(
-                    CollectionKind::from(entry.entity.content().kind()),
-                    &entry.vector,
-                    10,
-                    None
-                )
+                .search_vector(entry.entity.content().collection(), &entry.vector, 10, None)
                 .expect("no vector remnants")
                 .is_empty()
         );

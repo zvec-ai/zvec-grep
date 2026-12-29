@@ -26,4 +26,10 @@ pub(crate) use spi::{
 pub(crate) use spi::{LayoutImage, LayoutKind, LayoutModelConfig, LayoutOptions, LayoutRegion};
 
 #[cfg(test)]
+pub(crate) use backends::{QwenEmbeddingModel, QwenHttpClient, QwenHttpRequest, QwenHttpResponse};
+#[cfg(test)]
+pub(crate) use catalog::QwenConfig;
+#[cfg(test)]
+pub(crate) use spi::EmbeddingModel;
+#[cfg(test)]
 mod tests;

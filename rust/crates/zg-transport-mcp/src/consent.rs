@@ -183,8 +183,16 @@ fn disclosure(required: &QueryAuthorization) -> String {
         workspace_content,
         workspace_images,
     } = required;
+    let data_scope_note = if target
+        .data_scopes
+        .contains(&authorization::AuthorizationDataScope::DocumentMedia)
+    {
+        " Data categories: text/code and embedded document images/formulas (document_media)."
+    } else {
+        " Data categories: text/code."
+    };
     format!(
-        "Destination: {} (host: {}). Model: {}. Workspace: {}. Source roots: {}. Query text sent: {query_text}. Query image sent: {query_image}. Workspace content sent for indexing/refresh: {workspace_content}. Workspace images sent: {workspace_images}.",
+        "Destination: {} (host: {}). Model: {}. Workspace: {}. Source roots: {}. Query text sent: {query_text}. Query image sent: {query_image}. Workspace content sent for indexing/refresh: {workspace_content}. Workspace images sent: {workspace_images}.{data_scope_note}",
         target.endpoint,
         target.endpoint_host,
         target.model,
@@ -391,6 +399,7 @@ mod tests {
                 model: "remote/test-model".into(),
                 endpoint: "https://embedding.example.test/v1".into(),
                 endpoint_host: "embedding.example.test".into(),
+                data_scopes: vec![authorization::AuthorizationDataScope::TextCode],
             };
             let disclosure = QueryAuthorization {
                 target,
@@ -620,6 +629,7 @@ mod tests {
             model: "qwen/text-embedding-v4".into(),
             endpoint: "https://embedding.example.test/v1".into(),
             endpoint_host: "embedding.example.test".into(),
+            data_scopes: vec![authorization::AuthorizationDataScope::TextCode],
         };
         let mut approved = IndexOptions::default();
         let targets = [
@@ -638,6 +648,7 @@ mod tests {
     #[test]
     fn unsupported_elicitation_guidance_matches_operation_and_storage_state() {
         let external = IndexAuthorization {
+            data_scopes: vec![authorization::AuthorizationDataScope::TextCode],
             images: false,
             index_dir: Some(std::env::temp_dir().join("external-index")),
             root: std::env::temp_dir().join("external-root"),
@@ -737,5 +748,95 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn t24_wire_consent_discloses_document_media_scope() {
+        struct MediaConsentServer;
+        impl ServerHandler for MediaConsentServer {
+            fn get_info(&self) -> ServerInfo {
+                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            }
+            async fn call_tool(
+                &self,
+                _request: CallToolRequestParams,
+                context: RequestContext<RoleServer>,
+            ) -> Result<CallToolResponse, rmcp::ErrorData> {
+                let target = IndexAuthorization {
+                    images: false,
+                    index_dir: None,
+                    root: std::env::temp_dir().join("media-consent-ws"),
+                    workspace_roots: vec![std::env::temp_dir().join("media-consent-ws")],
+                    model: "qwen/qwen3-vl-embedding".into(),
+                    endpoint: "https://embedding.example.test/v1".into(),
+                    endpoint_host: "embedding.example.test".into(),
+                    data_scopes: vec![
+                        authorization::AuthorizationDataScope::TextCode,
+                        authorization::AuthorizationDataScope::DocumentMedia,
+                    ],
+                };
+                let scope = QueryAuthorization {
+                    target,
+                    query_text: false,
+                    query_image: false,
+                    workspace_content: true,
+                    workspace_images: false,
+                };
+                Ok(match ask(&[scope], false, "", &context).await {
+                    Ok(choice) => {
+                        CallToolResult::success(vec![ContentBlock::text(format!("{choice:?}"))])
+                    }
+                    Err(error) => super::super::error_result(&error),
+                }
+                .into())
+            }
+        }
+        struct CapturingClient(Arc<std::sync::Mutex<String>>);
+        impl ClientHandler for CapturingClient {
+            fn get_info(&self) -> ClientInfo {
+                let mut caps = ClientCapabilities::default();
+                caps.elicitation =
+                    Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
+                ClientInfo::new(caps, Implementation::new("media-client", "1"))
+            }
+            fn create_elicitation(
+                &self,
+                request: ElicitRequestParams,
+                _context: RequestContext<RoleClient>,
+            ) -> impl Future<Output = Result<ElicitResult, rmcp::ErrorData>> {
+                if let ElicitRequestParams::FormElicitationParams { message, .. } = request {
+                    *self.0.lock().expect("msg") = message;
+                }
+                std::future::ready(Ok(ElicitResult::new(ElicitationAction::Accept)
+                    .with_content(serde_json::json!({"choice": "once"}))))
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move {
+            MediaConsentServer
+                .serve(server_io)
+                .await
+                .expect("server")
+                .waiting()
+                .await
+        });
+        let client = CapturingClient(Arc::clone(&captured))
+            .serve(client_io)
+            .await
+            .expect("client");
+        let reply = client
+            .call_tool(CallToolRequestParams::new("consent"))
+            .await
+            .expect("call");
+        assert!(!reply.is_error.unwrap_or(false));
+        let msg = captured.lock().expect("msg").clone();
+        assert!(
+            msg.contains("document_media"),
+            "must disclose document_media: {msg}"
+        );
+        client.cancel().await.expect("close");
+        task.await.expect("task").expect("stop");
     }
 }

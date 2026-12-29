@@ -149,6 +149,17 @@ fn write_current_text(
                 crate::render::write_pdf_rg_preview(writer, item, theme.color)?;
                 continue;
             }
+            if options.preview != crate::PreviewMode::Detail
+                && matches!(item.range, ContentRange::Word { .. })
+            {
+                crate::render::write_word_rg_preview(
+                    writer,
+                    item,
+                    theme.color,
+                    crate::render::ContextTarget::Cli { terminal },
+                )?;
+                continue;
+            }
             if options.preview == crate::PreviewMode::Detail {
                 write_detail_item(writer, item, theme)?;
                 writeln!(writer, "  {}", theme.metadata_label("Source:"))?;
@@ -169,6 +180,7 @@ fn write_current_text(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_detail_item(
     writer: &mut impl Write,
     item: &ContextItem,
@@ -185,6 +197,7 @@ fn write_detail_item(
             || "markdown".to_owned(),
             |heading| format!("heading {heading}"),
         ),
+        Some(EntityMetadata::Word(_)) => "word".to_owned(),
         None => match item.kind {
             ContextItemKind::LexicalMatch => "lexical_match".to_owned(),
             ContextItemKind::IndexedEntity => "indexed_entity".to_owned(),
@@ -200,18 +213,26 @@ fn write_detail_item(
         ContextItemStatus::Fresh => "fresh",
         ContextItemStatus::PossiblyStale => "possibly_stale",
     };
-    let range = if matches!(item.range, ContentRange::Pdf { .. }) {
+    let range = if matches!(
+        item.range,
+        ContentRange::Pdf { .. } | ContentRange::Word { .. }
+    ) {
         item.excerpt_range.as_ref().unwrap_or(&item.range)
     } else {
         &item.range
     };
-    writeln!(
-        writer,
-        "  {} {}  {} {status}",
-        theme.metadata_label("Range:"),
-        range_label(range),
-        theme.metadata_label("Status:")
-    )?;
+    if matches!(item.range, ContentRange::Word { .. }) {
+        crate::render::write_word_fields(writer, item, range, theme)?;
+        writeln!(writer, "  {} {status}", theme.metadata_label("Status:"))?;
+    } else {
+        writeln!(
+            writer,
+            "  {} {}  {} {status}",
+            theme.metadata_label("Range:"),
+            range_label(range),
+            theme.metadata_label("Status:")
+        )?;
+    }
     match &item.metadata {
         Some(EntityMetadata::Code(code)) => {
             writeln!(
@@ -249,6 +270,15 @@ fn write_detail_item(
             }
             if let Some(scope) = &markdown.scope {
                 writeln!(writer, "  {} {scope}", theme.metadata_label("Scope:"))?;
+            }
+        }
+        Some(EntityMetadata::Word(word)) => {
+            if let Some(level) = word.level {
+                writeln!(
+                    writer,
+                    "  {} {level}",
+                    theme.metadata_label("Heading level:")
+                )?;
             }
         }
         None => {}
@@ -323,6 +353,7 @@ fn structural_label(item: &ContextItem) -> Option<String> {
                 .map_or_else(|| heading.clone(), |scope| format!("{scope} > {heading}"));
             Some(format!("heading {qualified}"))
         }
+        EntityMetadata::Word(word) => Some(word.location_label()),
     }
 }
 
@@ -362,6 +393,25 @@ fn range_label(range: &ContentRange) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        ContentRange::Word {
+            verified_pages,
+            coarse_evidence_pages,
+            ..
+        } => {
+            if !verified_pages.is_empty() {
+                format!(
+                    "p.{}",
+                    crate::render::format_page_numbers_compact(verified_pages)
+                )
+            } else if !coarse_evidence_pages.is_empty() {
+                format!(
+                    "~p.{}",
+                    crate::render::format_page_numbers_compact(coarse_evidence_pages)
+                )
+            } else {
+                "docx".to_owned()
+            }
+        }
     }
 }
 
@@ -473,6 +523,7 @@ mod tests {
                 outline: None,
                 content_windows: Vec::new(),
                 pdf_boxes: Vec::new(),
+                source_page_spans: Vec::new(),
                 content_role: Some(ContextContentRole::Source),
                 status: ContextItemStatus::Fresh,
                 score: None,
@@ -484,6 +535,9 @@ mod tests {
                 query_groups: vec![],
                 selection_reason: None,
                 coverage_group: None,
+                media: Vec::new(),
+                retrieval_evidence: Vec::new(),
+                embedding_truncated: false,
             }],
             group_results: vec![],
             diagnostics: ContextDiagnostics::default(),

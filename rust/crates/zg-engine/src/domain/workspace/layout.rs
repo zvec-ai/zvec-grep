@@ -33,6 +33,8 @@ pub(crate) struct WorkspaceLayout {
     read_cache_lock_path: PathBuf,
     /// Encryption key for saved model API keys.
     credentials_key_path: PathBuf,
+    /// Workspace-local secret key for signing unforgeable `MediaHandle` tokens.
+    media_key_path: PathBuf,
     /// Saved remote embedding authorization grants.
     authorization_path: PathBuf,
     /// Serializes updates to authorization grants.
@@ -66,6 +68,7 @@ impl WorkspaceLayout {
             write_intent_lock_path: locks_dir.join("write-intent"),
             read_cache_lock_path: locks_dir.join("read-cache"),
             credentials_key_path: storage_dir.join("credentials.key"),
+            media_key_path: storage_dir.join("media.key"),
             authorization_path: storage_dir.join("authorization.json"),
             authorization_lock_path: storage_dir.join("authorization.lock"),
             storage_dir,
@@ -124,6 +127,10 @@ impl WorkspaceLayout {
 
     pub(crate) fn credentials_key_path(&self) -> &Path {
         &self.credentials_key_path
+    }
+
+    pub(crate) fn media_key_path(&self) -> &Path {
+        &self.media_key_path
     }
 
     pub(crate) fn authorization_path(&self) -> &Path {

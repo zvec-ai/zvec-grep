@@ -5,6 +5,9 @@ mod native_pdf;
 #[cfg(test)]
 mod pdf_tests;
 mod structure;
+mod word;
+#[cfg(test)]
+mod word_tests;
 
 use std::{
     path::{Path, PathBuf},
@@ -27,8 +30,8 @@ use crate::{
 };
 
 #[cfg(test)]
-use self::native_pdf::PdfSources;
-pub(crate) use self::native_pdf::register_pdf_source;
+use self::native_pdf::DocumentSources;
+pub(crate) use self::native_pdf::register_document_source;
 use self::structure::{
     EnrichedPatternMatch, StructureEnrichmentResult, enrich_pattern_matches_with_structure,
     pattern_matches_without_structure,
@@ -85,6 +88,7 @@ impl DirectSearchService {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn context_with_selected_files(
         &self,
         options: ContextOptions,
@@ -425,6 +429,10 @@ fn context_item(enriched: EnrichedPatternMatch, use_entity_ranges: bool) -> Cont
         outline: None,
         content_windows: Vec::new(),
         pdf_boxes: Vec::new(),
+        source_page_spans: Vec::new(),
+        media: Vec::new(),
+        retrieval_evidence: Vec::new(),
+        embedding_truncated: false,
         content_role: Some(ContextContentRole::Source),
         status: ContextItemStatus::Fresh,
         score: None,

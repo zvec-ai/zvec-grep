@@ -100,12 +100,21 @@ fn mcp_workspaces_are_ephemeral_and_ignore_legacy_registries() -> Result<(), Box
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        // Local indexes survive retirement and reactivate only their requested root.
+        // S01 / T25: Pure FTS runs strictly offline without reactivating a retired watcher.
         call_tool(
             &mut bridge,
             "zvec_grep_search",
             &json!({
                 "root": roots[0], "fts": ["absent"]
+            }),
+        )?;
+        assert_eq!(runtime_count(&mut bridge)?, 0);
+        // Local indexes survive retirement and a hybrid search reactivates only its requested root.
+        call_tool(
+            &mut bridge,
+            "zvec_grep_search",
+            &json!({
+                "root": roots[0], "query": "absent"
             }),
         )?;
         assert_eq!(runtime_count(&mut bridge)?, 1);

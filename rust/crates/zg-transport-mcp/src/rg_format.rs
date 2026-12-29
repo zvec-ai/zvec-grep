@@ -75,6 +75,7 @@ pub(crate) fn format(reply: &ContextResult) -> String {
     lines.join("\n")
 }
 
+#[allow(clippy::too_many_lines)]
 fn source(items: &[&ContextItem]) -> Vec<String> {
     let mut numbered: BTreeMap<usize, (bool, String)> = BTreeMap::new();
     let mut unnumbered = Vec::new();
@@ -92,9 +93,92 @@ fn source(items: &[&ContextItem]) -> Vec<String> {
             if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
                 unnumbered.push("status: possibly_stale".to_owned());
             }
-            for (index, (_, text)) in item.visible_content().enumerate() {
+            let show_window_pages = item.content_windows.len() > 1;
+            for (index, (window_range, _, text)) in item.visible_content_windows().enumerate() {
                 if index > 0 {
                     unnumbered.push("  …".to_owned());
+                }
+                if show_window_pages
+                    && let ContentRange::Word {
+                        verified_pages,
+                        coarse_evidence_pages,
+                        completeness,
+                        unavailable_reasons,
+                        ..
+                    } = window_range
+                {
+                    unnumbered.push(format!(
+                        "  [pages: {}]",
+                        zg_app::format_word_pages(
+                            verified_pages,
+                            coarse_evidence_pages,
+                            *completeness,
+                            unavailable_reasons
+                        )
+                    ));
+                }
+                unnumbered.extend(text.trim_end().lines().map(|line| format!("  {line}")));
+            }
+            continue;
+        }
+        if matches!(item.range, ContentRange::Word { .. }) {
+            let active_range = item.excerpt_range.as_ref().unwrap_or(&item.range);
+            unnumbered.push(zg_app::format_word_header_bracket(item, active_range));
+            if let Some(ContentRange::Word {
+                verified_pages: matched_pages,
+                coarse_evidence_pages: evidence_pages,
+                ..
+            }) = &item.excerpt_range
+            {
+                if !matched_pages.is_empty() {
+                    unnumbered.push(format!(
+                        "matched_pages: {}",
+                        matched_pages
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                }
+                if !evidence_pages.is_empty() {
+                    unnumbered.push(format!(
+                        "evidence_pages: {}",
+                        evidence_pages
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                }
+            }
+            unnumbered.push("kind: text/word".to_owned());
+            if item.status == zg_engine::api::context::result::ContextItemStatus::PossiblyStale {
+                unnumbered.push("status: possibly_stale".to_owned());
+            }
+            let show_window_pages = item.content_windows.len() > 1;
+            for (index, (window_range, _, text)) in item.visible_content_windows().enumerate() {
+                if index > 0 {
+                    unnumbered.push("  …".to_owned());
+                }
+                if show_window_pages
+                    && let ContentRange::Word {
+                        verified_pages,
+                        coarse_evidence_pages,
+                        completeness,
+                        unavailable_reasons,
+                        ..
+                    } = window_range
+                    && (!verified_pages.is_empty() || !coarse_evidence_pages.is_empty())
+                {
+                    unnumbered.push(format!(
+                        "  [pages: {}]",
+                        zg_app::format_word_pages(
+                            verified_pages,
+                            coarse_evidence_pages,
+                            *completeness,
+                            unavailable_reasons
+                        )
+                    ));
                 }
                 unnumbered.extend(text.trim_end().lines().map(|line| format!("  {line}")));
             }
@@ -194,7 +278,10 @@ mod tests {
             .cloned();
             let reply = client.call_tool(request).await.expect("rg tool result");
             assert!(!reply.is_error.unwrap_or(false));
-            assert!(reply.structured_content.is_none());
+            let structured = reply
+                .structured_content
+                .expect("rg returns unified location structured_content");
+            assert!(structured["items"].is_array());
             assert_eq!(reply.content.len(), 1);
             let rmcp::model::ContentBlock::Text(content) = &reply.content[0] else {
                 panic!("rg returns text")
@@ -412,5 +499,66 @@ mod tests {
         assert!(text.contains("More matches were omitted"));
         result.coverage = ContextCoverage::RgExhaustive;
         assert!(!format(&result).contains("More matches were omitted"));
+    }
+
+    #[test]
+    fn t06_word_rg_shows_section_pages_and_omits_gap_content() {
+        use zg_engine::api::context::result::{
+            EntityMetadata, WordMetadata, WordPageCompleteness, WordUnitKind,
+        };
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../compat/mcp/rg-presentation.json"))
+                .expect("fixtures");
+        let mut result: ContextResult =
+            serde_json::from_value(fixture["cases"][0]["result"].clone()).expect("result");
+        result.items.truncate(1);
+        result.coverage = ContextCoverage::RgExhaustive;
+        let item = &mut result.items[0];
+        item.relative_path = "deploy.docx".into();
+        item.content = "first hit p2\nGAP_TEXT_DO_NOT_EMIT\nsecond hit p9\n".into();
+        let word_range = |pages, start, end| ContentRange::Word {
+            verified_pages: pages,
+            coarse_evidence_pages: Vec::new(),
+            completeness: WordPageCompleteness::Complete,
+            unavailable_reasons: Vec::new(),
+            start_byte_offset: start,
+            end_byte_offset: end,
+        };
+        item.metadata = Some(EntityMetadata::Word(WordMetadata {
+            unit_kind: WordUnitKind::Section,
+            heading: Some("Rollback".into()),
+            level: Some(2),
+            scope: Some("Deploy".into()),
+            ..WordMetadata::default()
+        }));
+        item.range = word_range(vec![2, 9], 0, item.content.len());
+        item.excerpt_range = Some(word_range(vec![2, 9], 0, item.content.len()));
+        item.content_range = word_range(vec![2, 9], 0, item.content.len());
+        item.content_windows = vec![
+            word_range(vec![2], 0, 13),
+            word_range(vec![9], 34, item.content.len()),
+        ];
+        item.status = zg_engine::api::context::result::ContextItemStatus::Fresh;
+        let rendered = format(&result);
+        assert!(rendered.contains("deploy.docx"), "{rendered}");
+        assert!(
+            rendered.contains("[Deploy > Rollback | body | p.2,9]"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("matched_pages: 2,9"), "{rendered}");
+        assert!(rendered.contains("kind: text/word"), "{rendered}");
+        assert!(
+            rendered.contains("[pages: 2]"),
+            "window 1 page label missing: {rendered}"
+        );
+        assert!(
+            rendered.contains("[pages: 9]"),
+            "window 2 page label missing: {rendered}"
+        );
+        assert!(rendered.contains("first hit p2"), "{rendered}");
+        assert!(rendered.contains("second hit p9"), "{rendered}");
+        assert!(rendered.contains("…"), "{rendered}");
+        assert!(!rendered.contains("GAP_TEXT_DO_NOT_EMIT"), "{rendered}");
     }
 }

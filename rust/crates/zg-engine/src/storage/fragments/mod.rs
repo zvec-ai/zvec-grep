@@ -108,7 +108,7 @@ impl Fragments {
                 EngineError::invalid_argument("search projection references a missing fragment")
             })?;
             let mut doc = fragment_doc(owner, fragment, file, directories, fields)?;
-            let kind = CollectionKind::from(owner.content().kind());
+            let kind = owner.content().collection();
             if kind == CollectionKind::Text {
                 native(
                     doc.add_string("text", &replace_nul_with_space(&entry.fts_text)),

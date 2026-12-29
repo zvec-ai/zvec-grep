@@ -25,6 +25,159 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Data categories covered by a remote workspace authorization grant (v2.2 §7.3 / T24).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizationDataScope {
+    TextCode,
+    DocumentMedia,
+}
+
+/// Required data scopes for indexing/refreshing workspace content with `model` when
+/// document media (embedded images / rendered formulas / standalone images) are present.
+#[must_use]
+pub fn required_data_scopes_for_model(model: &str) -> Vec<AuthorizationDataScope> {
+    if matches!(remote_model_is_text(model), Ok(false)) {
+        vec![
+            AuthorizationDataScope::TextCode,
+            AuthorizationDataScope::DocumentMedia,
+        ]
+    } else {
+        vec![AuthorizationDataScope::TextCode]
+    }
+}
+
+/// Result of bounded workspace-level media preflight inspection for remote authorization (S02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMediaPreflight {
+    /// Confirmed media-bearing file (standalone image, referenced DOCX drawing, or OMML math).
+    Present,
+    /// All inspected files within preflight budgets contain no media projections.
+    Absent,
+    /// At least one `.docx` or workspace scan cap reached preflight limits without finding
+    /// confirmed media; final media consent is enforced at runtime by [`RemoteMediaAuthGate`].
+    Uncertain,
+}
+
+/// Inspects `root` under bounded preflight budgets to classify whether the workspace contains
+/// confirmed media-bearing files (standalone images, or `.docx` files with referenced non-hidden
+/// drawings or OMML math elements — S02).
+///
+/// Pure-text `.docx` files (including prose mentioning `"GeoMath"` or unreferenced `word/media/`
+/// entries) return [`WorkspaceMediaPreflight::Absent`] so authorization preflight does not
+/// prematurely demand `document_media` consent. Oversized `.docx` files return
+/// [`WorkspaceMediaPreflight::Uncertain`], deferring final enforcement to the runtime hard gate.
+#[must_use]
+pub fn workspace_media_preflight(root: &Path) -> WorkspaceMediaPreflight {
+    const MAX_PREFLIGHT_ENTRIES: usize = 8_192;
+    let walker = ripgrep::ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .filter_entry(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| name != ".git" && name != ".zvec-grep")
+        })
+        .build();
+    let mut saw_uncertain = false;
+    for (seen, entry) in walker.enumerate() {
+        if seen >= MAX_PREFLIGHT_ENTRIES {
+            saw_uncertain = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if crate::domain::is_phase1_supported_docx_path(path) {
+            match zg_ooxml::preflight_docx_media(path) {
+                zg_ooxml::DocxMediaPreflight::Present => return WorkspaceMediaPreflight::Present,
+                zg_ooxml::DocxMediaPreflight::Uncertain => saw_uncertain = true,
+                zg_ooxml::DocxMediaPreflight::Absent => {}
+            }
+        } else if crate::domain::FileFormat::from_path(path)
+            .is_ok_and(|fmts| crate::domain::FileCategory::Image.matches_any(&fmts))
+        {
+            return WorkspaceMediaPreflight::Present;
+        }
+    }
+    if saw_uncertain {
+        WorkspaceMediaPreflight::Uncertain
+    } else {
+        WorkspaceMediaPreflight::Absent
+    }
+}
+
+/// Required data scopes for `root` with `model`: only demands `DocumentMedia` upfront when BOTH
+/// the model supports images AND workspace media preflight confirms media presence (S02).
+/// When preflight is [`WorkspaceMediaPreflight::Uncertain`], indexing starts under `TextCode`
+/// and enforces `DocumentMedia` via [`RemoteMediaAuthGate`] before any visual payload is uploaded.
+#[must_use]
+pub fn required_data_scopes_for_workspace(root: &Path, model: &str) -> Vec<AuthorizationDataScope> {
+    if matches!(remote_model_is_text(model), Ok(false))
+        && workspace_media_preflight(root) == WorkspaceMediaPreflight::Present
+    {
+        vec![
+            AuthorizationDataScope::TextCode,
+            AuthorizationDataScope::DocumentMedia,
+        ]
+    } else {
+        vec![AuthorizationDataScope::TextCode]
+    }
+}
+
+fn scopes_cover(granted: &[AuthorizationDataScope], required: &[AuthorizationDataScope]) -> bool {
+    required.iter().all(|req| granted.contains(req))
+}
+
+fn one_time_covers_scope(
+    scope: AuthorizationDataScope,
+    allow_remote_text: bool,
+    allow_remote_media: bool,
+) -> bool {
+    match scope {
+        // Strictly independent one-time scopes (v2.2 §7.3 / S02-R2 / T24):
+        // `--allow-remote` authorizes `text_code` only; `--allow-remote-media` authorizes `document_media` only.
+        AuthorizationDataScope::TextCode => allow_remote_text,
+        AuthorizationDataScope::DocumentMedia => allow_remote_media,
+    }
+}
+
+struct ScopeAuthCheck<'a> {
+    root: &'a Path,
+    model: &'a str,
+    endpoint: &'a str,
+    allow_remote_text: bool,
+    allow_remote_media: bool,
+    targets: &'a [IndexAuthorization],
+}
+
+fn all_scopes_authorized(
+    check: &ScopeAuthCheck<'_>,
+    grants: &[ScopedGrant],
+    required_scopes: &[AuthorizationDataScope],
+) -> bool {
+    required_scopes.iter().all(|&scope| {
+        one_time_covers_scope(scope, check.allow_remote_text, check.allow_remote_media)
+            || approved_destination_for_scopes(
+                check.root,
+                check.model,
+                check.endpoint,
+                check.targets,
+                &[scope],
+            )
+            || grants.iter().any(|g| {
+                g.model == check.model
+                    && g.endpoint == check.endpoint
+                    && g.data_scopes.contains(&scope)
+            })
+    })
+}
+
 /// Resolved workspace and destination disclosed before an index operation.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexAuthorization {
@@ -39,6 +192,7 @@ pub struct IndexAuthorization {
     pub model: String,
     pub endpoint: String,
     pub endpoint_host: String,
+    pub data_scopes: Vec<AuthorizationDataScope>,
 }
 
 /// Workspace consent matching the current environment, without terminal presentation details.
@@ -47,6 +201,16 @@ pub struct AuthorizationStatus {
     pub root: PathBuf,
     pub path: PathBuf,
     pub granted: bool,
+    pub grants: Vec<AuthorizationGrantStatus>,
+}
+
+/// A remote destination approved for a workspace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorizationGrantStatus {
+    pub model: String,
+    pub endpoint: String,
+    pub endpoint_host: String,
+    pub data_scopes: Vec<AuthorizationDataScope>,
 }
 
 /// Resolves required consent without loading models, writing state, or sending data.
@@ -82,7 +246,9 @@ pub fn index_authorizations(
         && text.model == image.model
         && text.endpoint == image.endpoint
     {
-        return Ok(vec![image.clone()]);
+        let mut target = image.clone();
+        target.data_scopes.clone_from(&text.data_scopes);
+        return Ok(vec![target]);
     }
     Ok(targets)
 }
@@ -98,6 +264,45 @@ fn pending_authorizations(
 ) -> Result<(Vec<IndexAuthorization>, PendingEmbeddings), EngineError> {
     let models = service::effective_models(existing, options)?;
     let mut targets = Vec::new();
+    let mut document_target = None;
+    if let Some(model) = &models.text
+        && models.image.as_ref() == Some(model)
+        && !model.starts_with("local/")
+        && !options.allow_remote_media
+    {
+        let endpoint = index_endpoint(options, existing, model)?;
+        let layout = crate::workspace::location::candidate(root, options.index_dir.as_deref())?;
+        let check = ScopeAuthCheck {
+            root,
+            model,
+            endpoint: &endpoint,
+            allow_remote_text: options.allow_remote,
+            allow_remote_media: options.allow_remote_media,
+            targets: &options.authorized_remote,
+        };
+        if !all_scopes_authorized(
+            &check,
+            &scoped_grants_at(root, &layout)?,
+            &[AuthorizationDataScope::DocumentMedia],
+        ) {
+            let url = reqwest::Url::parse(&endpoint)
+                .map_err(|_| EngineError::invalid_argument("Invalid embedding endpoint"))?;
+            document_target = Some(IndexAuthorization {
+                root: root.to_owned(),
+                workspace_roots: vec![root.to_owned()],
+                model: model.clone(),
+                endpoint_host: format_endpoint_host(&url),
+                endpoint,
+                images: false,
+                index_dir: options.index_dir.clone(),
+                data_scopes: vec![
+                    AuthorizationDataScope::TextCode,
+                    AuthorizationDataScope::DocumentMedia,
+                ],
+            });
+            wanted.insert(CollectionKind::Text);
+        }
+    }
     for (kind, model) in [
         (CollectionKind::Text, &models.text),
         (CollectionKind::Image, &models.image),
@@ -119,10 +324,20 @@ fn pending_authorizations(
         return Ok((Vec::new(), PendingEmbeddings::default()));
     }
     let pending = service::pending_embeddings(existing, options, &models, &wanted, waiting)?;
-    let targets = targets
+    let mut targets: Vec<_> = targets
         .into_iter()
         .filter_map(|(kind, target)| pending.kinds.contains(&kind).then_some(target))
         .collect();
+    if let Some(target) = document_target.filter(|_| pending.document_media) {
+        if let Some(existing) = targets
+            .iter_mut()
+            .find(|t| t.model == target.model && t.endpoint == target.endpoint)
+        {
+            existing.data_scopes = target.data_scopes;
+        } else {
+            targets.push(target);
+        }
+    }
     Ok((targets, pending))
 }
 
@@ -197,7 +412,18 @@ fn authorization_for_model(
         return Ok(None);
     }
     let root = fs::canonicalize(workspace_root).map_err(io)?;
-    if approved_destination(&root, &model, &endpoint, &options.authorized_remote, images)
+    if (!images
+        && scoped_grants_at(
+            &root,
+            &crate::workspace::location::candidate(&root, options.index_dir.as_deref())?,
+        )?
+        .iter()
+        .any(|g| {
+            g.model == model
+                && g.endpoint == endpoint
+                && g.data_scopes.contains(&AuthorizationDataScope::TextCode)
+        }))
+        || approved_destination(&root, &model, &endpoint, &options.authorized_remote, images)
         || workspace_authorized(
             &root,
             &crate::workspace::location::candidate(&root, options.index_dir.as_deref())?,
@@ -211,6 +437,7 @@ fn authorization_for_model(
     let workspace_roots = vec![root.clone()];
     Ok(Some(IndexAuthorization {
         images,
+        data_scopes: vec![AuthorizationDataScope::TextCode],
         index_dir: options.index_dir.clone(),
         root,
         workspace_roots,
@@ -252,6 +479,23 @@ pub fn query_authorization(
     Ok(query_authorizations(options)?.into_iter().next())
 }
 
+/// Resolve the effective refresh policy for a search request across direct, daemon, and MCP paths,
+/// enforcing pure-FTS offline semantics (v2.2 §7.3(2), T25).
+///
+/// # Errors
+/// Returns an error if the request is malformed or explicitly requests refresh on a remote
+/// workspace during a pure-FTS query.
+pub fn resolve_search_refresh_policy(
+    options: &crate::api::context::ContextOptions,
+    default_auto_policy: crate::api::context::options::RefreshPolicy,
+) -> Result<crate::api::context::options::RefreshPolicy, EngineError> {
+    if options.rg {
+        return Ok(crate::api::context::options::RefreshPolicy::Off);
+    }
+    let request = crate::pipelines::indexed_search::context::QueryInput::inspect(options)?;
+    options.effective_refresh_policy(request.uses_vectors(), default_auto_policy)
+}
+
 /// Resolve consent against the index a waiting query will use. The scan can
 /// read changed files, so keep it off the async executor.
 ///
@@ -261,6 +505,10 @@ pub async fn preflight_query(
     mut options: crate::api::context::ContextOptions,
 ) -> Result<Vec<QueryAuthorization>, EngineError> {
     if options.rg {
+        return Ok(Vec::new());
+    }
+    if options.is_pure_fts() {
+        resolve_search_refresh_policy(&options, crate::api::context::options::RefreshPolicy::Wait)?;
         return Ok(Vec::new());
     }
     if options.waits_for_refresh() {
@@ -308,9 +556,11 @@ pub fn query_authorizations(
         return Ok(Vec::new());
     }
     let input = QueryInput::inspect(options)?;
-    let refresh = options
-        .refresh
-        .map_or(options.auto_update, |policy| policy != RefreshPolicy::Off);
+    let refresh = options.effective_refresh_policy(input.uses_vectors(), RefreshPolicy::Wait)?
+        != RefreshPolicy::Off;
+    if !input.uses_vectors() && !refresh {
+        return Ok(Vec::new());
+    }
     let root = resolve_directory(options.root.as_deref())?;
     let Some((root, layout)) = find_nearest_workspace(&root)? else {
         return Ok(Vec::new());
@@ -322,10 +572,7 @@ pub fn query_authorizations(
         return Ok(Vec::new());
     };
     let targets = query_targets(index, options, input)?;
-    if options.allow_remote {
-        return Ok(Vec::new());
-    }
-    let mut authorizations = if input.uses_vectors() {
+    let mut authorizations = if !options.allow_remote && input.uses_vectors() {
         query_input_authorizations(options, &root, &manifest, &targets)?
     } else {
         Vec::new()
@@ -334,6 +581,8 @@ pub fn query_authorizations(
         let request = IndexOptions {
             root: Some(root.clone()),
             configured_endpoints_only: options.configured_endpoints_only,
+            allow_remote: options.allow_remote,
+            allow_remote_media: options.allow_remote_media,
             authorized_remote: options.refresh_authorizations().to_vec(),
             signal: options.signal.clone(),
             ..IndexOptions::default()
@@ -435,6 +684,12 @@ fn merge_refresh_target(authorizations: &mut Vec<QueryAuthorization>, target: In
         previous.workspace_content = true;
         previous.workspace_images |= workspace_images;
         previous.target.images |= workspace_images;
+        if target
+            .data_scopes
+            .contains(&AuthorizationDataScope::DocumentMedia)
+        {
+            previous.target.data_scopes = target.data_scopes;
+        }
     } else {
         authorizations.push(QueryAuthorization {
             target,
@@ -458,7 +713,30 @@ pub fn grant_index(target: &IndexAuthorization) -> Result<(), EngineError> {
         &root,
         target.index_dir.as_deref(),
     )?;
-    persist_grant_at(&root, &layout, target.index_dir.as_deref(), was_registered)
+    let scoped = if target
+        .data_scopes
+        .contains(&AuthorizationDataScope::DocumentMedia)
+    {
+        Some(ScopedGrant {
+            version: 1,
+            root: root.clone(),
+            username: authorization_username()?,
+            capability: "embedding".into(),
+            scope: "workspace".into(),
+            model: target.model.clone(),
+            endpoint: target.endpoint.clone(),
+            data_scopes: target.data_scopes.clone(),
+        })
+    } else {
+        None
+    };
+    persist_grant_at(
+        &root,
+        &layout,
+        target.index_dir.as_deref(),
+        was_registered,
+        GrantMode::Workspace(scoped),
+    )
 }
 
 const GRANT_VERSION: u32 = 2;
@@ -472,6 +750,8 @@ struct Grant {
     username: String,
     capability: String,
     scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    destinations: Vec<ScopedGrant>,
 }
 
 fn authorization_username() -> Result<String, EngineError> {
@@ -642,14 +922,147 @@ pub(crate) fn canonical_remote_endpoint(
     Ok(url.to_string())
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct ScopedGrant {
+    version: u32,
+    root: PathBuf,
+    username: String,
+    capability: String,
+    scope: String,
+    model: String,
+    endpoint: String,
+    data_scopes: Vec<AuthorizationDataScope>,
+}
+
+fn read_grants(root: &Path) -> Result<Vec<ScopedGrant>, EngineError> {
+    let layout = crate::workspace::location::candidate(root, None)?;
+    scoped_grants_at(root, &layout)
+}
+
+fn scoped_grants_at(
+    root: &Path,
+    layout: &WorkspaceLayout,
+) -> Result<Vec<ScopedGrant>, EngineError> {
+    let Some(username) = current_username() else {
+        return Ok(Vec::new());
+    };
+    let grants = match read_grant(layout.authorization_path())? {
+        // Old destination records without an explicit scope establish storage
+        // ownership only. Rebuilding an old index must prompt for fresh consent.
+        Some(GrantFile::Destinations(records)) => records
+            .into_iter()
+            .filter(|record| record.get("data_scopes").is_some())
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(json)?,
+        Some(GrantFile::Workspace(grant)) if grant.root == root && grant.username == username => {
+            grant.destinations
+        }
+        _ => Vec::new(),
+    };
+    Ok(grants
+        .into_iter()
+        .filter(|g| {
+            g.root == root
+                && g.username == username
+                && g.version == 1
+                && g.capability == "embedding"
+                && g.scope == "workspace"
+        })
+        .collect())
+}
+
+/// Persists explicit workspace consent covering the specified `data_scopes`.
+///
+/// # Errors
+/// Returns an error for invalid models, roots, an unknown username, or inaccessible consent.
+pub fn grant_with_scopes(
+    root: &Path,
+    model: Option<&str>,
+    endpoint: Option<&str>,
+    data_scopes: &[AuthorizationDataScope],
+) -> Result<String, EngineError> {
+    let (root, layout, registered) = workspace_target(root, false)?;
+    let manifest = inspect_workspace_manifest(&root, &layout)?.into_workspace(true)?;
+    let config = crate::config::read()?;
+    let model = model
+        .map(str::to_owned)
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|m| m.index().descriptor())
+                .map(crate::domain::IndexDescriptor::default_embedding_model)
+                .map(|e| e.model().reference())
+        })
+        .or_else(|| {
+            env::var("ZVEC_GREP_EMBEDDING")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| crate::config::string(&config, &["defaults", "embedding"]))
+        .ok_or_else(|| {
+            EngineError::invalid_argument(
+                "Choose a remote model with --embedding or ZVEC_GREP_EMBEDDING",
+            )
+        })?;
+    let endpoint = remote_endpoint(
+        &model,
+        endpoint.or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|m| m.index().descriptor())
+                .and_then(|index| index.embedding_config(&model))
+                .and_then(|runtime| runtime.endpoint.as_deref())
+        }),
+    )?;
+    let mut scopes = if data_scopes.is_empty() {
+        vec![AuthorizationDataScope::TextCode]
+    } else {
+        data_scopes.to_vec()
+    };
+    if !scopes.contains(&AuthorizationDataScope::TextCode) {
+        scopes.insert(0, AuthorizationDataScope::TextCode);
+    }
+    let grant = ScopedGrant {
+        version: 1,
+        root: root.clone(),
+        username: authorization_username()?,
+        capability: "embedding".into(),
+        scope: "workspace".into(),
+        model,
+        endpoint,
+        data_scopes: scopes,
+    };
+    persist_grant_at(
+        &root,
+        &layout,
+        None,
+        registered,
+        GrantMode::Destination(grant),
+    )?;
+    status(&root)
+}
+
 /// Approves any remote embedding model and endpoint for the current user and workspace.
 ///
 /// # Errors
 /// Returns an error for invalid roots, an unknown username, or inaccessible consent.
 pub fn grant(root: &Path) -> Result<String, EngineError> {
     let (root, layout, was_registered) = workspace_target(root, false)?;
-    persist_grant_at(&root, &layout, None, was_registered)?;
+    persist_grant_at(
+        &root,
+        &layout,
+        None,
+        was_registered,
+        GrantMode::Workspace(None),
+    )?;
     status(&root)
+}
+
+enum GrantMode {
+    /// Workspace-wide text and image consent, with optional destination-bound document media.
+    Workspace(Option<ScopedGrant>),
+    Destination(ScopedGrant),
 }
 
 fn persist_grant_at(
@@ -657,8 +1070,10 @@ fn persist_grant_at(
     layout: &WorkspaceLayout,
     explicit_index_dir: Option<&Path>,
     was_registered: bool,
+    mode: GrantMode,
 ) -> Result<(), EngineError> {
-    let grant = Grant {
+    let mut grant = Grant {
+        destinations: Vec::new(),
         version: GRANT_VERSION,
         root: root.to_owned(),
         username: authorization_username()?,
@@ -725,6 +1140,18 @@ fn persist_grant_at(
             "Index directory belongs to another workspace",
         ));
     }
+    let mut records = scoped_grants_at(root, layout)?;
+    let workspace = matches!(mode, GrantMode::Workspace(_));
+    if let GrantMode::Destination(scoped) | GrantMode::Workspace(Some(scoped)) = mode {
+        records.retain(|g| g.model != scoped.model || g.endpoint != scoped.endpoint);
+        records.push(scoped);
+        if !workspace && !workspace_authorized(root, layout)? {
+            let bytes = serde_json::to_vec_pretty(&records).map_err(json)?;
+            atomic_write(layout.authorization_path(), &bytes)?;
+            return sync_directory(layout.storage_dir());
+        }
+    }
+    grant.destinations = records;
     let bytes = serde_json::to_vec_pretty(&grant).map_err(json)?;
     atomic_write(layout.authorization_path(), &bytes)?;
     sync_directory(layout.storage_dir())
@@ -818,7 +1245,21 @@ fn workspace_authorized(root: &Path, layout: &WorkspaceLayout) -> Result<bool, E
 /// Returns an error if existing consent cannot be read or validated.
 pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> {
     let (root, layout, _) = workspace_target(root, true)?;
+    let grants = scoped_grants_at(&root, &layout)?
+        .into_iter()
+        .map(|grant| {
+            let endpoint_host = reqwest::Url::parse(&grant.endpoint)
+                .map_or_else(|_| grant.endpoint.clone(), |url| format_endpoint_host(&url));
+            AuthorizationGrantStatus {
+                model: grant.model,
+                endpoint: grant.endpoint,
+                endpoint_host,
+                data_scopes: grant.data_scopes,
+            }
+        })
+        .collect();
     Ok(AuthorizationStatus {
+        grants,
         granted: workspace_authorized(&root, &layout)?,
         path: layout.authorization_path().to_path_buf(),
         root,
@@ -831,6 +1272,32 @@ pub fn status_snapshot(root: &Path) -> Result<AuthorizationStatus, EngineError> 
 /// Returns an error if existing consent cannot be read or validated.
 pub fn status(root: &Path) -> Result<String, EngineError> {
     let status = status_snapshot(root)?;
+    if !status.granted && !status.grants.is_empty() {
+        let destinations = status
+            .grants
+            .iter()
+            .map(|grant| {
+                let scopes = grant
+                    .data_scopes
+                    .iter()
+                    .map(|s| match s {
+                        AuthorizationDataScope::TextCode => "text_code",
+                        AuthorizationDataScope::DocumentMedia => "document_media",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Model: {}\nEndpoint: {}\nData Scopes: {scopes}",
+                    grant.model, grant.endpoint
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok(format!(
+            "Remote Embedding: authorized\nRoot: {}\n{destinations}",
+            status.root.display()
+        ));
+    }
     if !status.granted {
         return Ok(format!(
             "Remote Embedding: not authorized\nRoot: {}",
@@ -964,6 +1431,115 @@ fn revoke_all_at(
     Ok(count)
 }
 
+fn approved_destination_for_scopes(
+    root: &Path,
+    model: &str,
+    endpoint: &str,
+    targets: &[IndexAuthorization],
+    required_scopes: &[AuthorizationDataScope],
+) -> bool {
+    targets.iter().any(|target| {
+        target.root == root
+            && target.model == model
+            && target.endpoint == endpoint
+            && scopes_cover(&target.data_scopes, required_scopes)
+    })
+}
+
+/// Runtime hard gate checked immediately before any remote embedding batch uploads
+/// `Content::Image` or `Content::MediaRef` payloads (v2.2 §7.3 / S02 / T24).
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteMediaAuthGate {
+    root: PathBuf,
+    model: String,
+    endpoint: String,
+    allow_remote_media: bool,
+    authorized_remote: Vec<IndexAuthorization>,
+}
+
+impl RemoteMediaAuthGate {
+    #[must_use]
+    pub(crate) fn new(
+        root: PathBuf,
+        model: String,
+        endpoint: String,
+        allow_remote_media: bool,
+        authorized_remote: Vec<IndexAuthorization>,
+    ) -> Self {
+        Self {
+            root,
+            model,
+            endpoint,
+            allow_remote_media,
+            authorized_remote,
+        }
+    }
+
+    /// Enforce `AuthorizationDataScope::DocumentMedia` before transmitting any image bytes.
+    /// Legacy `allow_remote` (text-only) is NEVER accepted here; `TextCode` is enforced independently.
+    pub(crate) fn require_document_media(&self) -> Result<(), EngineError> {
+        require_with_targets_and_scopes(
+            &self.root,
+            &self.model,
+            &self.endpoint,
+            false,
+            self.allow_remote_media,
+            &self.authorized_remote,
+            &[AuthorizationDataScope::DocumentMedia],
+        )
+    }
+}
+
+pub(crate) fn require_with_targets_and_scopes(
+    root: &Path,
+    model: &str,
+    endpoint: &str,
+    allow_remote_text: bool,
+    allow_remote_media: bool,
+    targets: &[IndexAuthorization],
+    required_scopes: &[AuthorizationDataScope],
+) -> Result<(), EngineError> {
+    let root = fs::canonicalize(root).map_err(io)?;
+    let grants = read_grants(&root)?;
+    let check = ScopeAuthCheck {
+        root: &root,
+        model,
+        endpoint,
+        allow_remote_text,
+        allow_remote_media,
+        targets,
+    };
+    if all_scopes_authorized(&check, &grants, required_scopes) {
+        return Ok(());
+    }
+    let missing_text = required_scopes.contains(&AuthorizationDataScope::TextCode)
+        && !all_scopes_authorized(&check, &grants, &[AuthorizationDataScope::TextCode]);
+    let missing_media = required_scopes.contains(&AuthorizationDataScope::DocumentMedia)
+        && !all_scopes_authorized(&check, &grants, &[AuthorizationDataScope::DocumentMedia]);
+    let media_hint = if missing_media {
+        " (including document_media data scope for embedded images and formulas)"
+    } else {
+        ""
+    };
+    let remediation = match (missing_text, missing_media) {
+        (true, true) => format!(
+            "Run zg --auth grant \"{}\" --capability embedding --scope workspace --allow-media --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote --allow-remote-media for this command only.",
+            root.display()
+        ),
+        (false, true) => format!(
+            "Run zg --auth grant \"{}\" --capability embedding --scope workspace --allow-media --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote-media for this command only.",
+            root.display()
+        ),
+        _ => format!(
+            "Run zg --auth grant \"{}\" --capability embedding --scope workspace --embedding {model} --endpoint \"{endpoint}\", or pass --allow-remote for this command only.",
+            root.display()
+        ),
+    };
+    Err(EngineError::permission_denied(format!(
+        "Remote embedding authorization{media_hint} required for {model} at {endpoint}. {remediation}",
+    )))
+}
+
 fn approved_destination(
     root: &Path,
     model: &str,
@@ -994,7 +1570,14 @@ pub(crate) fn require_with_targets(
     }
     // A first external build can use only its operation's approval until publication.
     let layout = crate::workspace::location::candidate(&root, index_dir)?;
-    if workspace_authorized(&root, &layout)? {
+    if workspace_authorized(&root, &layout)?
+        || (!images
+            && scoped_grants_at(&root, &layout)?.iter().any(|g| {
+                g.model == model
+                    && g.endpoint == endpoint
+                    && g.data_scopes.contains(&AuthorizationDataScope::TextCode)
+            }))
+    {
         return Ok(());
     }
     if index_dir.is_some() && !crate::workspace::location::is_registered(&root)? {
@@ -1544,11 +2127,9 @@ mod tests {
         request.refresh = Some(RefreshPolicy::Off);
         assert!(query_authorization(&request).expect("FTS").is_none());
         request.refresh = Some(RefreshPolicy::Wait);
-        let plan = query_authorization(&request)
-            .expect("wait")
-            .expect("refresh consent");
-        assert!(!plan.query_text && plan.workspace_content);
-        assert_eq!(plan.target.endpoint_host, "query.test");
+        let error = query_authorization(&request).expect_err("pure FTS cannot refresh");
+        assert_eq!(error.code(), EngineError::INVALID_ARGUMENT);
+        request.refresh = Some(RefreshPolicy::Off);
         assert_eq!(
             fs::read(&manifest).expect("manifest unchanged by preflight"),
             before
@@ -2003,6 +2584,374 @@ mod tests {
         );
     }
 
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn t24_text_grants_require_separate_document_media_consent() {
+        let dir = tempfile::tempdir().expect("ws");
+        let root = fs::canonicalize(dir.path()).expect("canon");
+        let endpoint = "https://example.test/multimodal";
+        let model = "qwen/qwen3-vl-embedding";
+
+        // 1. Text-only workspace using multimodal model does NOT prematurely demand DocumentMedia (S02).
+        fs::write(root.join("readme.txt"), "plain text only").expect("txt");
+        assert_eq!(
+            required_data_scopes_for_workspace(&root, model),
+            vec![AuthorizationDataScope::TextCode]
+        );
+
+        // 2. Adding a `.docx` containing a referenced embedded image triggers DocumentMedia requirement in preflight.
+        {
+            use std::io::Write as _;
+            let mut buf = Vec::new();
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            z.start_file("word/_rels/document.xml.rels", opts)
+                .expect("doc rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig.png"/></Relationships>"#).expect("w");
+            z.start_file("word/document.xml", opts).expect("doc");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#).expect("w");
+            z.start_file("word/media/fig.png", opts).expect("media");
+            z.write_all(b"\x89PNG\r\n\x1a\n").expect("png");
+            z.finish().expect("finish");
+            fs::write(root.join("spec.docx"), &buf).expect("docx");
+        }
+        let required = required_data_scopes_for_workspace(&root, model);
+        assert!(required.contains(&AuthorizationDataScope::DocumentMedia));
+
+        // 3. Text consent via `--allow-remote` must not authorize document media (S02).
+        let err =
+            require_with_targets_and_scopes(&root, model, endpoint, true, false, &[], &required)
+                .expect_err("--allow-remote must NOT bypass document_media");
+        assert_eq!(err.code(), EngineError::PERMISSION_DENIED);
+        assert!(err.message().contains("document_media"));
+
+        // Preflight with `allow_remote: true` MUST STILL return a media authorization target!
+        let preflight = index_authorizations(&IndexOptions {
+            root: Some(root.clone()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: model.to_owned(),
+                revision: None,
+                cache_dir: None,
+                endpoint: Some(endpoint.to_owned()),
+                device: Device::Auto,
+            }),
+            allow_remote: true,
+            ..IndexOptions::default()
+        })
+        .expect("preflight");
+        assert_eq!(preflight.len(), 1);
+        assert!(
+            preflight[0]
+                .data_scopes
+                .contains(&AuthorizationDataScope::DocumentMedia)
+        );
+
+        // 4. A persisted text grant must not authorize document media (S02).
+        grant_with_scopes(
+            &root,
+            Some(model),
+            Some(endpoint),
+            &[AuthorizationDataScope::TextCode],
+        )
+        .expect("default grant");
+        assert!(
+            require_with_targets_and_scopes(&root, model, endpoint, false, false, &[], &required)
+                .is_err()
+        );
+
+        // 5. One-time target with only TextCode also MUST NOT authorize DocumentMedia (C4)!
+        let text_only_target = IndexAuthorization {
+            images: false,
+            index_dir: None,
+            root: root.clone(),
+            workspace_roots: vec![root.clone()],
+            model: model.to_owned(),
+            endpoint: endpoint.to_owned(),
+            endpoint_host: "example.test".to_owned(),
+            data_scopes: vec![AuthorizationDataScope::TextCode],
+        };
+        assert!(
+            require_with_targets_and_scopes(
+                &root,
+                model,
+                endpoint,
+                false,
+                false,
+                &[text_only_target],
+                &required
+            )
+            .is_err()
+        );
+
+        // 6. Explicit one-time `allow_remote_media` or scoped `media_target` passes, and `grant_with_scopes` persists!
+        require_with_targets_and_scopes(&root, model, endpoint, false, true, &[], &required)
+            .expect("explicit allow_remote_media passes");
+        let media_target = IndexAuthorization {
+            images: false,
+            index_dir: None,
+            root: root.clone(),
+            workspace_roots: vec![root.clone()],
+            model: model.to_owned(),
+            endpoint: endpoint.to_owned(),
+            endpoint_host: "example.test".to_owned(),
+            data_scopes: required.clone(),
+        };
+        require_with_targets_and_scopes(
+            &root,
+            model,
+            endpoint,
+            false,
+            false,
+            std::slice::from_ref(&media_target),
+            &required,
+        )
+        .expect("one-time media target passes");
+        grant_with_scopes(&root, Some(model), Some(endpoint), &required)
+            .expect("persist explicit media grant");
+        require_with_targets_and_scopes(&root, model, endpoint, false, false, &[], &required)
+            .expect("persistent media grant passes");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn s02_r2_one_time_text_and_media_scopes_are_strictly_independent_and_pure_text_docx_preflight()
+    {
+        use std::io::Write as _;
+
+        let Some(root) = isolated_authorization_root(
+            "authorization::tests::s02_r2_one_time_text_and_media_scopes_are_strictly_independent_and_pure_text_docx_preflight",
+        ) else {
+            return;
+        };
+        let model = "qwen/qwen3-vl-embedding";
+        let endpoint = "https://example.test/multimodal";
+
+        // 1. Empty grant store: test ALL FOUR `(allow_remote_text, allow_remote_media)` combinations!
+        //    `--allow-remote-media` alone MUST NOT authorize `TextCode` (S02-R2).
+        for (allow_text, allow_media) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let text_res = require_with_targets_and_scopes(
+                &root,
+                model,
+                endpoint,
+                allow_text,
+                allow_media,
+                &[],
+                &[AuthorizationDataScope::TextCode],
+            );
+            assert_eq!(
+                text_res.is_ok(),
+                allow_text,
+                "TextCode with allow_text={allow_text}, allow_media={allow_media}"
+            );
+            let media_res = require_with_targets_and_scopes(
+                &root,
+                model,
+                endpoint,
+                allow_text,
+                allow_media,
+                &[],
+                &[AuthorizationDataScope::DocumentMedia],
+            );
+            assert_eq!(
+                media_res.is_ok(),
+                allow_media,
+                "DocumentMedia with allow_text={allow_text}, allow_media={allow_media}"
+            );
+            let both_res = require_with_targets_and_scopes(
+                &root,
+                model,
+                endpoint,
+                allow_text,
+                allow_media,
+                &[],
+                &[
+                    AuthorizationDataScope::TextCode,
+                    AuthorizationDataScope::DocumentMedia,
+                ],
+            );
+            assert_eq!(
+                both_res.is_ok(),
+                allow_text && allow_media,
+                "Both scopes with allow_text={allow_text}, allow_media={allow_media}"
+            );
+        }
+
+        // 2. Pure-text `.docx` workspace (including prose containing "GeoMath" and an unreferenced
+        //    `word/media/unused.png`): preflight demands ONLY `TextCode`, never prematurely `DocumentMedia`!
+        let make_docx = |with_referenced_media: bool, with_unreferenced_media: bool| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("[Content_Types].xml", opts).expect("ct");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).expect("w");
+            z.start_file("_rels/.rels", opts).expect("rels");
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).expect("w");
+            if with_referenced_media {
+                z.start_file("word/_rels/document.xml.rels", opts)
+                    .expect("doc rels");
+                z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.png"/></Relationships>"#).expect("w");
+            }
+            z.start_file("word/document.xml", opts).expect("doc");
+            if with_referenced_media {
+                z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig1"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#).expect("w");
+                z.start_file("word/media/fig1.png", opts).expect("media");
+                z.write_all(b"\x89PNG\r\n\x1a\n").expect("w");
+            } else {
+                z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Pure text GeoMath mention only</w:t></w:r></w:p></w:body></w:document>"#).expect("w");
+            }
+            if with_unreferenced_media {
+                z.start_file("word/media/unused.png", opts).expect("unused");
+                z.write_all(b"\x89PNG\r\n\x1a\n").expect("w");
+            }
+            z.finish().expect("finish");
+            buf
+        };
+        fs::write(root.join("text_only.docx"), make_docx(false, true)).expect("write text docx");
+        assert_eq!(
+            workspace_media_preflight(&root),
+            WorkspaceMediaPreflight::Absent,
+            "S02-R3: GeoMath prose + unreferenced word/media/unused.png must be Absent"
+        );
+        assert_eq!(
+            required_data_scopes_for_workspace(&root, model),
+            vec![AuthorizationDataScope::TextCode],
+            "pure-text .docx must NOT trigger premature DocumentMedia preflight"
+        );
+        // With `--allow-remote-media` ONLY (no `--allow-remote`), preflight STILL requires TextCode!
+        let preflight_media_only = index_authorizations(&IndexOptions {
+            root: Some(root.clone()),
+            embedding: Some(EmbeddingModelSpec {
+                reference: model.to_owned(),
+                revision: None,
+                cache_dir: None,
+                endpoint: Some(endpoint.to_owned()),
+                device: Device::Auto,
+            }),
+            allow_remote: false,
+            allow_remote_media: true,
+            ..IndexOptions::default()
+        })
+        .expect("preflight");
+        assert_eq!(
+            preflight_media_only.len(),
+            1,
+            "allow_remote_media alone must NOT satisfy TextCode preflight"
+        );
+        assert_eq!(
+            preflight_media_only[0].data_scopes,
+            vec![AuthorizationDataScope::TextCode]
+        );
+
+        // 3. Adding a referenced embedded-image `.docx` now demands `[TextCode, DocumentMedia]`.
+        fs::write(root.join("with_fig.docx"), make_docx(true, false)).expect("write media docx");
+        assert_eq!(
+            workspace_media_preflight(&root),
+            WorkspaceMediaPreflight::Present
+        );
+        assert_eq!(
+            required_data_scopes_for_workspace(&root, model),
+            vec![
+                AuthorizationDataScope::TextCode,
+                AuthorizationDataScope::DocumentMedia,
+            ]
+        );
+    }
+
+    #[test]
+    fn t25_pure_fts_offline_defaults_to_refresh_off_and_rejects_explicit_refresh() {
+        use crate::api::context::{
+            ContextOptions,
+            options::{ContextRoute, ContextRouteMode, RefreshPolicy},
+        };
+
+        // Pure FTS with default omitted `auto_update: true` -> forced RefreshPolicy::Off!
+        let pure_fts = ContextOptions {
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Fts,
+                query: "rollback".to_owned(),
+            }],
+            ..ContextOptions::default()
+        };
+        assert_eq!(
+            pure_fts
+                .effective_refresh_policy(false, RefreshPolicy::Wait)
+                .expect("offline wait default"),
+            RefreshPolicy::Off
+        );
+        assert_eq!(
+            pure_fts
+                .effective_refresh_policy(false, RefreshPolicy::Background)
+                .expect("offline bg default"),
+            RefreshPolicy::Off
+        );
+
+        // Pure FTS with explicit `refresh: Wait | Background` -> INVALID_ARGUMENT EVEN WITH `allow_remote: true` (S01)!
+        for refresh in [RefreshPolicy::Wait, RefreshPolicy::Background] {
+            for allow_remote in [false, true] {
+                let conflict = ContextOptions {
+                    routes: vec![ContextRoute {
+                        mode: ContextRouteMode::Fts,
+                        query: "rollback".to_owned(),
+                    }],
+                    refresh: Some(refresh),
+                    allow_remote,
+                    ..ContextOptions::default()
+                };
+                assert_eq!(
+                    conflict
+                        .effective_refresh_policy(false, RefreshPolicy::Wait)
+                        .expect_err("conflict")
+                        .code(),
+                    EngineError::INVALID_ARGUMENT
+                );
+                assert_eq!(
+                    conflict
+                        .effective_refresh_policy(false, RefreshPolicy::Background)
+                        .expect_err("conflict bg")
+                        .code(),
+                    EngineError::INVALID_ARGUMENT
+                );
+            }
+        }
+
+        // Pure FTS with explicit `auto_update_explicit: true, auto_update: true` -> INVALID_ARGUMENT!
+        let conflict_auto = ContextOptions {
+            routes: vec![ContextRoute {
+                mode: ContextRouteMode::Fts,
+                query: "rollback".to_owned(),
+            }],
+            auto_update: true,
+            auto_update_explicit: true,
+            allow_remote: true,
+            ..ContextOptions::default()
+        };
+        assert_eq!(
+            conflict_auto
+                .effective_refresh_policy(false, RefreshPolicy::Background)
+                .expect_err("conflict")
+                .code(),
+            EngineError::INVALID_ARGUMENT
+        );
+
+        // Vector query with default `auto_update: true` -> RefreshPolicy::Wait as before!
+        let hybrid = ContextOptions {
+            query: Some("rollback".to_owned()),
+            ..ContextOptions::default()
+        };
+        assert_eq!(
+            hybrid
+                .effective_refresh_policy(true, RefreshPolicy::Wait)
+                .expect("hybrid"),
+            RefreshPolicy::Wait
+        );
+    }
+
     #[tokio::test]
     async fn external_auth_mutations_recheck_registration_after_locking() {
         let Some(root) = isolated_authorization_root(
@@ -2036,16 +2985,28 @@ mod tests {
             .expect("drop first");
 
         // P1: A stale explicit grant resolved while registered must not write back after drop.
-        let err = persist_grant_at(&first, &layout, Some(storage.as_path()), true)
-            .expect_err("stale explicit grant after drop must fail");
+        let err = persist_grant_at(
+            &first,
+            &layout,
+            Some(storage.as_path()),
+            true,
+            GrantMode::Workspace(None),
+        )
+        .expect_err("stale explicit grant after drop must fail");
         assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
         assert!(!storage.join("authorization.json").exists());
 
         // P2-2: A stale registered grant must never recreate a removed external directory.
         let missing = first.parent().expect("parent").join("removed-storage");
         let missing_layout = WorkspaceLayout::at(missing.clone()).expect("missing layout");
-        let err = persist_grant_at(&first, &missing_layout, None, true)
-            .expect_err("missing external directory must fail");
+        let err = persist_grant_at(
+            &first,
+            &missing_layout,
+            None,
+            true,
+            GrantMode::Workspace(None),
+        )
+        .expect_err("missing external directory must fail");
         assert_eq!(err.code(), EngineError::RESOURCE_BUSY);
         assert!(!missing.exists(), "must not recreate missing external dir");
 

@@ -2,7 +2,7 @@
 use super::result::ContentRange;
 use crate::{
     EngineError, EngineResult,
-    domain::{Content, Entity, Range},
+    domain::{Content, Entity, PageLocateAggregate, Range, WordPageCompleteness},
 };
 
 impl ContentRange {
@@ -25,6 +25,20 @@ impl ContentRange {
                 })?;
                 Self::project_pdf(map, span)
             }
+            Range::Word(_) => {
+                let map = entity.word_source_map().ok_or_else(|| {
+                    EngineError::invalid_argument("Word text selection requires a source map")
+                })?;
+                let agg = map.locate_in_text(text, span.clone())?.into_aggregate();
+                Ok(Self::Word {
+                    verified_pages: agg.verified_pages,
+                    coarse_evidence_pages: agg.coarse_evidence_pages,
+                    completeness: agg.completeness,
+                    unavailable_reasons: agg.unavailable_reasons,
+                    start_byte_offset: map.document_start + span.start,
+                    end_byte_offset: map.document_start + span.end,
+                })
+            }
             Range::Full | Range::Text(_) => {
                 let lines = crate::utils::line_byte_offsets(text);
                 let local =
@@ -39,6 +53,37 @@ impl ContentRange {
                 "fragment content coordinates cannot be mapped to this entity source",
             )),
         }
+    }
+
+    /// Project a lexical/FTS match span while respecting semantic [`WordFieldOrigin`]
+    /// so non-verbatim fields (`FormulaLinear`, `AltText`) never fabricate verbatim matched pages.
+    pub(crate) fn project_match_text<I>(
+        entity: &Entity<I>,
+        span: std::ops::Range<usize>,
+    ) -> EngineResult<Self> {
+        if matches!(entity.source_range(), Range::Word(_)) {
+            let (Content::Text(text) | Content::Code(text)) = entity.content() else {
+                return Err(EngineError::invalid_argument(
+                    "source projection requires text",
+                ));
+            };
+            crate::utils::slice_text(text, span.start, span.end)?;
+            let map = entity.word_source_map().ok_or_else(|| {
+                EngineError::invalid_argument("Word text selection requires a source map")
+            })?;
+            let agg = map
+                .locate_for_match_in_text(text, span.clone())?
+                .into_aggregate();
+            return Ok(Self::Word {
+                verified_pages: agg.verified_pages,
+                coarse_evidence_pages: agg.coarse_evidence_pages,
+                completeness: agg.completeness,
+                unavailable_reasons: agg.unavailable_reasons,
+                start_byte_offset: map.document_start + span.start,
+                end_byte_offset: map.document_start + span.end,
+            });
+        }
+        Self::project_text(entity, span)
     }
 
     pub(crate) fn project_pdf(
@@ -61,14 +106,35 @@ impl ContentRange {
         let mut start = usize::MAX;
         let mut end = 0;
         let mut pages = std::collections::BTreeSet::new();
+        let mut word_agg: Option<PageLocateAggregate> = None;
         for span in spans {
             start = start.min(span.start);
             end = end.max(span.end);
-            if let Self::Pdf {
-                pages: selected, ..
-            } = project(span)?
-            {
-                pages.extend(selected);
+            match project(span)? {
+                Self::Pdf {
+                    pages: selected, ..
+                } => {
+                    pages.extend(selected);
+                }
+                Self::Word {
+                    verified_pages,
+                    coarse_evidence_pages,
+                    completeness,
+                    unavailable_reasons,
+                    ..
+                } => {
+                    let agg = PageLocateAggregate {
+                        verified_pages,
+                        coarse_evidence_pages,
+                        completeness,
+                        unavailable_reasons,
+                    };
+                    match word_agg.as_mut() {
+                        Some(existing) => existing.merge(&agg),
+                        None => word_agg = Some(agg),
+                    }
+                }
+                _ => {}
             }
         }
         let mut range = project(start..end)?;
@@ -77,6 +143,35 @@ impl ContentRange {
         } = &mut range
         {
             *selected = pages.into_iter().collect();
+        }
+        if let (
+            Self::Word {
+                verified_pages,
+                coarse_evidence_pages,
+                completeness,
+                unavailable_reasons,
+                ..
+            },
+            Some(agg),
+        ) = (&mut range, word_agg)
+        {
+            *verified_pages = agg.verified_pages;
+            *coarse_evidence_pages = agg.coarse_evidence_pages;
+            *completeness = agg.completeness;
+            *unavailable_reasons = agg.unavailable_reasons;
+        } else if let Self::Word {
+            verified_pages,
+            coarse_evidence_pages,
+            completeness,
+            unavailable_reasons,
+            ..
+        } = &mut range
+            && start >= end
+        {
+            verified_pages.clear();
+            coarse_evidence_pages.clear();
+            *completeness = WordPageCompleteness::Unavailable;
+            *unavailable_reasons = vec![crate::domain::WordPageUnavailableReason::NoTextEvidence];
         }
         Ok(range)
     }

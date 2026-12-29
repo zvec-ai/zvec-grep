@@ -6,7 +6,6 @@ use crate::{
 };
 
 pub(crate) mod embedding_policy;
-mod fts;
 mod graph_assembly;
 pub(crate) mod graph_resolver;
 mod input_budget;
@@ -20,6 +19,6 @@ pub(crate) mod storage;
 #[cfg(test)]
 mod resolution_tests;
 
-fn supports_text_indexing(formats: &[FileFormat]) -> bool {
-    !FileCategory::Image.matches_any(formats) && extraction::supports(formats)
+fn supports_text_indexing(path: &std::path::Path, formats: &[FileFormat]) -> bool {
+    !FileCategory::Image.matches_any(formats) && extraction::supports_path(path, formats)
 }

@@ -312,12 +312,21 @@ impl WorkspaceIndexService {
                     })
                 })?;
         }
+        let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
+        let word_image_model = descriptor.word_image_model();
+        let word_derivation_fp = extractor.word_capability_fingerprint(
+            word_image_model.is_some(),
+            word_image_model.and_then(crate::domain::EmbeddingModelInfo::max_image_bytes),
+        );
+        let descriptor = descriptor
+            .clone()
+            .with_word_derivation_fingerprint(Some(word_derivation_fp));
         let mut workspace = index_workspace_state(
             &requested_root,
             &layout,
             existing.as_ref(),
             &options,
-            descriptor,
+            &descriptor,
             scan,
             rebuilding,
         )?;
@@ -330,7 +339,6 @@ impl WorkspaceIndexService {
                 return Err(error);
             }
         }
-        let extractor = crate::extraction::ExtractionService::new(models.clone(), extraction_cache);
         let result = self
             .run_index(
                 &workspace,
@@ -459,6 +467,7 @@ impl WorkspaceIndexService {
                 }
             })
         });
+        let remote_media_auth = resolve_remote_media_auth_gate(workspace, options)?;
         // Keep the indexing future out of the stack frame of queries that refresh.
         let result = Box::pin(index_workspace_with_snapshot_and_files_digest(
             &IndexingContext {
@@ -473,6 +482,7 @@ impl WorkspaceIndexService {
                 changes: &options.changes,
             },
             snapshot,
+            remote_media_auth.as_ref(),
             models.deferred,
         ))
         .await;
@@ -952,7 +962,8 @@ fn index_workspace_state(
         descriptor.default_embedding_model().clone(),
         descriptor.graph(),
         descriptor.image_indexing(),
-    )?;
+    )?
+    .with_word_derivation_fingerprint(descriptor.word_derivation_fingerprint().map(str::to_owned));
     Workspace::new(
         source_root,
         layout.clone(),
@@ -1125,6 +1136,33 @@ fn index_descriptor(
         ));
     }
     Ok(descriptor)
+}
+
+fn resolve_remote_media_auth_gate(
+    workspace: &Workspace,
+    options: &IndexOptions,
+) -> Result<Option<crate::authorization::RemoteMediaAuthGate>, EngineError> {
+    let Some(descriptor) = workspace.index().descriptor() else {
+        return Ok(None);
+    };
+    let Some(model) = descriptor.word_image_model() else {
+        return Ok(None);
+    };
+    let reference = model.model().reference();
+    if reference.starts_with("local/") {
+        return Ok(None);
+    }
+    let endpoint = descriptor
+        .embedding_config(&reference)
+        .and_then(|config| config.endpoint.as_deref());
+    let endpoint = crate::authorization::remote_endpoint(&reference, endpoint)?;
+    Ok(Some(crate::authorization::RemoteMediaAuthGate::new(
+        workspace.source_root().to_path_buf(),
+        reference,
+        endpoint,
+        options.allow_remote_media,
+        options.authorized_remote.clone(),
+    )))
 }
 
 fn official_qwen(reference: &str, endpoint: Option<&str>) -> bool {

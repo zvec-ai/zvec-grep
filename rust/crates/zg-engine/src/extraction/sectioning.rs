@@ -1,4 +1,5 @@
-//! Section boundaries and ancestor titles for headings recognized by the Markdown extractor.
+//! Shared section boundaries and ancestor titles for structured document extractors
+//! (Markdown, PDF Markdown, and Word `.docx`).
 
 use std::ops::Range;
 
@@ -6,7 +7,7 @@ use crate::{EngineError, EngineResult};
 
 /// A recognized heading and the separator immediately before it.
 #[derive(Debug)]
-pub(super) struct Heading {
+pub(in crate::extraction) struct Heading {
     pub title: String,
     /// Positive relative depth; no format-specific upper bound is imposed.
     pub level: usize,
@@ -20,7 +21,7 @@ pub(super) struct Heading {
 /// A disjoint section, with ancestors ordered from outermost to innermost.
 /// Ancestor content is not duplicated into child sections or vice versa.
 #[derive(Debug)]
-pub(super) struct Section<'heading> {
+pub(in crate::extraction) struct Section<'heading> {
     pub range: Range<usize>,
     pub heading: Option<&'heading Heading>,
     pub ancestors: Vec<&'heading str>,
@@ -33,7 +34,7 @@ pub(super) struct Section<'heading> {
 /// Headings must have positive levels and strictly increasing UTF-8 offsets.
 /// Separators may contain only whitespace and must not consume a preceding
 /// heading's entire section. Invalid input returns an error before any slicing.
-pub(super) fn split_sections<'heading>(
+pub(in crate::extraction) fn split_sections<'heading>(
     text: &str,
     headings: &'heading [Heading],
 ) -> EngineResult<Vec<Section<'heading>>> {
@@ -106,8 +107,6 @@ mod tests {
 
     #[test]
     fn supports_inline_headings_repeated_titles_and_unbounded_depth() {
-        // The adapter supplies recognized titles; the splitter does not parse
-        // commands or assume that a heading starts on a new line.
         let text = "前言 😀 \\section{Same}a\\subsection{Same}b\\section{Next}c";
         let first = text.find("\\section{Same}").expect("first heading");
         let child = text.find("\\subsection").expect("child heading");

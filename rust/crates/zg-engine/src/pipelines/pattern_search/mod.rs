@@ -211,7 +211,7 @@ where
         .map_err(|error| EngineError::internal(format!("embedded grep worker failed: {error}")))?
 }
 
-fn check_cancelled(request: &PatternSearchRequest) -> Result<(), EngineError> {
+pub(super) fn check_cancelled(request: &PatternSearchRequest) -> Result<(), EngineError> {
     if request
         .signal
         .as_ref()
@@ -241,6 +241,10 @@ fn search_sync(
             if entry.file_type().is_some_and(|kind| kind.is_file())
                 && within_size_limit(entry, request.options.max_file_size_bytes)
                     .map_err(|error| EngineError::storage_failure(error.to_string()))?
+                && !entry
+                    .path()
+                    .file_name()
+                    .is_some_and(crate::domain::is_office_temp_lock_name)
                 && matches_modified_time(entry.path(), request)
                 && (selected_files.is_some() || !collect_extracted_source(entry.path(), &files)?)
             {
@@ -438,9 +442,8 @@ impl<R: io::Read> io::Read for CancellableReader<'_, R> {
 
 fn collect_extracted_source(path: &Path, paths: &Mutex<Vec<PathBuf>>) -> Result<bool, EngineError> {
     if !path.file_name().is_some_and(|name| {
-        crate::domain::FileFormat::from_file_name(name)
-            .iter()
-            .any(|format| format.requires_extracted_search())
+        let formats = crate::domain::FileFormat::from_file_name(name);
+        crate::domain::requires_extracted_search_path(path, &formats)
     }) {
         return Ok(false);
     }

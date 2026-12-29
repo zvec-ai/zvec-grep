@@ -125,10 +125,7 @@ fn write_fixture(
                     range,
                     content,
                     None,
-                    vec![EntityFragment {
-                        id: fragment_id.clone(),
-                        range: Range::Full,
-                    }],
+                    vec![EntityFragment::simple(fragment_id.clone(), Range::Full)],
                 )
                 .expect("entity")
                 .with_source_map(Some(map))
@@ -216,7 +213,7 @@ fn native_pdf_source_merges_overlaps_and_uses_the_nearest_index() {
         FtsConfig::default(),
     );
 
-    let sources = PdfSources::default();
+    let sources = DocumentSources::default();
     for (directory, expected) in [
         (root.path(), "a中😀 tail\n\nend"),
         (nested.as_path(), "inner document"),

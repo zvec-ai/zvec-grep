@@ -6,9 +6,12 @@ Line numbers and byte offsets refer to that text. Matching lines include
 physical pages such as `[pages: 2,3]`. JSON match records expose `data.pages`.
 Context, `-o`, `--vimgrep`, `--passthru` and summary output keep their rg format.
 
-A busy or unavailable index falls back to raw bytes. Explicit `--pre`, `-z` or
-a named encoding takes precedence over extraction. Search never builds or
-refreshes an index.
+For DOCX, `zg --rg` uses indexed text when available. Otherwise it extracts
+text on demand without pagination. Use `-a` to search raw bytes in that case.
+
+PDFs fall back to raw bytes if the index is busy or unavailable. Explicit
+`--pre`, `-z` or a named encoding takes precedence over extraction. Search
+never builds or refreshes an index.
 
 The structured API serves MCP and the literal fallback after filename lookup.
 It retains source locations and diagnostics for the results described below.
@@ -25,7 +28,7 @@ It retains source locations and diagnostics for the results described below.
 
 ## Fallback
 
-Within an indexed workspace, missing extraction or index access failures warn
+For PDFs in indexed workspaces, missing extraction or index access failures warn
 and fall back to raw-file search, including for explicit file paths. Diagnostics
 retain the failure cause and an indexing hint. Cancellation and request errors
 still propagate. Raw hits have file line/byte locations, never PDF pages or boxes.

@@ -48,6 +48,8 @@ pub(crate) struct SearchPlan<'a> {
     pub kinds: Vec<CollectionKind>,
     pub query_image: Option<&'a ImageContent>,
     pub routes: Vec<SearchRoute>,
+    /// Optional pre-fuse query-group IDs aligned with `routes` (preserves group identity under `--fuse`).
+    pub route_group_ids: Vec<String>,
     pub fts: Option<FtsConfig>,
     pub limit: Option<usize>,
     pub retain_covered_hits: bool,
@@ -70,11 +72,29 @@ pub(crate) struct ResolvedSearchRoute {
     pub id: String,
     pub mode: SearchRouteMode,
     pub query: String,
+    pub original_group_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct SearchEvidence {
     pub fragment: EntityFragment,
+    pub path: SearchRouteMode,
+    pub route_id: String,
+    pub query: String,
+    pub original_group_id: Option<String>,
+}
+
+impl SearchEvidence {
+    #[cfg(test)]
+    pub(crate) fn simple(fragment: EntityFragment) -> Self {
+        Self {
+            fragment,
+            path: SearchRouteMode::Fts,
+            route_id: "fts".to_owned(),
+            query: String::new(),
+            original_group_id: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +196,8 @@ struct InternalEvidence {
     hit: StorageSearchHit,
     path: SearchRouteMode,
     route_id: String,
+    query: String,
+    original_group_id: Option<String>,
     rank: usize,
 }
 
@@ -195,6 +217,7 @@ pub(crate) async fn search_workspace_index(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn search_with_stage_trace(
     workspace_root: &Path,
     plan: SearchPlan<'_>,
@@ -204,7 +227,7 @@ async fn search_with_stage_trace(
 ) -> Result<SearchPlanResult, EngineError> {
     let total_started = Instant::now();
     let plan_started = Instant::now();
-    let routes = resolve_routes(&plan.routes)?;
+    let routes = resolve_routes(&plan.routes, &plan.route_group_ids)?;
     validate_modified_range(&plan)?;
     let selection = plan.group_selection();
     let limit = selection.limit;
@@ -268,6 +291,10 @@ async fn search_with_stage_trace(
     let load_started = Instant::now();
     // Load past the cutoff so any recalled code definition can fill a visible code position.
     let hits = load_candidates(fused, limit, plan.trace, storage)?;
+    // D22: Apply the EXACT same analyzer-aware shared-evidence aggregation used during adaptive
+    // recall so spam formulas/proxies sharing a heading/caption cannot flood final top-K either!
+    let fts_config = storage.fts_config();
+    let hits = aggregate_word_shared_evidence_hits(hits, fts_config.as_ref());
     let load_duration = load_started.elapsed();
     if let Some(observation) = observation.as_mut() {
         observation.loaded(&hits);
@@ -309,7 +336,10 @@ async fn search_with_stage_trace(
     })
 }
 
-fn resolve_routes(routes: &[SearchRoute]) -> Result<Vec<ResolvedSearchRoute>, EngineError> {
+fn resolve_routes(
+    routes: &[SearchRoute],
+    route_group_ids: &[String],
+) -> Result<Vec<ResolvedSearchRoute>, EngineError> {
     if routes.is_empty() {
         return Err(EngineError::invalid_argument(
             "search plan requires at least one route",
@@ -340,6 +370,7 @@ fn resolve_routes(routes: &[SearchRoute]) -> Result<Vec<ResolvedSearchRoute>, En
                 },
                 mode: route.mode,
                 query: query.to_owned(),
+                original_group_id: route_group_ids.get(index).cloned(),
             })
         })
         .collect()
@@ -422,6 +453,9 @@ fn collect_adaptive_recall(
     let recall_routes = build_recall_routes(routes, filter, prefer_symbol);
     let target = (limit * RECALL_TARGET_FACTOR).max(RECALL_MIN_TARGET_CANDIDATES);
     let mut depth = RECALL_INITIAL_DEPTH;
+    // D27: Cache per-FileId Word status across adaptive recall depths via primary-key lookup
+    // (never scanning all workspace paths and never decoding non-Word entity payloads!).
+    let mut cached_word_files: HashMap<FileId, bool> = HashMap::new();
     loop {
         let mut saturated = false;
         for route in &recall_routes {
@@ -442,11 +476,326 @@ fn collect_adaptive_recall(
             }
             add_recall_hits(candidates, &hits, route)?;
         }
-        if candidates.len() >= target || !saturated || depth >= RECALL_MAX_DEPTH {
+        if !saturated || depth >= RECALL_MAX_DEPTH {
+            return Ok(());
+        }
+        if candidates.len() >= target
+            && effective_candidate_count(
+                candidates,
+                storage,
+                &mut cached_word_files,
+                storage.fts_config().as_ref(),
+            )? >= target
+        {
             return Ok(());
         }
         depth = (depth * RECALL_GROWTH_FACTOR).min(RECALL_MAX_DEPTH);
     }
+}
+
+/// Shared-evidence aggregation key for Word media/formula/proxy entities (D22 / T23).
+///
+/// Only collapses candidates whose ACTUAL active retrieval routes are ALL proven FTS matches on
+/// shared section heading or shared caption text (never visual `MediaRef`, never `Vector` or
+/// hybrid `Fts+Vector`, never unique `alt_text`/`title`/`formula_linear`/`formula_label`).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct WordSharedEvidenceKey {
+    file_id: FileId,
+    section_key: String,
+    shared_group: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveRouteEvidence<'a> {
+    mode: SearchRouteMode,
+    query: &'a str,
+}
+
+#[allow(clippy::too_many_lines)]
+fn word_shared_evidence_key(
+    entity: &IndexedEntity,
+    file: &FileRecord,
+    active_routes: &[ActiveRouteEvidence<'_>],
+    fts_config: Option<&crate::domain::FtsConfig>,
+) -> Option<WordSharedEvidenceKey> {
+    use super::word_evidence::{QueryTextMatch, query_may_match_text_under_fts};
+
+    let Some(crate::domain::EntityMetadata::Word(word)) = entity.metadata() else {
+        return None;
+    };
+    if !matches!(
+        word.unit_kind,
+        crate::domain::WordUnitKind::Media
+            | crate::domain::WordUnitKind::Formula
+            | crate::domain::WordUnitKind::MediaProxy
+    ) {
+        return None;
+    }
+    // Never aggregate without explicit route evidence, or whenever ANY active route is Vector
+    // (protects visual image hits, visual formula PNG hits, text vector hits, and hybrid Fts+Vector — D22)!
+    if active_routes.is_empty()
+        || active_routes
+            .iter()
+            .any(|route| route.mode != SearchRouteMode::Fts)
+    {
+        return None;
+    }
+
+    let occ = word.attached_media.first().and_then(|attached| {
+        file.media_occurrences()
+            .iter()
+            .find(|o| o.occurrence_id == attached.occurrence_id)
+    });
+    let attached = word.attached_media.first();
+
+    let shared_caption = occ
+        .and_then(|o| o.caption.as_deref())
+        .or_else(|| attached.and_then(|m| m.caption.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Only consider heading/scope fields that `lexical_text()` ACTUALLY indexes into `fts_text`
+    // (never treat non-indexed `owner_section_path` alone as a proven FTS match source — D22).
+    let mut indexed_heading_parts = Vec::new();
+    for val in [&word.heading, &word.scope].into_iter().flatten() {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            indexed_heading_parts.push(trimmed);
+        }
+    }
+    let shared_heading_owned =
+        (!indexed_heading_parts.is_empty()).then(|| indexed_heading_parts.join("\n"));
+    let shared_heading = shared_heading_owned.as_deref();
+
+    // Without a proven shared caption or indexed shared heading/scope, never fold (no `unit:` fallback!).
+    if shared_caption.is_none() && shared_heading.is_none() {
+        return None;
+    }
+
+    // Collect occurrence-owned unique texts verbatim (preserving exact Unicode case for real
+    // analyzer-aware checking under `fts_config` — closes the `École` vs `école` counterexample!).
+    let mut own_texts: Vec<String> = Vec::new();
+    for unique in [
+        occ.and_then(|o| o.alt_text.as_deref()),
+        attached.and_then(|m| m.alt_text.as_deref()),
+        occ.and_then(|o| o.title.as_deref()),
+        attached.and_then(|m| m.title.as_deref()),
+        occ.and_then(|o| o.formula_linear.as_deref()),
+        attached.and_then(|m| m.formula_linear.as_deref()),
+        occ.and_then(|o| o.formula_label.as_deref()),
+        attached.and_then(|m| m.formula_label.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = unique.trim();
+        if !trimmed.is_empty() {
+            own_texts.push(trimmed.to_owned());
+        }
+    }
+    // Also inspect persisted proxy text on `Content::Text` / `Content::MediaRef`: strip any shared
+    // caption/heading text so remaining proxy text (e.g. inline formula linear text) acts as unique evidence.
+    let raw_body_text = match entity.content() {
+        Content::Text(t) | Content::Code(t) => Some(t.as_str()),
+        Content::MediaRef(m) => m.proxy_text.as_deref(),
+        Content::Image(_) => None,
+    };
+    if let Some(body) = raw_body_text {
+        let residual = match shared_caption {
+            Some(cap) => body.replace(cap, " "),
+            None => body.to_owned(),
+        };
+        let residual = match shared_heading {
+            Some(hd) => residual.replace(hd, " "),
+            None => residual,
+        };
+        let trimmed = residual.trim();
+        if !trimmed.is_empty() {
+            own_texts.push(trimmed.to_owned());
+        }
+    }
+
+    // Every single FTS route MUST be positively proven under the workspace's actual `FtsConfig`
+    // to have ZERO possible match against occurrence-owned unique texts AND a verified full match
+    // against the shared caption or indexed shared heading/scope!
+    let mut all_matched_caption = shared_caption.is_some();
+    let mut all_matched_heading = shared_heading.is_some();
+    for route in active_routes {
+        if own_texts.iter().any(|own| {
+            query_may_match_text_under_fts(own, route.query, fts_config)
+                != QueryTextMatch::ProvenNone
+        }) {
+            return None;
+        }
+        let matches_caption = shared_caption.is_some_and(|cap| {
+            query_may_match_text_under_fts(cap, route.query, fts_config)
+                == QueryTextMatch::VerifiedFull
+        });
+        let matches_heading = shared_heading.is_some_and(|hd| {
+            query_may_match_text_under_fts(hd, route.query, fts_config)
+                == QueryTextMatch::VerifiedFull
+        });
+        if !matches_caption && !matches_heading {
+            return None;
+        }
+        all_matched_caption &= matches_caption;
+        all_matched_heading &= matches_heading;
+    }
+
+    let section_key = occ
+        .and_then(|o| o.section_entity_id.clone())
+        .or_else(|| word.owner_section_path.clone())
+        .or_else(|| shared_heading.map(str::to_owned))
+        .unwrap_or_else(|| "file_root".to_owned());
+
+    let shared_group = if all_matched_caption && let Some(cap) = shared_caption {
+        format!("caption:{cap}")
+    } else if all_matched_heading && let Some(hd) = shared_heading {
+        format!("heading:{hd}")
+    } else {
+        // Mixed routes where one matched caption and another matched heading: scope by both!
+        format!(
+            "shared:{}|{}",
+            shared_heading.unwrap_or(""),
+            shared_caption.unwrap_or("")
+        )
+    };
+
+    Some(WordSharedEvidenceKey {
+        file_id: entity.file_id(),
+        section_key,
+        shared_group,
+    })
+}
+
+/// Count effective candidates for adaptive recall stopping using proven shared-evidence aggregation (D22 / T23 / D27).
+///
+/// Only loads dense candidates belonging to `.docx` files (zero extra entity reads for code,
+/// Markdown, or PDF workspaces), and collapses ONLY Word media/formula/proxy candidates whose
+/// active routes are all proven FTS hits on shared section heading or caption text under the
+/// workspace's actual `FtsConfig`.
+fn effective_candidate_count(
+    candidates: &HashMap<EntityId, Candidate>,
+    storage: &dyn SearchStorage,
+    cached_word_files: &mut HashMap<FileId, bool>,
+    fts_config: Option<&crate::domain::FtsConfig>,
+) -> Result<usize, EngineError> {
+    let mut per_file_counts: HashMap<FileId, usize> = HashMap::new();
+    for candidate in candidates.values() {
+        *per_file_counts.entry(candidate.file_id).or_default() += 1;
+    }
+    // Fast path: when every file contributes at most 1 candidate, no shared-evidence collapse is possible.
+    if per_file_counts.values().all(|&count| count <= 1) {
+        return Ok(candidates.len());
+    }
+
+    // D27: Check only unknown dense `FileId`s via lightweight primary-key lookup (no full-path scan,
+    // no entity blob decoding for code, Markdown, or PDF files!).
+    let unknown_dense_files: Vec<FileId> = per_file_counts
+        .iter()
+        .filter(|(fid, count)| **count > 1 && !cached_word_files.contains_key(fid))
+        .map(|(fid, _)| *fid)
+        .collect();
+    if !unknown_dense_files.is_empty() {
+        let word_ids = storage.filter_word_file_ids(&unknown_dense_files)?;
+        for fid in unknown_dense_files {
+            cached_word_files.insert(fid, word_ids.contains(&fid));
+        }
+    }
+
+    let mut dense_hits = Vec::new();
+    let mut dense_ids = Vec::new();
+    let mut non_dense_count = 0usize;
+    for (id, candidate) in candidates {
+        if cached_word_files
+            .get(&candidate.file_id)
+            .copied()
+            .unwrap_or(false)
+            && per_file_counts
+                .get(&candidate.file_id)
+                .copied()
+                .unwrap_or(0)
+                > 1
+            && candidate
+                .evidence
+                .iter()
+                .all(|ev| ev.path == SearchRouteMode::Fts)
+        {
+            if let Some(first_ev) = candidate.evidence.first() {
+                dense_hits.push(first_ev.hit.clone());
+                dense_ids.push(id);
+            } else {
+                non_dense_count += 1;
+            }
+        } else {
+            non_dense_count += 1;
+        }
+    }
+    if dense_hits.is_empty() {
+        return Ok(non_dense_count);
+    }
+
+    let loaded = storage.load_search_hits(&dense_hits)?;
+    let mut seen_shared_groups: HashSet<WordSharedEvidenceKey> = HashSet::new();
+    let mut total = non_dense_count;
+    for id in dense_ids {
+        let Some(candidate) = candidates.get(id) else {
+            continue;
+        };
+        let Some(stored) = loaded.entities.get(id) else {
+            total += 1;
+            continue;
+        };
+        let route_refs: Vec<ActiveRouteEvidence<'_>> = candidate
+            .evidence
+            .iter()
+            .map(|ev| ActiveRouteEvidence {
+                mode: ev.path,
+                query: &ev.query,
+            })
+            .collect();
+        match word_shared_evidence_key(&stored.entity, &stored.file, &route_refs, fts_config) {
+            Some(key) => {
+                if seen_shared_groups.insert(key) {
+                    total += 1;
+                }
+            }
+            None => total += 1,
+        }
+    }
+    Ok(total)
+}
+
+/// Apply the exact same [`WordSharedEvidenceKey`] aggregation to loaded fused hits before ranking (D22).
+fn aggregate_word_shared_evidence_hits(
+    hits: Vec<SearchHit>,
+    fts_config: Option<&crate::domain::FtsConfig>,
+) -> Vec<SearchHit> {
+    let mut out: Vec<SearchHit> = Vec::with_capacity(hits.len());
+    let mut group_to_index: HashMap<WordSharedEvidenceKey, usize> = HashMap::new();
+    for hit in hits {
+        let route_refs: Vec<ActiveRouteEvidence<'_>> = hit
+            .evidence
+            .iter()
+            .map(|ev| ActiveRouteEvidence {
+                mode: ev.path,
+                query: &ev.query,
+            })
+            .collect();
+        if let Some(key) = word_shared_evidence_key(&hit.entity, &hit.file, &route_refs, fts_config)
+        {
+            if let Some(&rep_idx) = group_to_index.get(&key) {
+                out[rep_idx].covered_hits.push(hit);
+                continue;
+            }
+            group_to_index.insert(key, out.len());
+        }
+        out.push(hit);
+    }
+    for (idx, hit) in out.iter_mut().enumerate() {
+        hit.rank = idx + 1;
+    }
+    out
 }
 
 /// Only collections sharing an embedding space reach the same vector route.
@@ -505,6 +854,7 @@ fn build_recall_routes(
                     id: format!("{}.prefer-symbol", route.id),
                     mode: SearchRouteMode::Fts,
                     query: route.query.clone(),
+                    original_group_id: route.original_group_id.clone(),
                 },
                 filter: Some(symbol_filter),
                 is_symbol_recall: true,
@@ -556,6 +906,8 @@ fn add_recall_hits(
                 hit: hit.clone(),
                 path: route.mode,
                 route_id: route.id.clone(),
+                query: route.query.clone(),
+                original_group_id: route.original_group_id.clone(),
                 rank,
             });
         }
@@ -706,6 +1058,10 @@ fn candidate_to_hit(
         }
         loaded_evidence.push(SearchEvidence {
             fragment: fragment.clone(),
+            path: evidence.path,
+            route_id: evidence.route_id,
+            query: evidence.query,
+            original_group_id: evidence.original_group_id,
         });
     }
     if loaded_evidence.is_empty() {
@@ -1039,6 +1395,7 @@ mod tests {
     struct FixtureStorage {
         paths_only: bool,
         forbid_enumeration: bool,
+        fts_config: Option<crate::domain::FtsConfig>,
         files: Vec<FileRecord>,
         entities: HashMap<String, FixtureEntity>,
         fts: HashMap<String, Vec<FixtureHit>>,
@@ -1094,6 +1451,10 @@ mod tests {
     }
 
     impl SearchStorage for FixtureStorage {
+        fn fts_config(&self) -> Option<crate::domain::FtsConfig> {
+            self.fts_config.clone()
+        }
+
         fn indexed_sources(
             &self,
             paths: &HashSet<PathBuf>,
@@ -1138,6 +1499,21 @@ mod tests {
                 .collect())
         }
 
+        fn filter_word_file_ids(&self, file_ids: &[FileId]) -> EngineResult<HashSet<FileId>> {
+            let wanted: HashSet<FileId> = file_ids.iter().copied().collect();
+            Ok(self
+                .files
+                .iter()
+                .filter(|file| {
+                    wanted.contains(&file.id())
+                        && crate::domain::is_phase1_supported_docx_path(
+                            file.relative_path().as_path(),
+                        )
+                })
+                .map(FileRecord::id)
+                .collect())
+        }
+
         fn has_non_unicode_file_names(&self) -> EngineResult<bool> {
             Ok(self.files.iter().any(|file| {
                 file.relative_path()
@@ -1163,9 +1539,11 @@ mod tests {
                         .chain(&self.vector)
                         .filter(|found| found.hit.entity_id == hit.entity_id)
                         .filter(|found| seen.insert(found.hit.document_id.clone()))
-                        .map(|found| EntityFragment {
-                            id: FragmentId::from_string(found.hit.document_id.clone()),
-                            range: Range::Full,
+                        .map(|found| {
+                            EntityFragment::simple(
+                                FragmentId::from_string(found.hit.document_id.clone()),
+                                Range::Full,
+                            )
                         })
                         .collect();
                     stored.entity = Entity::new(
@@ -1310,10 +1688,7 @@ mod tests {
                 Range::Full,
                 content,
                 None,
-                vec![EntityFragment {
-                    id: FragmentId::new(&id, 0),
-                    range: Range::Full,
-                }],
+                vec![EntityFragment::simple(FragmentId::new(&id, 0), Range::Full)],
             )
             .expect("image entity"),
             file: source,
@@ -1871,6 +2246,7 @@ mod tests {
         let storage = FixtureStorage {
             paths_only: false,
             forbid_enumeration: false,
+            fts_config: None,
             files: vec![file],
             entities: HashMap::from([
                 (entity_a.entity.id().as_str().to_owned(), entity_a.clone()),
@@ -2119,6 +2495,7 @@ mod tests {
                 id: id.to_owned(),
                 mode: SearchRouteMode::Fts,
                 query: query.to_owned(),
+                original_group_id: None,
             },
             filter: None,
             is_symbol_recall: false,
@@ -2347,6 +2724,8 @@ mod tests {
                         hit: hit.hit.clone(),
                         path: SearchRouteMode::Fts,
                         route_id: "fts".to_owned(),
+                        query: String::new(),
+                        original_group_id: None,
                         rank: rank + 1,
                     })
                     .collect(),
@@ -2375,6 +2754,7 @@ mod tests {
         let storage = FixtureStorage {
             paths_only: false,
             forbid_enumeration: false,
+            fts_config: None,
             files: vec![source.clone(), docs.clone()],
             entities: HashMap::from([
                 (
@@ -2472,6 +2852,7 @@ mod tests {
         FixtureStorage {
             paths_only: false,
             forbid_enumeration: true,
+            fts_config: None,
             files: Vec::new(),
             entities: HashMap::new(),
             fts: HashMap::new(),
@@ -3157,6 +3538,985 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn t23_adaptive_recall_expands_past_single_file_formula_spam_to_reach_other_docs() {
+        use crate::domain::{
+            EntityMetadata, LocalPageLocation, MediaEntityRef, MediaKind, MediaOccurrence,
+            MediaRenderStatus, PageLocateAggregate, WordAttachedMedia, WordFieldOrigin,
+            WordMetadata, WordPageUnavailableReason, WordRange, WordUnitKind,
+        };
+
+        // D22 / T23 / Review §4.2: Four strict deterministic contract cases + D27 zero-load check!
+        //
+        // Case 1: 210 Word media entities in File 1 matching ONLY via their shared section heading
+        //         `"Quarterly Architecture Review"` (their own alt_text/title/formula do NOT match
+        //         `"Architecture"`). With normal `limit=7` (`target=50 < 200`), all 210 collapse to
+        //         1 effective candidate -> adaptive recall expands past 200 -> `target.docx` enters top-7!
+        let mut spam_file = file(1, "gallery.docx", 100);
+        let mut spam_occs = Vec::new();
+        for i in 0..210u32 {
+            spam_occs.push(MediaOccurrence {
+                occurrence_id: format!("img_shared:{i}"),
+                kind: MediaKind::Image,
+                blob_sha256: Some(format!("{i:064x}")),
+                mime: Some("image/png".to_owned()),
+                width: Some(128),
+                height: Some(128),
+                byte_size: Some(256),
+                alt_text: Some(format!("Chart slide {i}")),
+                title: None,
+                caption: None,
+                formula_linear: None,
+                formula_label: None,
+                section_entity_id: Some("sec-arch-review".to_owned()),
+                context_span_refs: std::iter::once(0..40).collect(),
+                location: crate::domain::MediaLocation::Word(LocalPageLocation::Unavailable {
+                    reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                }),
+                render_status: MediaRenderStatus::Ready,
+                projection_status: None,
+                source_part: Some(format!("word/media/chart_{i}.png")),
+            });
+        }
+        spam_file.set_media_occurrences(spam_occs);
+        let other_file = file(2, "target.docx", 100);
+
+        let mut storage = pushdown_storage();
+        storage.files = vec![spam_file.clone(), other_file.clone()];
+        let mut fts_hits = Vec::new();
+        for i in 0..210u32 {
+            let mref = MediaEntityRef {
+                occurrence_id: format!("img_shared:{i}"),
+                kind: MediaKind::Image,
+                blob_sha256: format!("{i:064x}"),
+                mime: "image/png".to_owned(),
+                width: 128,
+                height: 128,
+                byte_size: 256,
+                proxy_text: Some(format!("Chart slide {i}")),
+            };
+            let content = Content::MediaRef(mref);
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: i,
+                pages: PageLocateAggregate::unavailable(
+                    WordPageUnavailableReason::LayoutEngineUnavailable,
+                ),
+            }));
+            let id = EntityId::new(spam_file.id(), &content, &range).expect("id");
+            let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
+            let meta = EntityMetadata::Word(WordMetadata {
+                heading: Some("Quarterly Architecture Review".to_owned()),
+                owner_section_path: Some("Quarterly Architecture Review".to_owned()),
+                unit_kind: WordUnitKind::Media,
+                attached_media: vec![WordAttachedMedia {
+                    occurrence_id: format!("img_shared:{i}"),
+                    kind: MediaKind::Image,
+                    blob_sha256: Some(format!("{i:064x}")),
+                    mime: Some("image/png".to_owned()),
+                    width: Some(128),
+                    height: Some(128),
+                    byte_size: Some(256),
+                    alt_text: Some(format!("Chart slide {i}")),
+                    title: None,
+                    caption: None,
+                    formula_linear: None,
+                    formula_label: None,
+                    location: LocalPageLocation::Unavailable {
+                        reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                    },
+                    render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
+                    anchor_byte_offset: None,
+                }],
+                ..WordMetadata::default()
+            });
+            let entity = Entity::new(id, spam_file.id(), range, content, Some(meta), vec![frag])
+                .expect("entity");
+            let stored = FixtureEntity {
+                entity,
+                file: spam_file.clone(),
+            };
+            fts_hits.push(hit(
+                &stored,
+                0,
+                StorageSearchPath::Fts,
+                1.0 - f64::from(i) * 0.001,
+            ));
+            storage
+                .entities
+                .insert(stored.entity.id().as_str().to_owned(), stored);
+        }
+
+        let target_content =
+            Content::Text("distinct relevant Architecture document hit".to_owned());
+        let target_range = Range::Full;
+        let target_id = EntityId::new(other_file.id(), &target_content, &target_range).expect("id");
+        let target_frag = EntityFragment::simple(FragmentId::new(&target_id, 0), Range::Full);
+        let target_entity = Entity::new(
+            target_id.clone(),
+            other_file.id(),
+            target_range,
+            target_content,
+            None,
+            vec![target_frag],
+        )
+        .expect("entity");
+        let target_stored = FixtureEntity {
+            entity: target_entity,
+            file: other_file,
+        };
+        fts_hits.push(hit(&target_stored, 0, StorageSearchPath::Fts, 0.5));
+        storage
+            .entities
+            .insert(target_stored.entity.id().as_str().to_owned(), target_stored);
+        storage.fts.insert("Architecture".to_owned(), fts_hits);
+
+        let mut request = plan(vec![SearchRoute {
+            mode: SearchRouteMode::Fts,
+            query: "Architecture".to_owned(),
+        }]);
+        request.limit = Some(7);
+        let res = search_workspace_index(Path::new("/workspace"), request, &storage, None)
+            .await
+            .expect("search");
+        assert!(res.hits.len() <= 7);
+        assert!(
+            res.hits.iter().any(|h| h.entity.id() == &target_id),
+            "T23-1: adaptive recall with limit=7 must expand past 210 shared-heading media hits and return target.docx in top-7"
+        );
+        let gallery_reps: Vec<_> = res
+            .hits
+            .iter()
+            .filter(|h| h.file.id() == spam_file.id())
+            .collect();
+        assert_eq!(
+            gallery_reps.len(),
+            1,
+            "T23-1: 210 shared-heading media hits collapse to 1 top-K representative"
+        );
+        assert_eq!(
+            gallery_reps[0].covered_hits.len(),
+            209,
+            "T23-1: collapsed shared-heading siblings are preserved in covered_hits"
+        );
+
+        // Case 2: Independent formula linear-text hits in the SAME section MUST NOT be folded!
+        let mut formula_file = file(3, "formulas.docx", 100);
+        let mut formula_occs = Vec::new();
+        let mut formula_linear_hits = Vec::new();
+        for i in 0..3u32 {
+            let linear = format!("formula_rate_{i} = alpha + {i}");
+            formula_occs.push(MediaOccurrence {
+                occurrence_id: format!("f_lin:{i}"),
+                kind: MediaKind::Formula,
+                blob_sha256: None,
+                mime: None,
+                width: None,
+                height: None,
+                byte_size: None,
+                alt_text: None,
+                title: None,
+                caption: None,
+                formula_linear: Some(linear.clone()),
+                formula_label: Some(format!("({i})")),
+                section_entity_id: Some("sec-formulas".to_owned()),
+                context_span_refs: std::iter::once(0..40).collect(),
+                location: crate::domain::MediaLocation::Word(LocalPageLocation::Unavailable {
+                    reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                }),
+                render_status: MediaRenderStatus::Ready,
+                projection_status: None,
+                source_part: None,
+            });
+            let content = Content::Text(linear.clone());
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: i,
+                pages: PageLocateAggregate::unavailable(
+                    WordPageUnavailableReason::LayoutEngineUnavailable,
+                ),
+            }));
+            let id = EntityId::new(formula_file.id(), &content, &range).expect("id");
+            let frag = EntityFragment {
+                id: FragmentId::new(&id, 0),
+                range: Range::Full,
+                field_origin: Some(WordFieldOrigin::FormulaLinear),
+                vector_prefix: None,
+                embedding_truncated: false,
+            };
+            let meta = EntityMetadata::Word(WordMetadata {
+                heading: Some("Alpha Section".to_owned()),
+                owner_section_path: Some("Alpha Section".to_owned()),
+                unit_kind: WordUnitKind::MediaProxy,
+                retrieval_only: true,
+                attached_media: vec![WordAttachedMedia {
+                    occurrence_id: format!("f_lin:{i}"),
+                    kind: MediaKind::Formula,
+                    blob_sha256: None,
+                    mime: None,
+                    width: None,
+                    height: None,
+                    byte_size: None,
+                    alt_text: None,
+                    title: None,
+                    caption: None,
+                    formula_linear: Some(linear),
+                    formula_label: Some(format!("({i})")),
+                    location: LocalPageLocation::Unavailable {
+                        reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                    },
+                    render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
+                    anchor_byte_offset: None,
+                }],
+                ..WordMetadata::default()
+            });
+            let entity = Entity::new(
+                id,
+                formula_file.id(),
+                range,
+                content,
+                Some(meta),
+                vec![frag.clone()],
+            )
+            .expect("entity");
+            formula_linear_hits.push(super::SearchHit {
+                entity: entity.search_projection(),
+                file: formula_file.clone(),
+                evidence: vec![super::SearchEvidence {
+                    fragment: frag,
+                    path: SearchRouteMode::Fts,
+                    route_id: "fts".to_owned(),
+                    query: "alpha".to_owned(),
+                    original_group_id: Some("Q1".to_owned()),
+                }],
+                nested_excerpt: None,
+                covered_hits: Vec::new(),
+                rank: (i + 1) as usize,
+                score: 0.9 - f64::from(i) * 0.05,
+                matched_by: MatchedBy::Fts,
+                trace: None,
+            });
+        }
+        formula_file.set_media_occurrences(formula_occs);
+        for h in &mut formula_linear_hits {
+            h.file = formula_file.clone();
+        }
+        let kept_linear = super::aggregate_word_shared_evidence_hits(formula_linear_hits, None);
+        assert_eq!(
+            kept_linear.len(),
+            3,
+            "T23-2/D22: independent formula linear-text hits in same section must NEVER be folded"
+        );
+
+        // Case 3: Distinct formula PNG visual Vector hits in the SAME section (including file_root
+        //         with no body text!) MUST NOT be folded!
+        let mut visual_formula_hits = Vec::new();
+        for i in 0..3u32 {
+            let mref = MediaEntityRef {
+                occurrence_id: format!("f_png:{i}"),
+                kind: MediaKind::Formula,
+                blob_sha256: format!("{:064x}", 1000 + i),
+                mime: "image/png".to_owned(),
+                width: 240,
+                height: 64,
+                byte_size: 2048,
+                proxy_text: Some(format!("y = {i}x")),
+            };
+            let content = Content::MediaRef(mref);
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: 100 + i,
+                pages: PageLocateAggregate::unavailable(
+                    WordPageUnavailableReason::LayoutEngineUnavailable,
+                ),
+            }));
+            let id = EntityId::new(formula_file.id(), &content, &range).expect("id");
+            let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
+            let meta = EntityMetadata::Word(WordMetadata {
+                unit_kind: WordUnitKind::Formula,
+                ..WordMetadata::default()
+            });
+            let entity = Entity::new(
+                id,
+                formula_file.id(),
+                range,
+                content,
+                Some(meta),
+                vec![frag.clone()],
+            )
+            .expect("entity");
+            visual_formula_hits.push(super::SearchHit {
+                entity: entity.search_projection(),
+                file: formula_file.clone(),
+                evidence: vec![super::SearchEvidence {
+                    fragment: frag,
+                    path: SearchRouteMode::Vector,
+                    route_id: "vector".to_owned(),
+                    query: "integral equation".to_owned(),
+                    original_group_id: Some("Q1".to_owned()),
+                }],
+                nested_excerpt: None,
+                covered_hits: Vec::new(),
+                rank: (i + 1) as usize,
+                score: 0.9 - f64::from(i) * 0.05,
+                matched_by: MatchedBy::Vector,
+                trace: None,
+            });
+        }
+        let kept_visual_formulas =
+            super::aggregate_word_shared_evidence_hits(visual_formula_hits, None);
+        assert_eq!(
+            kept_visual_formulas.len(),
+            3,
+            "T23-3/D22: distinct formula PNG visual vector hits must NEVER collapse (even in file_root)"
+        );
+
+        // Case 4: Hybrid shared-caption FTS + independent visual Vector hits MUST NOT collapse AND
+        //         must preserve ALL routes!
+        let mut hybrid_file = file(4, "hybrid.docx", 100);
+        let mut hybrid_occs = Vec::new();
+        let mut hybrid_hits = Vec::new();
+        for i in 0..2u32 {
+            hybrid_occs.push(MediaOccurrence {
+                occurrence_id: format!("hyb_img:{i}"),
+                kind: MediaKind::Image,
+                blob_sha256: Some(format!("{:064x}", 2000 + i)),
+                mime: Some("image/png".to_owned()),
+                width: Some(256),
+                height: Some(256),
+                byte_size: Some(4096),
+                alt_text: None,
+                title: None,
+                caption: Some("Figure 1: Cluster topology".to_owned()),
+                formula_linear: None,
+                formula_label: None,
+                section_entity_id: Some("sec-topo".to_owned()),
+                context_span_refs: Vec::new(),
+                location: crate::domain::MediaLocation::Word(LocalPageLocation::Unavailable {
+                    reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                }),
+                render_status: MediaRenderStatus::Ready,
+                projection_status: None,
+                source_part: Some(format!("word/media/topo_{i}.png")),
+            });
+            let mref = MediaEntityRef {
+                occurrence_id: format!("hyb_img:{i}"),
+                kind: MediaKind::Image,
+                blob_sha256: format!("{:064x}", 2000 + i),
+                mime: "image/png".to_owned(),
+                width: 256,
+                height: 256,
+                byte_size: 4096,
+                proxy_text: Some("Figure 1: Cluster topology".to_owned()),
+            };
+            let content = Content::MediaRef(mref);
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: 200 + i,
+                pages: PageLocateAggregate::unavailable(
+                    WordPageUnavailableReason::LayoutEngineUnavailable,
+                ),
+            }));
+            let id = EntityId::new(hybrid_file.id(), &content, &range).expect("id");
+            let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
+            let meta = EntityMetadata::Word(WordMetadata {
+                owner_section_path: Some("Cluster Overview".to_owned()),
+                unit_kind: WordUnitKind::Media,
+                attached_media: vec![WordAttachedMedia {
+                    occurrence_id: format!("hyb_img:{i}"),
+                    kind: MediaKind::Image,
+                    blob_sha256: Some(format!("{:064x}", 2000 + i)),
+                    mime: Some("image/png".to_owned()),
+                    width: Some(256),
+                    height: Some(256),
+                    byte_size: Some(4096),
+                    alt_text: None,
+                    title: None,
+                    caption: Some("Figure 1: Cluster topology".to_owned()),
+                    formula_linear: None,
+                    formula_label: None,
+                    location: LocalPageLocation::Unavailable {
+                        reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                    },
+                    render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
+                    anchor_byte_offset: None,
+                }],
+                ..WordMetadata::default()
+            });
+            let entity = Entity::new(
+                id,
+                hybrid_file.id(),
+                range,
+                content,
+                Some(meta),
+                vec![frag.clone()],
+            )
+            .expect("entity");
+            hybrid_hits.push(super::SearchHit {
+                entity: entity.search_projection(),
+                file: hybrid_file.clone(),
+                evidence: vec![
+                    super::SearchEvidence {
+                        fragment: frag.clone(),
+                        path: SearchRouteMode::Fts,
+                        route_id: "fts".to_owned(),
+                        query: "topology".to_owned(),
+                        original_group_id: Some("Q1".to_owned()),
+                    },
+                    super::SearchEvidence {
+                        fragment: frag,
+                        path: SearchRouteMode::Vector,
+                        route_id: "vector".to_owned(),
+                        query: "cluster topology diagram".to_owned(),
+                        original_group_id: Some("Q1".to_owned()),
+                    },
+                ],
+                nested_excerpt: None,
+                covered_hits: Vec::new(),
+                rank: (i + 1) as usize,
+                score: 0.95 - f64::from(i) * 0.05,
+                matched_by: MatchedBy::FtsAndVector,
+                trace: None,
+            });
+        }
+        hybrid_file.set_media_occurrences(hybrid_occs);
+        for h in &mut hybrid_hits {
+            h.file = hybrid_file.clone();
+        }
+        let kept_hybrid = super::aggregate_word_shared_evidence_hits(hybrid_hits, None);
+        assert_eq!(
+            kept_hybrid.len(),
+            2,
+            "T23-4/D22: hybrid shared-caption FTS + independent visual Vector hits must NOT collapse"
+        );
+        assert!(
+            kept_hybrid
+                .iter()
+                .all(|h| h.evidence.len() == 2 && h.matched_by == MatchedBy::FtsAndVector),
+            "T23-4/D22: all routes (FTS + Vector) must be preserved on every surviving hybrid hit"
+        );
+
+        // Case 5 (D27 item 3): A code-only file (`src/lib.rs`) with 200 dense FTS hits must NOT
+        // trigger any extra `load_search_hits` call during adaptive recall!
+        let code_file = file(5, "src/lib.rs", 5000);
+        let mut code_storage = pushdown_storage();
+        code_storage.files = vec![code_file.clone()];
+        let mut code_hits = Vec::new();
+        for i in 0..200u32 {
+            let content = Content::Code(format!("fn helper_{i}() {{}}"));
+            let range = Range::Byte(
+                crate::domain::ByteRange::new(u64::from(i) * 20, u64::from(i) * 20 + 18)
+                    .expect("br"),
+            );
+            let id = EntityId::new(code_file.id(), &content, &range).expect("id");
+            let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
+            let entity =
+                Entity::new(id, code_file.id(), range, content, None, vec![frag]).expect("entity");
+            let stored = FixtureEntity {
+                entity,
+                file: code_file.clone(),
+            };
+            code_hits.push(hit(
+                &stored,
+                0,
+                StorageSearchPath::Fts,
+                1.0 - f64::from(i) * 0.001,
+            ));
+            code_storage
+                .entities
+                .insert(stored.entity.id().as_str().to_owned(), stored);
+        }
+        code_storage.fts.insert("helper".to_owned(), code_hits);
+        let mut code_plan = plan(vec![SearchRoute {
+            mode: SearchRouteMode::Fts,
+            query: "helper".to_owned(),
+        }]);
+        code_plan.limit = Some(7);
+        let code_out =
+            search_workspace_index(Path::new("/workspace"), code_plan, &code_storage, None)
+                .await
+                .expect("code search");
+        assert!(!code_out.hits.is_empty());
+        assert_eq!(
+            code_storage.load_batches.lock().expect("batches").len(),
+            1,
+            "D27: non-Word dense search must make ONLY 1 load_search_hits call (zero extra loads in adaptive recall)"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn d22_t23_r3_analyzer_aware_folding_ecole_counterexample_and_real_docx_lossless_context_item()
+     {
+        use crate::domain::{
+            ContentKind, EntityMetadata, FtsConfig, LocalPageLocation, MediaEntityRef, MediaKind,
+            MediaLocation, MediaOccurrence, MediaRenderStatus, PageLocateAggregate,
+            WordAttachedMedia, WordMetadata, WordPageUnavailableReason, WordRange, WordUnitKind,
+            WorkspaceLayout,
+            model::{EmbeddingMetric, EmbeddingModelInfo, ModelInfo},
+        };
+        use crate::extraction::{
+            ChunkOptions, WordPreparedSource, align_document_with_page_texts, extract_word,
+        };
+        use crate::pipelines::indexing::pipeline::lexical_text;
+        use crate::storage::{
+            IndexStore,
+            types::{IndexedFragment, WorkspaceIndexStorageOptions},
+        };
+        use std::fmt::Write as _;
+        use std::io::Write;
+
+        // 1. Exact R3 D22 counterexample (`École` vs `école` under case-sensitive whitespace):
+        //    Two media share caption `图 1 école`, while each has unique title `École`.
+        //    Querying `École` under case-sensitive `whitespace` MUST NOT fold them!
+        let mut ecole_file = file(10, "ecole.docx", 100);
+        let mut ecole_occs = Vec::new();
+        let mut ecole_storage = pushdown_storage();
+        ecole_storage.fts_config = Some(FtsConfig {
+            tokenizer: "whitespace".into(),
+            filters: Vec::new(),
+            extra_params: serde_json::Map::new(),
+        });
+        let mut ecole_hits = Vec::new();
+        for i in 0..2u32 {
+            ecole_occs.push(MediaOccurrence {
+                occurrence_id: format!("ecole_img:{i}"),
+                kind: MediaKind::Image,
+                blob_sha256: Some(format!("{i:064x}")),
+                mime: Some("image/png".to_owned()),
+                width: Some(64),
+                height: Some(64),
+                byte_size: Some(128),
+                alt_text: None,
+                title: Some("École".to_owned()),
+                caption: Some("图 1 école".to_owned()),
+                formula_linear: None,
+                formula_label: None,
+                section_entity_id: Some("sec-fr".to_owned()),
+                context_span_refs: Vec::new(),
+                location: MediaLocation::Word(LocalPageLocation::Unavailable {
+                    reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                }),
+                render_status: MediaRenderStatus::Ready,
+                projection_status: None,
+                source_part: Some(format!("word/media/ecole_{i}.png")),
+            });
+        }
+        ecole_file.set_media_occurrences(ecole_occs);
+        ecole_storage.files = vec![ecole_file.clone()];
+        for i in 0..2u32 {
+            let content = Content::MediaRef(MediaEntityRef {
+                occurrence_id: format!("ecole_img:{i}"),
+                kind: MediaKind::Image,
+                blob_sha256: format!("{i:064x}"),
+                mime: "image/png".to_owned(),
+                width: 64,
+                height: 64,
+                byte_size: 128,
+                proxy_text: Some("École 图 1 école".to_owned()),
+            });
+            let range = Range::Word(Arc::new(WordRange {
+                unit_ordinal: i,
+                pages: PageLocateAggregate::unavailable(
+                    WordPageUnavailableReason::LayoutEngineUnavailable,
+                ),
+            }));
+            let id = EntityId::new(ecole_file.id(), &content, &range).expect("id");
+            let frag = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
+            let meta = EntityMetadata::Word(WordMetadata {
+                unit_kind: WordUnitKind::Media,
+                attached_media: vec![WordAttachedMedia {
+                    occurrence_id: format!("ecole_img:{i}"),
+                    kind: MediaKind::Image,
+                    blob_sha256: Some(format!("{i:064x}")),
+                    mime: Some("image/png".to_owned()),
+                    width: Some(64),
+                    height: Some(64),
+                    byte_size: Some(128),
+                    alt_text: None,
+                    title: Some("École".to_owned()),
+                    caption: Some("图 1 école".to_owned()),
+                    formula_linear: None,
+                    formula_label: None,
+                    location: LocalPageLocation::Unavailable {
+                        reason: WordPageUnavailableReason::LayoutEngineUnavailable,
+                    },
+                    render_status: MediaRenderStatus::Ready,
+                    projection_status: None,
+                    anchor_byte_offset: None,
+                }],
+                ..WordMetadata::default()
+            });
+            let entity = Entity::new(id, ecole_file.id(), range, content, Some(meta), vec![frag])
+                .expect("entity");
+            let stored = FixtureEntity {
+                entity,
+                file: ecole_file.clone(),
+            };
+            ecole_hits.push(hit(
+                &stored,
+                0,
+                StorageSearchPath::Fts,
+                1.0 - f64::from(i) * 0.01,
+            ));
+            ecole_storage
+                .entities
+                .insert(stored.entity.id().as_str().to_owned(), stored);
+        }
+        ecole_storage.fts.insert("École".to_owned(), ecole_hits);
+        let ecole_res = search_workspace_index(
+            Path::new("/workspace"),
+            plan(vec![SearchRoute {
+                mode: SearchRouteMode::Fts,
+                query: "École".to_owned(),
+            }]),
+            &ecole_storage,
+            None,
+        )
+        .await
+        .expect("ecole search");
+        assert_eq!(
+            ecole_res.hits.len(),
+            2,
+            "D22-R3: case-sensitive whitespace match on unique title 'École' MUST NOT fold onto shared caption '图 1 école'"
+        );
+
+        // Even with lowercase filter, non-ASCII cased query 'École' cannot be proven equivalent
+        // across occurrence-owned text vs shared caption -> conservatively stays unfolded!
+        ecole_storage.fts_config = Some(FtsConfig {
+            tokenizer: "whitespace".into(),
+            filters: vec!["lowercase".into()],
+            extra_params: serde_json::Map::new(),
+        });
+        let ecole_lc_res = search_workspace_index(
+            Path::new("/workspace"),
+            plan(vec![SearchRoute {
+                mode: SearchRouteMode::Fts,
+                query: "École".to_owned(),
+            }]),
+            &ecole_storage,
+            None,
+        )
+        .await
+        .expect("ecole lc search");
+        assert_eq!(
+            ecole_lc_res.hits.len(),
+            2,
+            "D22-R3: non-ASCII cased 'École' under lowercase filter must conservatively avoid folding"
+        );
+
+        // 2. Real DOCX + Real `extract_word` + Real `lexical_text` + Real `IndexStore` + Real `ContextItem`:
+        //    40 images in `shared_gallery.docx` sharing caption `"Figure: Shared Quarterly Architecture"`
+        //    (testing > 32 retrieval_evidence AND > 16 media preservation!) + `target.docx`.
+        let mut gallery_body = String::from(
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Gallery Section</w:t></w:r></w:p>"#,
+        );
+        let mut gallery_rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        let mut extra_parts: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..40usize {
+            let rid = format!("rImg{i}");
+            let target = format!("media/img{i}.png");
+            let _ = write!(
+                gallery_rels,
+                r#"<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>"#
+            );
+            // Give each image a distinct 1-pixel variation so each has its own blob_sha256 too.
+            let mut im = image::RgbaImage::from_pixel(
+                16,
+                16,
+                image::Rgba([u8::try_from(i * 5).unwrap_or(0), 120, 200, 255]),
+            );
+            im.put_pixel(
+                0,
+                0,
+                image::Rgba([255, u8::try_from(i).unwrap_or(0), 0, 255]),
+            );
+            let mut pb = Vec::new();
+            image::DynamicImage::ImageRgba8(im)
+                .write_to(&mut std::io::Cursor::new(&mut pb), image::ImageFormat::Png)
+                .expect("png");
+            extra_parts.push((format!("word/{target}"), pb));
+            let _ = write!(
+                gallery_body,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="{id}" name="Pic{i}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="{rid}"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr><w:r><w:t>Figure 1: Shared Quarterly Architecture</w:t></w:r></w:p>"#,
+                id = i + 1
+            );
+        }
+        gallery_rels.push_str("</Relationships>");
+
+        let build_docx_bytes = |body: &str, rels: Option<&str>, media: &[(String, Vec<u8>)]| {
+            let doc_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>{body}</w:body>
+</w:document>"#
+            );
+            let ct = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+            let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+            let mut cur = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut cur);
+                let opts = zip::write::SimpleFileOptions::default();
+                zip.start_file("[Content_Types].xml", opts).expect("ct");
+                zip.write_all(ct.as_bytes()).expect("ct");
+                zip.start_file("_rels/.rels", opts).expect("rels");
+                zip.write_all(root_rels.as_bytes()).expect("rels");
+                zip.start_file("word/document.xml", opts).expect("doc");
+                zip.write_all(doc_xml.as_bytes()).expect("doc");
+                if let Some(r) = rels {
+                    zip.start_file("word/_rels/document.xml.rels", opts)
+                        .expect("drels");
+                    zip.write_all(r.as_bytes()).expect("drels");
+                }
+                for (name, data) in media {
+                    zip.start_file(name, opts).expect("media");
+                    zip.write_all(data).expect("media");
+                }
+                zip.finish().expect("finish");
+            }
+            cur.into_inner()
+        };
+
+        let gallery_docx = build_docx_bytes(&gallery_body, Some(&gallery_rels), &extra_parts);
+        let gallery_parsed = zg_ooxml::parse_docx(&gallery_docx, &zg_ooxml::OoxmlLimits::default())
+            .expect("gallery");
+        let mut gallery_norm = HashMap::new();
+        for (name, data) in &extra_parts {
+            let n = zg_ooxml::normalize_embedded_image(data, name, 1024 * 1024).expect("n");
+            gallery_norm.insert(name.clone(), Ok(n));
+        }
+        let gallery_prepared = WordPreparedSource {
+            document: gallery_parsed.document,
+            pagination: align_document_with_page_texts(
+                &zg_ooxml::parse_docx(&gallery_docx, &zg_ooxml::OoxmlLimits::default())
+                    .expect("g2")
+                    .document,
+                &[],
+                "none",
+                false,
+            ),
+            normalized_images: gallery_norm,
+            rendered_formulas: HashMap::new(),
+            derivation_fingerprint: "t23-real".to_owned(),
+            derived_status: crate::domain::FileDerivedStatus::Complete,
+            warnings: Vec::new(),
+        };
+        let gallery_extracted = extract_word(&gallery_prepared, ChunkOptions::default(), false)
+            .expect("extract gallery");
+
+        let target_docx = build_docx_bytes(
+            r"<w:p><w:r><w:t>Target service Architecture rollout checklist</w:t></w:r></w:p>",
+            None,
+            &[],
+        );
+        let target_parsed =
+            zg_ooxml::parse_docx(&target_docx, &zg_ooxml::OoxmlLimits::default()).expect("target");
+        let target_prepared = WordPreparedSource {
+            document: target_parsed.document,
+            pagination: align_document_with_page_texts(
+                &zg_ooxml::parse_docx(&target_docx, &zg_ooxml::OoxmlLimits::default())
+                    .expect("t2")
+                    .document,
+                &[],
+                "none",
+                false,
+            ),
+            normalized_images: HashMap::new(),
+            rendered_formulas: HashMap::new(),
+            derivation_fingerprint: "t23-real".to_owned(),
+            derived_status: crate::domain::FileDerivedStatus::Complete,
+            warnings: Vec::new(),
+        };
+        let target_extracted =
+            extract_word(&target_prepared, ChunkOptions::default(), false).expect("extract target");
+
+        let temp = tempfile::tempdir().expect("temp");
+        let layout = WorkspaceLayout::new(temp.path()).expect("layout");
+        std::fs::create_dir_all(layout.index_dir()).expect("mkdir");
+        let schema = EmbeddingModelInfo::new(
+            ModelInfo::new("fixture", "t23", [ContentKind::Text], 32).expect("model"),
+            4,
+            EmbeddingMetric::Cosine,
+            None,
+            None,
+        )
+        .expect("schema");
+        let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            graph_enabled: false,
+            storage_path: layout.index_dir().into(),
+            indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
+            fts: FtsConfig::default(),
+        })
+        .expect("open store");
+
+        let fids = store
+            .resolve_file_ids(&[
+                PathBuf::from("shared_gallery.docx"),
+                PathBuf::from("target.docx"),
+            ])
+            .expect("fids");
+
+        for (fid, rel, out) in [
+            (fids[0], "shared_gallery.docx", gallery_extracted),
+            (fids[1], "target.docx", target_extracted),
+        ] {
+            let mut entities = Vec::new();
+            let mut indexed_frags = Vec::new();
+            for ext in out.fragments {
+                let eid = EntityId::new_with_entity_source_map(
+                    fid,
+                    &ext.content,
+                    &ext.source_range,
+                    ext.source_map.as_ref(),
+                )
+                .expect("eid");
+                let mut efrags = Vec::new();
+                for (i, f) in ext.fragments.iter().enumerate() {
+                    let frag_id = FragmentId::new(&eid, u32::try_from(i).expect("idx"));
+                    let frag_content = match (&ext.content, &f.range) {
+                        (Content::Text(t), Range::Byte(br)) => Content::Text(
+                            t[usize::try_from(br.start_offset()).expect("s")
+                                ..usize::try_from(br.end_offset()).expect("e")]
+                                .to_owned(),
+                        ),
+                        (c, _) => c.clone(),
+                    };
+                    indexed_frags.push(IndexedFragment {
+                        entity_id: eid.clone(),
+                        fragment_id: frag_id.clone(),
+                        model: schema.model().reference(),
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        fts_text: lexical_text(&frag_content, ext.metadata.as_ref()),
+                    });
+                    efrags.push(EntityFragment {
+                        id: frag_id,
+                        range: f.range.clone(),
+                        field_origin: f.field_origin,
+                        vector_prefix: f.vector_prefix.clone(),
+                        embedding_truncated: false,
+                    });
+                }
+                entities.push(
+                    Entity::new(
+                        eid,
+                        fid,
+                        ext.source_range,
+                        ext.content,
+                        ext.metadata,
+                        efrags,
+                    )
+                    .expect("entity")
+                    .with_source_map(ext.source_map)
+                    .expect("map"),
+                );
+            }
+            let mut rec = FileRecord::new(
+                fid,
+                crate::domain::SourcePath::new(rel).expect("path"),
+                FileSnapshot {
+                    size_bytes: 100,
+                    modified_epoch_ms: Some(1),
+                    content_hash: Some(format!("sha-{rel}")),
+                },
+                FileIndexStatus::Indexed {
+                    indexed_epoch_ms: 1,
+                    entity_count: u64::try_from(entities.len()).expect("u64"),
+                },
+            )
+            .expect("rec");
+            rec.set_media_occurrences(out.media_occurrences);
+            store
+                .replace_file(&rec, &entities, &indexed_frags)
+                .expect("replace");
+        }
+
+        let mut real_plan = plan(vec![SearchRoute {
+            mode: SearchRouteMode::Fts,
+            query: "Architecture".to_owned(),
+        }]);
+        real_plan.limit = Some(7);
+        let real_res = search_workspace_index(temp.path(), real_plan, &store, None)
+            .await
+            .expect("real search");
+
+        assert!(
+            real_res
+                .hits
+                .iter()
+                .any(|h| h.file.relative_path().as_os_str() == "target.docx"),
+            "T23-R3: real DOCX target.docx MUST appear in top-7 alongside collapsed gallery"
+        );
+        let media_reps: Vec<_> = real_res
+            .hits
+            .iter()
+            .filter(|h| {
+                h.file.relative_path().as_os_str() == "shared_gallery.docx"
+                    && matches!(
+                        h.entity.metadata(),
+                        Some(EntityMetadata::Word(w)) if w.unit_kind == WordUnitKind::MediaProxy
+                    )
+            })
+            .collect();
+        assert_eq!(
+            media_reps.len(),
+            1,
+            "T23-R3: all 40 real shared-caption image proxies MUST collapse to 1 representative"
+        );
+        assert_eq!(
+            media_reps[0].covered_hits.len(),
+            39,
+            "T23-R3: representative must retain all 39 collapsed siblings in covered_hits"
+        );
+
+        // Convert representative SearchHit through REAL `S/context.rs` and assert ZERO silent
+        // truncation past the old 32-evidence / 16-media caps!
+        let ctx_item = crate::pipelines::indexed_search::context::context_item_from_hit_for_test(
+            media_reps[0],
+            temp.path(),
+            "Q1",
+            "Architecture",
+        )
+        .expect("context item");
+        assert_eq!(
+            ctx_item.retrieval_evidence.len(),
+            40,
+            "D22/T23-R3: ContextItem MUST preserve ALL 40 retrieval_evidence entries (> 32, zero silent truncation)"
+        );
+        assert_eq!(
+            ctx_item.media.len(),
+            40,
+            "D22/T23-R3: ContextItem MUST preserve ALL 40 unique media occurrences (> 16, zero silent truncation)"
+        );
+        let distinct_occ_ids: HashSet<_> = ctx_item
+            .media
+            .iter()
+            .map(|m| m.occurrence_id.as_str())
+            .collect();
+        assert_eq!(distinct_occ_ids.len(), 40);
+        let distinct_frag_ids: HashSet<_> = ctx_item
+            .retrieval_evidence
+            .iter()
+            .map(|e| e.fragment_id.as_str())
+            .collect();
+        assert_eq!(distinct_frag_ids.len(), 40);
+        store.close().expect("close");
+    }
+
     fn glob_rules(patterns: &[&str]) -> Vec<GlobRule> {
         patterns
             .iter()
@@ -3172,6 +4532,7 @@ mod tests {
             kinds: vec![crate::domain::CollectionKind::Text],
             query_image: None,
             routes,
+            route_group_ids: Vec::new(),
             fts: Some(super::FtsConfig::default()),
             limit: Some(10),
             retain_covered_hits: false,
@@ -3224,10 +4585,7 @@ mod tests {
         );
         let content = content_kind(text.to_owned());
         let id = EntityId::new(file.id(), &content, &source_range).expect("entity id");
-        let fragment = EntityFragment {
-            id: FragmentId::new(&id, 0),
-            range: Range::Full,
-        };
+        let fragment = EntityFragment::simple(FragmentId::new(&id, 0), Range::Full);
         FixtureEntity {
             entity: Entity::new(
                 id,
@@ -3251,17 +4609,14 @@ mod tests {
         let fragment_id = FragmentId::new(stored.entity.id(), ordinal);
         FixtureHit {
             hit: StorageSearchHit {
-                collection: CollectionKind::from(stored.entity.content().kind()),
+                collection: stored.entity.content().collection(),
                 document_id: fragment_id.as_str().to_owned(),
                 entity_id: stored.entity.id().clone(),
                 file_id: stored.file.id(),
                 path,
                 score,
             },
-            fragment: EntityFragment {
-                id: fragment_id,
-                range: Range::Full,
-            },
+            fragment: EntityFragment::simple(fragment_id, Range::Full),
         }
     }
 }

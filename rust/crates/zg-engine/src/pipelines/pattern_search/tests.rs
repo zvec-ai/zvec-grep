@@ -53,7 +53,12 @@ async fn deferred_documents_use_the_pattern_file_from_the_original_walk() {
     fs::write(root.join("patterns"), "second\n").expect("change pattern file");
     let hits = ExtractedMatcher::new(&sources.plan, &request)
         .expect("matcher")
-        .search("first\nsecond\n", 0, &mut ExtractedFileState::default())
+        .search(
+            "first\nsecond\n",
+            0,
+            &[],
+            &mut ExtractedFileState::default(),
+        )
         .expect("indexed text");
     let raw = service
         .search_raw(root, &request, sources.paths, sources.plan)

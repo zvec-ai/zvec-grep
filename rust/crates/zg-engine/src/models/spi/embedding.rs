@@ -270,6 +270,16 @@ fn validate_input(
                     )),
                 ));
             }
+            Content::MediaRef(_) => {
+                return Err(ModelError::new(
+                    crate::EngineError::INVALID_ARGUMENT,
+                    "Embedding media reference must be materialized into Image bytes before inference",
+                    Some(format!(
+                        "model={} inputIndex={index} partIndex={part_index}",
+                        info.model().reference()
+                    )),
+                ));
+            }
             Content::Text(_) | Content::Code(_) | Content::Image(_) => {}
         }
     }

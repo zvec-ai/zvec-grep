@@ -7,7 +7,10 @@ use crate::{
         ContentRange, ContextContentRole, ContextItem, ContextItemKind, ContextItemStatus,
         MatchedBy,
     },
-    domain::{Content, ContentKind, FileRecord, IndexedEntity, PdfSourceMap, WorkspaceLayout},
+    domain::{
+        Content, ContentKind, FileRecord, IndexedEntity, PdfSourceMap, Workspace, WorkspaceLayout,
+        is_phase1_supported_docx_path,
+    },
     pipelines::{
         freshness::file_freshness_status,
         indexed_search::writer::WriterContexts,
@@ -45,9 +48,15 @@ pub(super) struct EntityMatches {
     pub hit_offsets: Vec<u64>,
     path: PathBuf,
     status: ContextItemStatus,
+    indexed: Option<Arc<IndexedSource>>,
     windows: Vec<Window>,
     selections: Vec<Selection>,
     source: Option<PdfSourceMap>,
+}
+
+struct IndexedSource {
+    file: FileRecord,
+    workspace: Arc<Workspace>,
 }
 
 struct Window {
@@ -75,7 +84,7 @@ pub(super) fn index_warning(path: &Path, error: EngineError) -> EngineResult<Str
         | EngineError::PERMISSION_DENIED
         | EngineError::RESOURCE_BUSY
         | EngineError::RESOURCE_CLOSED => Ok(format!(
-            "Cannot read extraction index for {}: {error}{}; searching raw files instead.",
+            "Cannot read extraction index for {}: {error}{}; reading raw files directly.",
             path.display(),
             error
                 .help()
@@ -143,6 +152,54 @@ pub(super) async fn search(
         result.truncated |= found.truncated;
     }
     wait.check_cancelled()?;
+    let words: Vec<_> = result
+        .raw_paths
+        .extract_if(.., |path| is_phase1_supported_docx_path(path))
+        .collect();
+    if request.options.matching.text {
+        for path in words {
+            result.warnings.push(format!(
+                "Searched unindexed Word document {} as raw bytes (-a/--text): results carry no Word section or page coordinates.",
+                path.display()
+            ));
+            result.unavailable.push(path.clone());
+            result.raw_paths.push(path);
+        }
+    } else if !words.is_empty() {
+        let plan = Arc::clone(plan);
+        let request = request.clone();
+        result =
+            tokio::task::spawn_blocking(move || search_word_files(words, &plan, &request, result))
+                .await
+                .map_err(|e| EngineError::internal(format!("Word search worker failed: {e}")))??;
+        wait.check_cancelled()?;
+    }
+    Ok(result)
+}
+
+// Parse outside the async runtime and after releasing workspace read locks.
+fn search_word_files(
+    paths: Vec<PathBuf>,
+    plan: &ripgrep::Plan,
+    request: &PatternSearchRequest,
+    mut result: SearchResult,
+) -> EngineResult<SearchResult> {
+    let mut matcher = ExtractedMatcher::new(plan, request)?;
+    for path in paths {
+        crate::pipelines::pattern_search::check_cancelled(request)?;
+        match super::word::read(&path, request.options.max_file_size_bytes) {
+            Ok(entities) => search_document(
+                &mut matcher,
+                request,
+                &path,
+                None,
+                entities,
+                &mut result.matches,
+            )?,
+            Err(error) => result.warnings.push(super::word::warning(&path, &error)),
+        }
+    }
+    result.truncated |= matcher.truncated.load(Ordering::Relaxed);
     Ok(result)
 }
 
@@ -167,9 +224,13 @@ async fn search_workspace(
     .await?;
     let (root, paths, request) = (root.to_path_buf(), paths.to_vec(), request.clone());
     tokio::task::spawn_blocking(move || {
-        let run = |storage: &IndexStore| search_store(storage, &root, &paths, &plan, &request);
+        let run = |storage: &IndexStore, workspace: &Arc<Workspace>| {
+            search_store(storage, &root, workspace, &paths, &plan, &request)
+        };
         let _lock = match source {
-            ReadSource::Writer { lease, .. } => return run(&lease.session.storage),
+            ReadSource::Writer { lease, .. } => {
+                return run(&lease.session.storage, &lease.session.workspace);
+            }
             ReadSource::Read(lock) => lock,
         };
         let Some(workspace) = read_workspace_manifest(&root, &layout)?
@@ -181,7 +242,8 @@ async fn search_workspace(
             });
         };
         let lease = ReadSessionLease::for_workspace(&workspace, None)?;
-        let result = run(lease.storage());
+        let ws_arc = std::sync::Arc::new(workspace);
+        let result = run(lease.storage(), &ws_arc);
         let close = lease.close();
         let result = result?;
         close?;
@@ -216,76 +278,136 @@ pub(super) fn indexed_entities(
     else {
         return Ok(None);
     };
-    entities.sort_by_key(|entity| entity.source_byte_offsets().map(|(start, _)| start));
+    // Word notes start at byte zero in their own part. Unit order puts them after the body.
+    entities.sort_by_key(|entity| match entity.source_range() {
+        crate::domain::Range::Word(range) => Some(u64::from(range.unit_ordinal)),
+        _ => entity.source_byte_offsets().map(|(start, _)| start),
+    });
     Ok(Some((file, entities)))
 }
 
 fn search_store(
     storage: &IndexStore,
     root: &Path,
+    workspace: &Arc<Workspace>,
     paths: &[PathBuf],
     plan: &ripgrep::Plan,
     request: &PatternSearchRequest,
 ) -> EngineResult<SearchResult> {
-    let search_root = request.root.as_deref().unwrap_or(root);
     let mut matcher = ExtractedMatcher::new(plan, request)?;
     let mut result = SearchResult::default();
     for path in paths {
         let Some((file, entities)) = indexed_entities(storage, root, path)? else {
-            result.unavailable.push(path.clone());
+            if is_phase1_supported_docx_path(path) {
+                result.raw_paths.push(path.clone());
+            } else {
+                result.unavailable.push(path.clone());
+            }
             continue;
         };
-        let status = file_freshness_status(root, &file, ContentKind::Text);
-        let mut state = ExtractedFileState::default();
-        let mut entities = entities.into_iter();
-        while !state.stopped
-            && let Some(entity) = entities.next()
-        {
-            if let Content::Text(text) | Content::Code(text) = entity.content() {
-                let source_start = entity
-                    .source_byte_offsets()
-                    .ok_or_else(|| EngineError::internal("Extracted entity has no source offsets"))?
-                    .0;
-                let first = 0..text.len();
-                let (text, spans) =
-                    crate::pipelines::document::continuous_text(&entity, text, entities.as_slice());
-                let hits = matcher.search(&text, source_start, &mut state)?;
-                if hits.is_empty() {
-                    entities.by_ref().take(spans.len()).for_each(drop);
-                    continue;
-                }
-                // Count complete lines in the searched text, including its
-                // last line even if the source lacks a final newline.
-                let mut lines = crate::utils::line_byte_offsets(&text);
-                if !text.ends_with('\n') {
-                    lines.push(text.len());
-                }
-                let remaining = spans.into_iter().zip(entities.by_ref());
-                let (windows, mut selections) = matched_windows(
-                    std::iter::once((first, entity)).chain(remaining),
-                    &hits,
-                    &lines,
-                    request,
-                );
-                result.matches.push(EntityMatches {
-                    relative_path: path.strip_prefix(search_root).unwrap_or(path).to_path_buf(),
-                    hit_offsets: hits
-                        .iter()
-                        .map(|hit| {
-                            source_start.saturating_add(hit.range.start_byte_offset() as u64)
-                        })
-                        .collect(),
-                    path: path.clone(),
-                    status,
-                    source: joined_source(&windows),
-                    windows: keep_selected(windows, &mut selections),
-                    selections,
-                });
-            }
-        }
+        let indexed = Arc::new(IndexedSource {
+            file,
+            workspace: Arc::clone(workspace),
+        });
+        search_document(
+            &mut matcher,
+            request,
+            path,
+            Some(&indexed),
+            entities,
+            &mut result.matches,
+        )?;
     }
     result.truncated = matcher.truncated.load(Ordering::Relaxed);
     Ok(result)
+}
+
+fn search_document(
+    matcher: &mut ExtractedMatcher,
+    request: &PatternSearchRequest,
+    path: &Path,
+    indexed: Option<&Arc<IndexedSource>>,
+    entities: Vec<IndexedEntity>,
+    output: &mut Vec<EntityMatches>,
+) -> EngineResult<()> {
+    let search_root = request.root.as_deref().unwrap_or_else(|| Path::new("."));
+    let status = indexed.map_or(ContextItemStatus::Fresh, |source| {
+        file_freshness_status(
+            source.workspace.source_root(),
+            &source.file,
+            ContentKind::Text,
+        )
+    });
+    let mut state = ExtractedFileState::default();
+    let mut word_offsets = super::word::SearchOffsets::default();
+    let mut entities = entities.into_iter();
+    while !state.stopped
+        && let Some(entity) = entities.next()
+    {
+        // Skip retrieval-only Word proxy entities (alt_text / OMML linear) during `--rg` (T13).
+        if matches!(
+            entity.metadata(),
+            Some(crate::domain::EntityMetadata::Word(word)) if word.retrieval_only
+        ) {
+            continue;
+        }
+        if let Content::Text(text) | Content::Code(text) = entity.content() {
+            let source_start = entity
+                .word_source_map()
+                .map(|map| word_offsets.next(map, entity.metadata()) as u64)
+                .or_else(|| entity.source_byte_offsets().map(|(start, _)| start))
+                .ok_or_else(|| EngineError::internal("Extracted entity has no source offsets"))?;
+            // Exclude synthetic Word table framing separators (`| `, ` | `, ` |`) before matching
+            // and limit accounting so `--rg -F '|'` / `'A | B'` never yield fake hits (D04).
+            let excluded_ranges: Vec<std::ops::Range<usize>> = entity
+                .word_source_map()
+                .map(|map| {
+                    map.parts
+                        .iter()
+                        .filter(|part| {
+                            part.origin == crate::domain::WordFieldOrigin::SyntheticSeparator
+                        })
+                        .map(|part| part.range.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let first = 0..text.len();
+            let (text, spans) =
+                crate::pipelines::document::continuous_text(&entity, text, entities.as_slice());
+            let hits = matcher.search(&text, source_start, &excluded_ranges, &mut state)?;
+            if hits.is_empty() {
+                entities.by_ref().take(spans.len()).for_each(drop);
+                continue;
+            }
+            // Count complete lines in the searched text, including its
+            // last line even if the source lacks a final newline.
+            let mut lines = crate::utils::line_byte_offsets(&text);
+            if !text.ends_with('\n') {
+                lines.push(text.len());
+            }
+            let remaining = spans.into_iter().zip(entities.by_ref());
+            let (windows, mut selections) = matched_windows(
+                std::iter::once((first, entity)).chain(remaining),
+                &hits,
+                &lines,
+                request,
+            );
+            output.push(EntityMatches {
+                relative_path: path.strip_prefix(search_root).unwrap_or(path).to_path_buf(),
+                hit_offsets: hits
+                    .iter()
+                    .map(|hit| source_start.saturating_add(hit.range.start_byte_offset() as u64))
+                    .collect(),
+                path: path.to_path_buf(),
+                status,
+                indexed: indexed.cloned(),
+                source: joined_source(&windows),
+                windows: keep_selected(windows, &mut selections),
+                selections,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Rebase each new suffix once. A separator at the beginning of a window
@@ -425,8 +547,34 @@ pub(super) fn context_items(
     matches: Vec<EntityMatches>,
     request: &PatternSearchRequest,
 ) -> EngineResult<Vec<ContextItem>> {
+    // S05: Cache read-only media handle signers keyed by `(canonical_source_root, storage_generation)`
+    // so cross-workspace `--rg` results sign each item strictly with its own owning workspace key
+    // and identity rather than reusing the first matched workspace's signer.
+    let mut signers: std::collections::HashMap<
+        (PathBuf, Option<String>),
+        Option<crate::api::media::MediaHandleSigner>,
+    > = std::collections::HashMap::new();
     let mut items = Vec::new();
     for mut matched in matches {
+        let signer_key = matched.indexed.as_ref().map(|source| {
+            let ws = &source.workspace;
+            let canon = std::fs::canonicalize(ws.source_root())
+                .unwrap_or_else(|_| ws.source_root().to_path_buf());
+            (canon, ws.storage_generation().map(str::to_owned))
+        });
+        let signer = signer_key.and_then(|key| {
+            let ws_ref = matched
+                .indexed
+                .as_ref()
+                .map(|source| source.workspace.as_ref());
+            signers
+                .entry(key)
+                .or_insert_with(|| {
+                    crate::api::media::MediaHandleSigner::from_workspace_read_only(ws_ref)
+                })
+                .as_ref()
+        });
+
         // Apply the global line limit before assigning shared context. A
         // discarded match must never take context from a retained one.
         matched
@@ -457,7 +605,7 @@ pub(super) fn context_items(
             covered = end;
             let content = window_text(owners(&matched, group), start..end)?;
             for view in preview::bounded(&content, start, group) {
-                items.push(context_item(request, &matched, &view)?);
+                items.push(context_item(request, &matched, &view, signer)?);
             }
         }
     }
@@ -493,10 +641,12 @@ fn window_text(owners: &[Window], span: Range<usize>) -> EngineResult<Cow<'_, st
     Ok(Cow::Owned(content))
 }
 
+#[allow(clippy::too_many_lines)]
 fn context_item(
     request: &PatternSearchRequest,
     matches: &EntityMatches,
     view: &preview::Preview<'_>,
+    media_signer: Option<&crate::api::media::MediaHandleSigner>,
 ) -> EngineResult<ContextItem> {
     let selections = view.hits;
     let owners = owners(matches, selections);
@@ -510,7 +660,7 @@ fn context_item(
     let entity = &owners[0].entity;
     let project = |span| match &matches.source {
         Some(map) => ContentRange::project_pdf(map, span),
-        None => ContentRange::project_text(entity, span),
+        None => ContentRange::project_match_text(entity, span),
     };
     let mut windows: Vec<Range<usize>> = Vec::new();
     for hit in selections {
@@ -535,6 +685,23 @@ fn context_item(
     } else {
         selection.clone()
     };
+    let word_metadata = match entity.metadata() {
+        Some(meta @ crate::domain::EntityMetadata::Word(_)) => Some(meta.clone()),
+        _ => None,
+    };
+    let focus_spans: Vec<_> = selections
+        .iter()
+        .filter(|hit| hit.highlight)
+        .map(|hit| view.clip(&hit.span))
+        .collect();
+    let word_media = matches.indexed.as_ref().map_or_else(Vec::new, |source| {
+        crate::api::media::context_media_for_entity(
+            media_signer,
+            &source.file,
+            entity,
+            &focus_spans,
+        )
+    });
     let mut seen = BTreeSet::new();
     Ok(ContextItem {
         kind: ContextItemKind::LexicalMatch,
@@ -559,13 +726,21 @@ fn context_item(
             .filter(|b| seen.insert((b.page, b.block)))
             .collect(),
         content: view.content.to_owned(),
+        source_page_spans: crate::api::context::result::ContextPageSpan::from_entity_slice(
+            entity,
+            view.span.clone(),
+        ),
+        media: word_media,
+        retrieval_evidence: Vec::new(),
+        embedding_truncated: false,
         outline: None,
         content_role: Some(ContextContentRole::Source),
         status: matches.status,
         score: None,
         matched_by: MatchedBy::Lexical,
-        metadata: None,
-        entity_id: (owners.len() == 1).then(|| entity.id().as_str().to_owned()),
+        metadata: word_metadata,
+        entity_id: (matches.indexed.is_some() && owners.len() == 1)
+            .then(|| entity.id().as_str().to_owned()),
         container: None,
         trace: None,
         query_groups: Vec::new(),

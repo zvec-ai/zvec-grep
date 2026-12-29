@@ -280,21 +280,22 @@ fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
         &endpoint,
     ])?;
     let (mut guard, _) = start_server(&binary, &home, "full", None, configure)?;
-    let check = |refresh: &str| {
+    // A refresh needs a vector route. Keep status polling offline.
+    let check = |route: &str, refresh: &str| {
         run(&[
             "--mode",
             "server",
             "--refresh",
             refresh,
             "--check-workspace",
-            "--fts",
+            route,
             "needle",
         ])
     };
     let wait_until_fresh = || -> std::io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let output = check("off")?;
+            let output = check("--fts", "off")?;
             if output.stderr == b"status: fresh\n" {
                 return Ok(());
             }
@@ -311,8 +312,8 @@ fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
             "--embedding",
             setting,
         ])?;
-        assert_eq!(check("off")?.stderr, b"status: possibly_stale\n");
-        let output = check(refresh)?;
+        assert_eq!(check("--fts", "off")?.stderr, b"status: possibly_stale\n");
+        let output = check("--hybrid", refresh)?;
         if refresh == "wait" {
             assert_eq!(output.stderr, b"status: fresh\n");
         } else {
@@ -321,7 +322,7 @@ fn check_image_watch_repair(refresh: &str) -> Result<(), Box<dyn Error>> {
         }
         Ok(())
     };
-    assert_eq!(check("wait")?.stderr, b"status: fresh\n");
+    assert_eq!(check("--hybrid", "wait")?.stderr, b"status: fresh\n");
     rebuild_and_refresh(MODEL)?;
 
     // Only the replacement watcher can submit this image before the next query.

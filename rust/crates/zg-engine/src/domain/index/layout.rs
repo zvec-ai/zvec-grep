@@ -53,6 +53,10 @@ impl<'a> IndexLayout<'a> {
         self.graph_dir().join("graph.sqlite")
     }
 
+    pub(crate) fn media_db_path(self) -> PathBuf {
+        self.root.join("media.sqlite")
+    }
+
     pub(crate) fn content_dir(self, kind: CollectionKind) -> PathBuf {
         self.root.join(kind.as_str())
     }

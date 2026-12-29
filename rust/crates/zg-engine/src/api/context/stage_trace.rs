@@ -61,6 +61,13 @@ pub(crate) enum StageRange {
         start_byte_offset: usize,
         end_byte_offset: usize,
     },
+    Word {
+        verified_pages: Vec<u32>,
+        coarse_evidence_pages: Vec<u32>,
+        completeness: crate::domain::WordPageCompleteness,
+        start_byte_offset: usize,
+        end_byte_offset: usize,
+    },
 }
 
 impl StageRange {
@@ -73,6 +80,18 @@ impl StageRange {
                 let (start, end) = offsets.unwrap_or_default();
                 Self::Pdf {
                     pages: location.page_numbers(),
+                    start_byte_offset: usize::try_from(start)
+                        .expect("offset originates from in-memory text"),
+                    end_byte_offset: usize::try_from(end)
+                        .expect("offset originates from in-memory text"),
+                }
+            }
+            Range::Word(location) => {
+                let (start, end) = offsets.unwrap_or_default();
+                Self::Word {
+                    verified_pages: location.pages.verified_pages.clone(),
+                    coarse_evidence_pages: location.pages.coarse_evidence_pages.clone(),
+                    completeness: location.pages.completeness,
                     start_byte_offset: usize::try_from(start)
                         .expect("offset originates from in-memory text"),
                     end_byte_offset: usize::try_from(end)

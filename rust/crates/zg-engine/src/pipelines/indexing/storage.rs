@@ -1,6 +1,6 @@
 //! Storage operations used by indexing, with a small seam for pipeline tests.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{
     EngineResult,
@@ -9,6 +9,10 @@ use crate::{
 };
 
 pub(crate) trait IndexStorage: Send + Sync {
+    /// Directory backing this store when persisted on disk (used for content-addressed blobs).
+    fn storage_dir(&self) -> Option<&Path> {
+        None
+    }
     /// Whether writes may carry a walk-time graph.
     fn graph_enabled(&self) -> bool;
     fn is_read_only(&self) -> bool;
@@ -29,6 +33,10 @@ pub(crate) trait IndexStorage: Send + Sync {
 }
 
 impl IndexStorage for IndexStore {
+    fn storage_dir(&self) -> Option<&Path> {
+        Some(self.storage_dir())
+    }
+
     fn graph_enabled(&self) -> bool {
         self.graph_enabled()
     }
