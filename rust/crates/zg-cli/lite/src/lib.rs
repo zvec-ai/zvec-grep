@@ -341,30 +341,21 @@ fn candidate_query(symbol: &str, globs: &[GlobRule]) -> PatternQuery {
         .iter()
         .map(|rule| (rule.pattern.clone(), rule.case_insensitive))
         .collect();
+    // Cap the collection itself: a file of a million matching lines must
+    // not pile up in memory only to be truncated here.
+    query.max_hits_per_file = Some(MAX_HITS_PER_FILE);
     query
 }
 
-/// Converts raw search hits into definition candidates with a per-file cap.
+/// Converts raw search hits into definition candidates.
 fn definition_candidates(hits: &[SearchHit], root: &Path) -> Vec<DefinitionCandidate> {
-    let mut candidates = Vec::new();
-    let mut current: Option<&Path> = None;
-    let mut hits_in_file = 0;
-    for hit in hits {
-        if current != Some(hit.path.as_path()) {
-            current = Some(hit.path.as_path());
-            hits_in_file = 0;
-        }
-        hits_in_file += 1;
-        if hits_in_file > MAX_HITS_PER_FILE {
-            continue;
-        }
-        candidates.push(DefinitionCandidate {
+    hits.iter()
+        .map(|hit| DefinitionCandidate {
             absolute_path: root.join(&hit.path),
             relative_path: hit.path.clone(),
             content: String::from_utf8_lossy(&hit.content).into_owned(),
-        });
-    }
-    candidates
+        })
+        .collect()
 }
 
 /// Writes the plain-text definition report, mirroring the full CLI without color.

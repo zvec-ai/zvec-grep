@@ -27,6 +27,9 @@ use crate::{
 pub struct PatternQuery {
     /// Alternative patterns, as with repeated `-e`.
     pub patterns: Vec<String>,
+    /// At most this many hits collected per file; the file stops being read
+    /// once reached. Unbounded by default, as on the rg command line.
+    pub max_hits_per_file: Option<usize>,
     pub options: SearchOptions,
 }
 
@@ -37,6 +40,7 @@ impl PatternQuery {
         options.search.ban_nul = true;
         Self {
             patterns: vec![pattern.into()],
+            max_hits_per_file: None,
             options,
         }
     }
@@ -54,7 +58,10 @@ pub struct SearchHit {
 }
 
 #[derive(Clone, Default)]
-struct Lines(Vec<SearchHit>);
+struct Lines {
+    hits: Vec<SearchHit>,
+    max_per_file: Option<usize>,
+}
 
 impl Reporter for Lines {
     fn report<M: Matcher>(
@@ -64,19 +71,23 @@ impl Reporter for Lines {
         searcher: &mut Searcher,
         input: Input<'_>,
     ) -> io::Result<SearchResult> {
+        // One report call is one file, so the hits collected so far double
+        // as that file's hit count; the walker drains them after each file.
+        let base = self.hits.len();
+        let max_per_file = self.max_per_file;
         input.search(
             searcher,
             matcher,
             Bytes(|line_number, bytes| {
-                self.0.push(SearchHit {
+                self.hits.push(SearchHit {
                     path: path.to_owned(),
                     line_number,
                     content: bytes.strip_suffix(b"\n").unwrap_or(bytes).to_vec(),
                 });
-                Ok(true)
+                Ok(max_per_file.is_none_or(|maximum| self.hits.len() - base < maximum))
             }),
         )?;
-        Ok(SearchResult::from_match(!self.0.is_empty()))
+        Ok(SearchResult::from_match(!self.hits.is_empty()))
     }
 }
 
@@ -88,6 +99,7 @@ impl Reporter for Lines {
 pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>> {
     let PatternQuery {
         patterns,
+        max_hits_per_file,
         mut options,
     } = query;
     ensure!(
@@ -105,7 +117,10 @@ pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>
     if plan.revision().is_none() && (!plan.matches_possible() || max_filesize == Some(0)) {
         return Ok(Vec::new());
     }
-    let worker = plan.worker(Lines::default())?;
+    let worker = plan.worker(Lines {
+        hits: Vec::new(),
+        max_per_file: max_hits_per_file,
+    })?;
     if plan.revision().is_some() {
         let mut matches = Vec::new();
         if let Some(snapshot) = Snapshot::open(&root, &plan, &paths, &|| false)? {
@@ -114,7 +129,7 @@ pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>
                 worker,
                 |worker, path, data| -> Result<_> {
                     worker.search_bytes(path, data)?;
-                    let lines = &mut worker.printer().0;
+                    let lines = &mut worker.printer().hits;
                     Ok((!lines.is_empty()).then(|| std::mem::take(lines)))
                 },
                 |mut lines| {
@@ -149,7 +164,7 @@ pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>
                     Err(_) => path,
                 };
                 worker.search_reader(label, &mut file)?;
-                hits.append(&mut worker.printer().0);
+                hits.append(&mut worker.printer().hits);
             }
             Ok(())
         },

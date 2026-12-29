@@ -40,6 +40,39 @@ fn queries_are_independent_and_preserve_bytes() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn pattern_search_caps_the_hits_collected_per_file() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    fs::write(
+        root.path().join("a.rs"),
+        "fn needle() {}\n".repeat(6).as_bytes(),
+    )?;
+    fs::write(root.path().join("b.rs"), b"fn needle() {}\n")?;
+
+    let mut query = PatternQuery::new("needle");
+    query.max_hits_per_file = Some(2);
+    let capped = pattern_search(root.path(), query)?;
+    assert_eq!(capped.len(), 3);
+    assert_eq!(
+        capped
+            .iter()
+            .filter(|hit| hit.path == Path::new("a.rs"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        capped.last().map(|hit| hit.path.as_path()),
+        Some(Path::new("b.rs"))
+    );
+
+    // The default stays unbounded, as on the rg command line.
+    assert_eq!(
+        pattern_search(root.path(), PatternQuery::new("needle"))?.len(),
+        7
+    );
+    Ok(())
+}
+
+#[test]
 fn empty_pattern_file_still_checks_the_revision() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     fs::write(root.path().join("patterns"), "")?;
