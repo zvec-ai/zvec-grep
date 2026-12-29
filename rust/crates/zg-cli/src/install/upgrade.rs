@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    FileUpdatePlan, InstallError, Kind, antigravity, copilot_config_path, env_path,
+    FileUpdatePlan, InstallError, Kind, antigravity, copilot_config_path, deepseek, env_path,
     env_path_non_empty, file_plan::resolve_target, grok_home, home_dir, install_theme,
     jsonc_set_path, kiro, omp, parse_json_object, parse_jsonc_object_options, qoder_ide_path,
     resolve_opencode_config, resolve_pi_home, resolve_qwen_home, vscode_config_paths,
@@ -32,6 +32,7 @@ enum Format {
     Jsonc,
     JsoncTrailing,
     Toml,
+    Cordis,
 }
 
 /// Counts displayed after inspecting or upgrading installed integrations.
@@ -321,6 +322,11 @@ fn configuration_files() -> Vec<Result<ConfigFile, InstallError>> {
                 .join("config.toml"),
         ),
         toml(grok_home().join("config.toml")),
+        Ok(ConfigFile {
+            path: deepseek::config_path(),
+            container: "insert",
+            format: Format::Cordis,
+        }),
         json(
             env_path("CLAUDE_CONFIG_DIR")
                 .map_or_else(|| home.join(".claude.json"), |dir| dir.join(".claude.json")),
@@ -406,10 +412,10 @@ fn upgrade_file(
         if !visited.insert(file.container) {
             continue;
         }
-        let (next, count) = if matches!(file.format, Format::Toml) {
-            upgrade_toml(&current, &file.path, launcher, report)
-        } else {
-            upgrade_json(&current, file, launcher, report)
+        let (next, count) = match file.format {
+            Format::Toml => upgrade_toml(&current, &file.path, launcher, report),
+            Format::Cordis => upgrade_cordis(&current, &file.path, launcher, report),
+            _ => upgrade_json(&current, file, launcher, report),
         }
         .map_err(for_file)?;
         if next != current {
@@ -641,6 +647,42 @@ fn replacement_executable(launcher: Option<&Path>) -> Result<String, InstallErro
         .map_or_else(env::current_exe, |path| Ok(path.to_owned()))?
         .to_string_lossy()
         .into_owned())
+}
+
+fn upgrade_cordis(
+    source: &str,
+    path: &Path,
+    launcher: Option<&Path>,
+    report: &mut IntegrationUpgradeReport,
+) -> Result<(String, usize), InstallError> {
+    let document = deepseek::Patch::parse(source)?;
+    let Some(server) = document.server() else {
+        return Ok((source.to_owned(), 0));
+    };
+    let launch = installation_launch("zvec_grep", server, launcher);
+    launch::record(server, &launch, &mut report.launches);
+    note_launch(path, "zvec_grep", &launch, report);
+    let Launch::Update {
+        replace_executable,
+        script,
+        ..
+    } = launch
+    else {
+        return Ok((source.to_owned(), 0));
+    };
+    let mut updated = server.clone();
+    let args = updated["args"]
+        .as_array_mut()
+        .filter(|args| args.len() >= 2)
+        .ok_or_else(|| InstallError::Message("Invalid MCP stdio arguments".to_owned()))?;
+    if script.is_some() {
+        args.remove(0);
+    }
+    args[0] = json!("--server");
+    if replace_executable {
+        updated["command"] = json!(replacement_executable(launcher)?);
+    }
+    Ok((document.edit(Some(&updated.to_string()), false)?, 1))
 }
 
 fn upgrade_json(

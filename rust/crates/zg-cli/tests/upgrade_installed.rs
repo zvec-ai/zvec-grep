@@ -31,6 +31,7 @@ impl Fixture {
         for name in [
             "CODEX_HOME",
             "GROK_HOME",
+            "DSH_HOME",
             "KIRO_HOME",
             "CLAUDE_CONFIG_DIR",
             "QWEN_HOME",
@@ -90,6 +91,93 @@ fn backups(path: &Path) -> Vec<PathBuf> {
                 .contains(".zg-upgrade-")
         })
         .collect()
+}
+
+#[test]
+fn deepseek_launcher_migration_preserves_other_patches_and_backs_up_once() {
+    let fixture = Fixture::new();
+    let original = "# original\n[{id: custom, config: {test: !!js process.env.TEST}}]\n";
+    let path = fixture.write(".dsh/cordis.patch.yml", original);
+    success(
+        &fixture
+            .command()
+            .env("ZVEC_GREP_INSTALL_SKIP_SERVER", "1")
+            .args([
+                "--install",
+                "--target",
+                "deepseek",
+                "--yes",
+                "--mcp-toolset",
+                "full",
+            ])
+            .output()
+            .expect("install"),
+    );
+    let installed = fs::read_to_string(&path).expect("installed");
+    let launcher = fixture.write("stable bin/zg", "");
+    let upgrade = |dry_run| {
+        let mut command = fixture.command();
+        command
+            .args(["--install", "--upgrade-installed", "--launcher"])
+            .arg(&launcher);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        success(&command.output().expect("upgrade"))
+    };
+    assert!(upgrade(true).contains("Would upgrade: 1"));
+    assert!(backups(&path).is_empty());
+    assert_eq!(fs::read_to_string(&path).expect("preview"), installed);
+    assert!(upgrade(false).contains("Upgraded: 1"));
+    let migrated = fs::read_to_string(&path).expect("migrated");
+    assert!(migrated.contains(&json!(launcher).to_string()));
+    assert!(migrated.contains("--mcp-toolset"));
+    assert!(upgrade(false).contains("compatible: 1"));
+    assert_eq!(backups(&path).len(), 1);
+    assert_eq!(
+        fs::read_to_string(&backups(&path)[0]).expect("backup"),
+        installed
+    );
+    success(
+        &fixture
+            .command()
+            .args(["--uninstall", "--target", "dsh", "--yes"])
+            .output()
+            .expect("uninstall"),
+    );
+    assert_eq!(fs::read_to_string(&path).expect("removed"), original);
+}
+
+#[test]
+fn deepseek_upgrade_only_changes_the_launcher_of_a_disabled_client() {
+    let fixture = Fixture::new();
+    let source = r"# preserve the user override
+- insert:
+    - id: zg-managed-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: zvec_grep
+        transport: stdio
+        command: zg # local launcher
+        args: [--server, --stdio]
+        env:
+          CUSTOM: !!js process.env.CUSTOM
+";
+    let path = fixture.write(".dsh/cordis.patch.yml", source);
+    let launcher = fixture.write("new bin/zg", "");
+    success(
+        &fixture
+            .command()
+            .args(["--install", "--upgrade-installed", "--launcher"])
+            .arg(&launcher)
+            .output()
+            .expect("upgrade"),
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("migrated"),
+        source.replace("command: zg", &format!("command: {}", json!(launcher)))
+    );
 }
 
 #[test]

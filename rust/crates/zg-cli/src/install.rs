@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod antigravity;
+mod deepseek;
 mod file_plan;
 mod kiro;
 mod managed_mcp;
@@ -124,10 +125,11 @@ enum Agent {
     Antigravity,
     Kiro,
     Omp,
+    DeepSeek,
 }
 
 impl Agent {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Claude,
         Self::Codex,
         Self::OpenCode,
@@ -141,6 +143,7 @@ impl Agent {
         Self::Antigravity,
         Self::Kiro,
         Self::Omp,
+        Self::DeepSeek,
     ];
 
     const fn label(self) -> &'static str {
@@ -158,6 +161,7 @@ impl Agent {
             Self::Antigravity => "Antigravity",
             Self::Kiro => "Kiro",
             Self::Omp => "Oh My Pi",
+            Self::DeepSeek => "DeepSeek Harness",
         }
     }
 
@@ -176,6 +180,7 @@ impl Agent {
             Self::Antigravity => "antigravity",
             Self::Kiro => "kiro",
             Self::Omp => "omp",
+            Self::DeepSeek => "deepseek",
         }
     }
 }
@@ -667,6 +672,9 @@ fn agents_from_tokens(
             "13" | "omp" | "ohmypi" | "oh-my-pi" => {
                 selected.insert(Agent::Omp);
             }
+            "14" | "deepseek" | "dsh" | "deepseek-harness" => {
+                selected.insert(Agent::DeepSeek);
+            }
             _ => {
                 return Err(InstallError::Message(format!(
                     "Unknown install target: {token}"
@@ -734,6 +742,7 @@ fn detect_agents() -> BTreeSet<Agent> {
                     || executable_available("kiro")
                     || kiro::home().is_dir()
             }
+            Agent::DeepSeek => executable_available("dsh") || deepseek::home().is_dir(),
         })
         .collect()
 }
@@ -866,6 +875,7 @@ fn install_agent(
         Agent::Antigravity => return antigravity::install(plan, options),
         Agent::Kiro => return kiro::install(plan, options),
         Agent::Omp => return omp::install(plan, options),
+        Agent::DeepSeek => return deepseek::install(plan, options),
     }?;
     Ok(AgentInstallResult::default())
 }
@@ -885,6 +895,7 @@ fn uninstall_agent(plan: &mut FileUpdatePlan, agent: Agent) -> Result<(), Instal
         Agent::Antigravity => antigravity::uninstall(plan),
         Agent::Kiro => kiro::uninstall(plan),
         Agent::Omp => omp::uninstall(plan),
+        Agent::DeepSeek => deepseek::uninstall(plan),
     }
 }
 

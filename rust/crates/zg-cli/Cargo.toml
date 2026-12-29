@@ -26,6 +26,7 @@ hex = "0.4.3"
 ripgrep.workspace = true
 same-file.workspace = true
 serde = { workspace = true, features = ["derive"] }
+serde-saphyr.workspace = true
 # Configuration objects can contain first-match rules whose order must survive edits.
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true

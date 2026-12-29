@@ -541,11 +541,11 @@ Environment:
 See zg --help environment for daemon startup scope.";
 
 const INSTALL_HELP: &str = r"Usage:
-  zg --install [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|kiro|omp|all|auto] [--mcp-transport stdio|http] [--mcp-toolset agent|full] [--yes] [--force]
+  zg --install [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|kiro|omp|deepseek|all|auto] [--mcp-transport stdio|http] [--mcp-toolset agent|full] [--yes] [--force]
   zg --install --upgrade-installed [--dry-run]
 
 Options:
-  --target <agent>                  codex, claude, qwen, qoder, opencode, cursor, copilot, vscode, grok, pi, antigravity, kiro, omp, auto, or all; repeatable
+  --target <agent>                  codex, claude, qwen, qoder, opencode, cursor, copilot, vscode, grok, pi, antigravity, kiro, omp, deepseek, auto, or all; repeatable
   --mcp-transport <stdio|http>      MCP connection mode (default: stdio)
   --mcp-toolset <agent|full>        Daemon MCP toolset (default: agent)
   --mcp-tool-timeout <seconds>      MCP tool timeout where supported (default: 600)
@@ -588,14 +588,17 @@ The kiro target (also kiro-cli or kiro-ide) configures Kiro CLI and IDE in
 ~/.kiro/settings/mcp.json and ~/.kiro/steering/zvec-grep.md. Set KIRO_HOME
 to an absolute profile directory for a separate CLI profile. Use HTTPS for
 remote servers. The IDE may ask you to approve the token environment variable.
+The deepseek target (aliases: dsh, deepseek-harness) adds a DeepSeek Harness
+MCP client to ~/.dsh/cordis.patch.yml for all profiles and guidance to
+~/.dsh/AGENTS.md. DSH_HOME overrides this directory.
 
 Interactive setup detects supported agents, configures stdio by default, and
 starts the shared daemon. In stdio mode an agent reconnect also starts the
 daemon automatically after a reboot. HTTP users manage later daemon restarts.
 Codex, Claude Code, Qwen Code, Qoder CLI, OpenCode, Copilot, VS Code,
-Grok Build, Pi, Oh My Pi, Antigravity, and Kiro receive managed guidance.
-Qoder IDE has no supported global Rules file, so only its MCP configuration
-is managed.
+Grok Build, Pi, Oh My Pi, Antigravity, Kiro, and DeepSeek Harness receive
+managed guidance. Qoder IDE has no supported global Rules file, so only its
+MCP configuration is managed.
 Codex and Claude Code receive local tool pre-approval. Grok Build receives
 pre-approval through its permission rules unless the configuration already
 defines a [permission] table. Remote Embedding
@@ -604,9 +607,10 @@ use. Restart the agent or open a new session after installation. This does not
 install the npm package.";
 
 const UNINSTALL_HELP: &str = r"Usage:
-  zg --uninstall [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|kiro|omp|all|auto] [--yes]
+  zg --uninstall [--target codex|claude|qwen|qoder|opencode|cursor|copilot|vscode|grok|pi|antigravity|kiro|omp|deepseek|all|auto] [--yes]
 
-Use --target agy as a shorthand for --target antigravity.
+Use --target agy as a shorthand for --target antigravity and --target dsh
+for --target deepseek.
 Use --target kiro to remove the managed MCP entry and steering block from
 the same KIRO_HOME profile used for installation (default ~/.kiro).
 Use --target omp or --target ohmypi for Oh My Pi. Keep its AGENTS.md block
@@ -813,6 +817,7 @@ Advanced:
 Agent integration paths:
   CODEX_HOME            Codex configuration directory used by zg --install
   CLAUDE_CONFIG_DIR     Claude configuration directory used by zg --install
+  DSH_HOME              DeepSeek Harness home for agent integrations (default: ~/.dsh)
   GROK_HOME             Grok Build configuration directory used by zg --install
   KIRO_HOME             Global MCP and steering directory for Kiro CLI profiles
   PI_CODING_AGENT_DIR   Agent directory for Pi and the default Oh My Pi profile

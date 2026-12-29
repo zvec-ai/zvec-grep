@@ -6,6 +6,7 @@ use tempfile::TempDir;
 fn zg() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zg"));
     command
+        .env_remove("DSH_HOME")
         .env_remove("KIRO_HOME")
         .env("ZVEC_GREP_INSTALL_SKIP_SERVER", "1")
         .env("NO_COLOR", "1");
@@ -258,7 +259,7 @@ fn omp_detects_the_executable_and_respects_profile_precedence() {
     assert!(home.join("~/literal/mcp.json").is_file());
 }
 
-fn kiro_command(home: &Path, action: &str, target: &str) -> Command {
+fn agent_command(home: &Path, action: &str, target: &str) -> Command {
     let mut command = zg();
     command
         .args([action, "--target", target, "--yes"])
@@ -268,6 +269,234 @@ fn kiro_command(home: &Path, action: &str, target: &str) -> Command {
         .env("ZVEC_GREP_HOME", home.join("runtime"))
         .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9912/mcp");
     command
+}
+
+#[test]
+fn deepseek_installs_both_transports_and_restores_the_home_patch() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let dir = home.join("custom");
+    let config = dir.join("cordis.patch.yml");
+    let guidance = dir.join("AGENTS.md");
+    fs::create_dir(&dir).expect("custom home");
+    let original = "\u{feff}# 设置\n- id: mcp-manager\n  config:\n    servers:\n      other: {transport: stdio, command: other}\n- id: custom\n  config: {value: !!js process.env.CUSTOM}\n";
+    let rules = "\u{feff}# My rules\r\n";
+    fs::write(&config, original).expect("patch");
+    fs::write(&guidance, rules).expect("guidance");
+    let run = |action, target| {
+        let mut command = agent_command(home, action, target);
+        command.env("DSH_HOME", "~/custom");
+        command
+    };
+    for name in ["deepseek", "14", "deepseek-harness"] {
+        let output = run_ok(run("--install", name).args(["--mcp-toolset", "full"]));
+        assert!(output.contains("DeepSeek Harness"));
+        let patch = fs::read_to_string(&config).expect("installed");
+        assert_eq!(patch.matches("@deepseek-ai/dsh-mcp-client").count(), 1);
+        assert!(
+            patch
+                .contains(r#""command":"zg","args":["--server","--stdio","--mcp-toolset","full"]"#)
+        );
+        assert!(patch.contains(r#""toolCallTimeoutMs":600000"#));
+        assert!(patch.contains("!!js process.env.CUSTOM"));
+    }
+    let instructions = fs::read_to_string(&guidance).expect("instructions");
+    assert_eq!(instructions.matches("ZVEC_GREP_START").count(), 1);
+    assert!(instructions.contains("mcp__zvec_grep__zvec_grep_search"));
+    run_ok(
+        run("--install", "dsh")
+            .env("TEST_TOKEN", "not-for-config")
+            .args([
+                "--mcp-transport",
+                "http",
+                "--mcp-tool-timeout",
+                "17",
+                "--mcp-token-env",
+                "TEST_TOKEN",
+            ]),
+    );
+    let http = fs::read_to_string(&config).expect("http");
+    assert!(http.contains(r#""transport":"streamable-http","url":"http://127.0.0.1:9912/mcp""#));
+    assert!(http.contains(r#""toolCallTimeoutMs":17000"#));
+    assert!(http.contains("!!js") && http.contains("process.env.TEST_TOKEN"));
+    assert!(!http.contains("not-for-config") && !http.contains("--stdio"));
+    run_ok(&mut run("--install", "dsh"));
+    let stdio = fs::read_to_string(&config).expect("stdio");
+    assert!(!stdio.contains("TEST_TOKEN") && !stdio.contains("streamable-http"));
+    for _ in 0..2 {
+        run_ok(&mut run("--uninstall", "dsh"));
+        assert_eq!(fs::read_to_string(&config).expect("patch"), original);
+        assert_eq!(fs::read_to_string(&guidance).expect("rules"), rules);
+    }
+    assert!(!home.join(".dsh").exists());
+}
+
+#[test]
+fn deepseek_reinstall_keeps_disabled_clients_and_same_endpoint_headers() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let dir = home.join(".dsh");
+    fs::create_dir(&dir).expect("config directory");
+    let config = dir.join("cordis.patch.yml");
+    let original = r"- insert:
+    - id: zg-managed-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: zvec_grep
+        transport: streamable-http
+        url: http://127.0.0.1:9912/mcp
+        toolCallTimeoutMs: 1000 # user note
+        headers:
+          X-Custom: !!js process.env.CUSTOM
+";
+    fs::write(&config, original).expect("patch");
+    let mut http = agent_command(home, "--install", "deepseek");
+    http.args(["--mcp-transport", "http"]);
+    run_ok(&mut http);
+    assert_eq!(
+        fs::read_to_string(&config).expect("reinstall"),
+        original.replace("1000", "600000")
+    );
+    http.args(["--mcp-token-env", "NEW_TOKEN"]);
+    run_ok(&mut http);
+    let with_token = fs::read_to_string(&config).expect("with token");
+    assert!(with_token.contains("X-Custom: !!js process.env.CUSTOM"));
+    assert!(
+        with_token.contains("Authorization: !!js") && with_token.contains("process.env.NEW_TOKEN")
+    );
+    let mixed = with_token.replace("Authorization:", "aUThorization:");
+    fs::write(&config, mixed.replace("NEW_TOKEN", "OLD_TOKEN")).expect("old token");
+    run_ok(&mut http);
+    assert_eq!(fs::read_to_string(&config).expect("rotated token"), mixed);
+    run_ok(http.env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9913/mcp"));
+    let changed = fs::read_to_string(&config).expect("changed endpoint");
+    assert!(changed.contains("disabled: true") && !changed.contains("X-Custom"));
+    let oauth = original.replace(
+        "        headers:",
+        "        oauth: {credentialKey: mcp-client/zg}\n        headers:",
+    );
+    fs::write(&config, &oauth).expect("OAuth config");
+    let error = http
+        .env("ZVEC_GREP_SERVER_URL", "http://127.0.0.1:9912/mcp")
+        .output()
+        .expect("reject conflicting authentication");
+    assert!(!error.status.success() && String::from_utf8_lossy(&error.stderr).contains("OAuth"));
+    assert_eq!(fs::read_to_string(&config).expect("unchanged"), oauth);
+}
+
+#[test]
+fn deepseek_inline_patch_separators_ignore_punctuation_in_comments() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let dir = home.join(".dsh");
+    fs::create_dir(&dir).expect("config directory");
+    let config = dir.join("cordis.patch.yml");
+    for original in ["[] # profiles [work]\n", "[ # note,\n {id: other}]\n"] {
+        fs::write(&config, original).expect("patch");
+        for _ in 0..2 {
+            run_ok(&mut agent_command(home, "--install", "deepseek"));
+        }
+        run_ok(&mut agent_command(home, "--uninstall", "deepseek"));
+        assert_eq!(fs::read_to_string(&config).expect("uninstalled"), original);
+    }
+}
+
+#[test]
+fn deepseek_rejects_invalid_or_conflicting_entries_without_touching_guidance() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let dir = home.join(".dsh");
+    let config = dir.join("cordis.patch.yml");
+    let guidance = dir.join("AGENTS.md");
+    fs::create_dir(&dir).expect("home");
+    let foreign = "- insert:\n    - id: mine\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: {serverName: zvec_grep, transport: stdio, command: custom}\n";
+    for original in ["invalid: [", "not: a-list", foreign] {
+        fs::write(&config, original).expect("patch");
+        let result = agent_command(home, "--install", "deepseek")
+            .output()
+            .expect("install");
+        assert!(!result.status.success());
+        assert_eq!(fs::read_to_string(&config).expect("patch"), original);
+        assert!(!guidance.exists());
+    }
+    run_ok(&mut agent_command(home, "--uninstall", "deepseek"));
+    assert_eq!(fs::read_to_string(&config).expect("patch"), foreign);
+    run_ok(agent_command(home, "--install", "deepseek").arg("--force"));
+    assert!(
+        !fs::read_to_string(&config)
+            .expect("patch")
+            .contains("custom")
+    );
+    run_ok(&mut agent_command(home, "--uninstall", "deepseek"));
+    assert_eq!(fs::read_to_string(&config).expect("patch").trim(), "[]");
+}
+
+#[test]
+fn deepseek_unpaired_guidance_blocks_changes_to_all_selected_profiles() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let profile = home.join(".dsh");
+    let guidance = profile.join("AGENTS.md");
+    let config = profile.join("cordis.patch.yml");
+    let other = home.join(".kiro/settings/mcp.json");
+    let rules = "User rules\r\n<!-- ZVEC_GREP_START -->\r\n";
+    fs::create_dir(&profile).expect("profile");
+    for action in ["--install", "--uninstall"] {
+        if action == "--uninstall" {
+            fs::write(&guidance, "User rules\r\n").expect("valid rules");
+            run_ok(&mut agent_command(home, "--install", "kiro,dsh"));
+        }
+        fs::write(&guidance, rules).expect("incomplete block");
+        let original = fs::read(&config).ok();
+        let previous = fs::read(&other).ok();
+        let output = agent_command(home, action, "kiro,dsh")
+            .output()
+            .expect("run");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("AGENTS.md"));
+        assert_eq!(
+            fs::read_to_string(&guidance).expect("unchanged rules"),
+            rules
+        );
+        assert_eq!(fs::read(&config).ok(), original);
+        assert_eq!(fs::read(&other).ok(), previous);
+    }
+}
+
+#[test]
+fn deepseek_auto_detects_the_launcher_and_then_the_default_home() {
+    let temp = TempDir::new().expect("temporary home");
+    let home = temp.path();
+    let launcher = home.join(format!("dsh{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&launcher, "").expect("launcher");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("permissions");
+    }
+    let auto = |action| {
+        let mut command = agent_command(home, action, "auto");
+        command
+            .env("PATH", home)
+            .env("PATHEXT", ".EXE")
+            .env("DSH_HOME", "   ")
+            .env("QODER_IDE_EXECUTABLE", home.join("missing"))
+            .env("VSCODE_USER_DIR", home.join("vscode"))
+            .env("GROK_HOME", home.join(".grok"))
+            .env("PI_CODING_AGENT_DIR", home.join(".pi"));
+        command
+    };
+    run_ok(&mut auto("--install"));
+    let config = home.join(".dsh/cordis.patch.yml");
+    assert!(
+        fs::read_to_string(&config)
+            .expect("installed")
+            .contains("zvec_grep")
+    );
+    fs::remove_file(&launcher).expect("remove launcher");
+    run_ok(&mut auto("--uninstall"));
+    assert_eq!(fs::read_to_string(&config).expect("removed").trim(), "[]");
 }
 
 #[test]
@@ -285,7 +514,7 @@ fn kiro_manages_one_server_and_steering_block_across_aliases() {
 
     for target in ["kiro", "kiro-ide", "kiro-cli", "12"] {
         let output =
-            run_ok(kiro_command(home, "--install", target).args(["--mcp-toolset", "full"]));
+            run_ok(agent_command(home, "--install", target).args(["--mcp-toolset", "full"]));
         assert!(output.contains("✓ Kiro"));
         assert_eq!(
             json(&config)["mcpServers"]["zvec_grep"],
@@ -298,7 +527,7 @@ fn kiro_manages_one_server_and_steering_block_across_aliases() {
     assert_eq!(installed.matches("## zvec-grep\n").count(), 1);
     assert!(installed.contains("mcp_zvec_grep_zvec_grep_search"));
     for _ in 0..2 {
-        run_ok(&mut kiro_command(home, "--uninstall", "kiro"));
+        run_ok(&mut agent_command(home, "--uninstall", "kiro"));
         assert_eq!(json(&config), original);
         assert_eq!(fs::read_to_string(&guidance).expect("rules"), rules);
     }
@@ -311,7 +540,7 @@ fn kiro_scopes_authentication_and_tool_approvals_to_the_endpoint() {
     let profile = home.join("work profile");
     let config = profile.join("settings/mcp.json");
     let command = |action| {
-        let mut command = kiro_command(home, action, "kiro");
+        let mut command = agent_command(home, action, "kiro");
         command.env("KIRO_HOME", &profile);
         command
     };
@@ -377,7 +606,7 @@ fn kiro_does_not_transfer_wildcard_approvals_to_a_new_server() {
     let temporary = TempDir::new().expect("tempdir");
     let home = temporary.path();
     let config = home.join(".kiro/settings/mcp.json");
-    let mut install = kiro_command(home, "--install", "kiro");
+    let mut install = agent_command(home, "--install", "kiro");
     run_ok(&mut install);
 
     for url in ["https://one.test/mcp", "https://two.test/mcp"] {
@@ -389,7 +618,7 @@ fn kiro_does_not_transfer_wildcard_approvals_to_a_new_server() {
         run_ok(&mut install);
         assert_eq!(json(&config), settings);
 
-        install = kiro_command(home, "--install", "kiro");
+        install = agent_command(home, "--install", "kiro");
         install
             .args(["--mcp-transport", "http"])
             .env("ZVEC_GREP_SERVER_URL", url);
@@ -410,7 +639,7 @@ fn kiro_rejects_invalid_remote_endpoints_before_configuring_the_profile() {
         "http://example.test/mcp",
         "https://user:password@example.test/mcp",
     ] {
-        let output = kiro_command(home, "--install", "cursor,kiro")
+        let output = agent_command(home, "--install", "cursor,kiro")
             .env("CURSOR_CONFIG_DIR", home.join(".cursor"))
             .args(["--mcp-transport", "http"])
             .env("ZVEC_GREP_SERVER_URL", endpoint)
@@ -437,11 +666,11 @@ fn invalid_kiro_config_leaves_other_targets_and_user_guidance_untouched() {
 
     for action in ["--install", "--uninstall"] {
         if action == "--uninstall" {
-            run_ok(&mut kiro_command(home, "--install", "agy"));
+            run_ok(&mut agent_command(home, "--install", "agy"));
         }
         let original = fs::read(&rules).expect("original rules");
         let previous = fs::read(&config).ok();
-        let output = kiro_command(home, action, "agy,kiro")
+        let output = agent_command(home, action, "agy,kiro")
             .output()
             .expect("run");
         assert!(!output.status.success());
@@ -460,7 +689,7 @@ fn kiro_rejects_a_conflicting_tool_namespace_even_with_force() {
     let original = r#"{"mcpServers":{"zvec-grep":{"command":"zg","args":["--server","--stdio"]}}}"#;
     fs::create_dir_all(config.parent().expect("parent")).expect("settings");
     fs::write(&config, original).expect("config");
-    let output = kiro_command(home, "--install", "kiro")
+    let output = agent_command(home, "--install", "kiro")
         .arg("--force")
         .output()
         .expect("run");
@@ -479,15 +708,15 @@ fn kiro_rejects_ambiguous_edits_and_respects_unmanaged_entries() {
     fs::create_dir_all(config.parent().expect("parent")).expect("settings");
     let foreign = r#"{"mcpServers":{"zvec_grep":{"command":"zg","args":["--server","--stdio"]}}}"#;
     fs::write(&config, foreign).expect("unmanaged server");
-    let output = kiro_command(home, "--install", "kiro")
+    let output = agent_command(home, "--install", "kiro")
         .output()
         .expect("run");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--force"));
-    run_ok(&mut kiro_command(home, "--uninstall", "kiro"));
+    run_ok(&mut agent_command(home, "--uninstall", "kiro"));
     assert_eq!(fs::read_to_string(&config).expect("config"), foreign);
     assert!(!guidance.exists());
-    run_ok(kiro_command(home, "--install", "kiro").arg("--force"));
+    run_ok(agent_command(home, "--install", "kiro").arg("--force"));
     let rules = fs::read(&guidance).expect("rules");
     for source in [
         "{invalid",
@@ -497,7 +726,7 @@ fn kiro_rejects_ambiguous_edits_and_respects_unmanaged_entries() {
     ] {
         fs::write(&config, source).expect("invalid config");
         for action in ["--install", "--uninstall"] {
-            let mut command = kiro_command(home, action, "kiro");
+            let mut command = agent_command(home, action, "kiro");
             if action == "--install" {
                 command.arg("--force");
             }
