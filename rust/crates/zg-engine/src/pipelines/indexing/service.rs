@@ -61,7 +61,7 @@ use super::{
     input_budget::embedding_input_budget,
     pipeline::{
         IndexEmbeddingRuntime, IndexingContext, TimedScan, get_workspace_index_status,
-        index_workspace_with_snapshot, workspace_index_status_from_files,
+        index_workspace_with_snapshot_and_files_digest, workspace_index_status_from_files,
     },
 };
 
@@ -75,6 +75,8 @@ pub(crate) struct WorkspaceIndexService {
     fragment_count_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     fail_fragment_count: bool,
+    #[cfg(test)]
+    resolution_sweeps: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl WorkspaceIndexService {
@@ -88,6 +90,8 @@ impl WorkspaceIndexService {
             fragment_count_reads: Arc::default(),
             #[cfg(test)]
             fail_fragment_count: false,
+            #[cfg(test)]
+            resolution_sweeps: Arc::default(),
         }
     }
 
@@ -456,7 +460,7 @@ impl WorkspaceIndexService {
             })
         });
         // Keep the indexing future out of the stack frame of queries that refresh.
-        let result = Box::pin(index_workspace_with_snapshot(
+        let result = Box::pin(index_workspace_with_snapshot_and_files_digest(
             &IndexingContext {
                 workspace,
                 storage: &writer.session.storage,
@@ -478,20 +482,64 @@ impl WorkspaceIndexService {
         // whose zvec side has already been published. The sweep honors the
         // pass's signal, so a cancelled pass stops resolving, keeps the
         // remaining references queued, and releases this writer below.
-        let result = result.inspect(|_indexed| {
+        let result = result.and_then(|(indexed, unchanged_files_digest)| {
+            if !writer.session.storage.graph_enabled() {
+                return Ok(indexed);
+            }
+            let mut needs_sweep = rebuilding
+                || indexed.files_added > 0
+                || indexed.files_modified > 0
+                || indexed.files_pending > 0
+                || indexed.files_deleted > 0;
             // An incremental pass patches the previous graph: rows it resolved
             // in an earlier pass are invisible to the sweep, so a changed name
             // candidate set or import path would never reach them. Requeue
-            // them first. A rebuild writes a fresh graph and has none.
-            if !rebuilding {
+            // them first. A rebuild writes a fresh staging graph and has none,
+            // so clear the stale evidence accumulated during the build instead;
+            // fail the rebuild if clearing fails so stale evidence is never
+            // published into the active generation.
+            if rebuilding {
+                writer.session.storage.clear_stale_resolutions()?;
+            } else {
                 match writer.session.storage.requeue_stale_resolutions() {
                     Ok(0) => {}
-                    Ok(requeued) => tracing::debug!(requeued, "requeued stale references"),
+                    Ok(requeued) => {
+                        needs_sweep = true;
+                        tracing::debug!(requeued, "requeued stale references");
+                    }
                     Err(error) => {
+                        needs_sweep = true;
                         tracing::warn!(%error, "reference requeue failed; resolutions stay stale");
                     }
                 }
             }
+            if !needs_sweep {
+                needs_sweep = match super::graph_resolver::needs_resolution_sweep_with_files_digest(
+                    &writer.session.storage,
+                    Some(workspace.source_root()),
+                    unchanged_files_digest.as_deref(),
+                    options.signal.as_ref(),
+                ) {
+                    Ok(needed) => needed,
+                    Err(error) if error.code() == EngineError::CANCELLED => {
+                        tracing::debug!(%error, "graph sweep check stopped for cancellation");
+                        return Ok(indexed);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "graph sweep check failed; running full sweep");
+                        true
+                    }
+                };
+            }
+            if !needs_sweep {
+                tracing::debug!(
+                    "skipping graph resolution sweep; no workspace or resolver changes"
+                );
+                return Ok(indexed);
+            }
+            #[cfg(test)]
+            self.resolution_sweeps
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             match super::graph_resolver::resolve_pending(
                 &writer.session.storage,
                 Some(workspace.source_root()),
@@ -507,6 +555,7 @@ impl WorkspaceIndexService {
                     tracing::warn!(%error, "graph resolution sweep failed; references stay pending");
                 }
             }
+            Ok(indexed)
         });
         #[cfg(test)]
         let result = result.and_then(|indexed| {
@@ -5070,5 +5119,211 @@ mod tests {
             !super::directory_exists(rebuilt.layout().index_dir()).expect("storage was deleted")
         );
         models.close();
+    }
+
+    fn start_mock_embedding_server() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_server.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let (header_end, content_length) = loop {
+                    let n = stream.read(&mut buf).expect("read request");
+                    if n == 0 {
+                        break (0, 0);
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .expect("content-length")
+                            .trim()
+                            .parse::<usize>()
+                            .expect("usize");
+                        break (end + 4, len);
+                    }
+                };
+                if content_length == 0 {
+                    continue;
+                }
+                while request.len() < header_end + content_length {
+                    let n = stream.read(&mut buf).expect("read body");
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request[header_end..header_end + content_length])
+                        .expect("json body");
+                let count = body["input"].as_array().expect("inputs").len();
+                let dim =
+                    usize::try_from(body["dimensions"].as_u64().expect("dimensions")).expect("dim");
+                let data: Vec<_> = (0..count)
+                    .map(|index| serde_json::json!({ "index": index, "embedding": vec![0.1_f32; dim] }))
+                    .collect();
+                let payload =
+                    serde_json::to_vec(&serde_json::json!({ "data": data })).expect("json");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .expect("write headers");
+                stream.write_all(&payload).expect("write body");
+            }
+        });
+        (address, stop, server)
+    }
+
+    fn workspace_graph_db_path(root: &Path) -> PathBuf {
+        let layout = WorkspaceLayout::new(root).expect("layout");
+        let workspace = super::read_workspace_manifest(root, &layout)
+            .expect("manifest")
+            .expect("workspace");
+        workspace.layout().index_dir().join("graph/graph.sqlite")
+    }
+
+    fn stale_name_count(root: &Path) -> i64 {
+        let conn = rusqlite::Connection::open(workspace_graph_db_path(root)).expect("graph db");
+        conn.query_row("SELECT count(*) FROM zg_stale_names", [], |row| row.get(0))
+            .expect("count stale names")
+    }
+
+    fn assert_zero_mutations(indexed: &crate::IndexResult) {
+        assert_eq!(
+            (
+                indexed.files_added,
+                indexed.files_modified,
+                indexed.files_deleted,
+                indexed.files_pending
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn full_build_clears_stale_names_and_unchanged_incremental_pass_skips_sweep() {
+        use std::net::TcpStream;
+        use std::sync::atomic::Ordering;
+
+        let (address, stop, server) = start_mock_embedding_server();
+        let directory = tempdir().expect("workspace");
+        let root = directory.path();
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn foo() { bar(); unknown_external(); }\npub fn bar() {}\npub fn baz() {}\n",
+        )
+        .expect("write source");
+
+        let service = WorkspaceIndexService::new();
+        let models = ModelRuntimeManager::new();
+        let mut options = IndexOptions {
+            root: Some(root.to_path_buf()),
+            graph_indexing: Some(true),
+            allow_remote: true,
+            api_key: Some("local-test-key".into()),
+            endpoint: Some(format!("http://{address}/embeddings")),
+            embedding: Some(EmbeddingModelSpec {
+                reference: "qwen/text-embedding-v4".into(),
+                revision: None,
+                cache_dir: None,
+                endpoint: None,
+                device: Device::Auto,
+            }),
+            ..IndexOptions::default()
+        };
+
+        // 1. Initial build (rebuilding = true) clears zg_stale_names and completes 1 sweep.
+        let initial = service
+            .index(&models, options.clone())
+            .await
+            .expect("build");
+        assert_eq!((initial.files_added, initial.files_failed), (1, 0));
+        assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 1);
+        assert_eq!(stale_name_count(root), 0);
+
+        // 2. A 0-change incremental rescan skips resolve_pending completely.
+        let mut incremental = IndexOptions {
+            root: Some(root.to_path_buf()),
+            allow_remote: true,
+            api_key: Some("local-test-key".into()),
+            changes: vec![crate::api::index::options::WorkspaceChange::Rescan],
+            ..IndexOptions::default()
+        };
+        let noop = service
+            .index(&models, incremental.clone())
+            .await
+            .expect("0-change rescan");
+        assert_zero_mutations(&noop);
+        assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 1);
+
+        // 2b. An mtime-only touch (same bytes, snapshot refreshed to Unchanged)
+        // also skips resolve_pending and reuses the canonical file-store digest.
+        let lib_path = root.join("lib.rs");
+        let existing_bytes = std::fs::read(&lib_path).expect("read lib.rs");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&lib_path, existing_bytes).expect("rewrite identical bytes");
+        let mtime_only = service
+            .index(&models, incremental.clone())
+            .await
+            .expect("mtime-only rescan");
+        assert_zero_mutations(&mtime_only);
+        assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 1);
+
+        // 3. Clearing the completion marker (simulating a previously interrupted sweep)
+        // forces the next 0-change pass to finish resolving and re-mark completion.
+        rusqlite::Connection::open(workspace_graph_db_path(root))
+            .expect("graph db")
+            .execute(
+                "DELETE FROM zg_resolver_state WHERE key = 'sweep_complete'",
+                [],
+            )
+            .expect("clear completion marker");
+        service
+            .index(&models, incremental.clone())
+            .await
+            .expect("recovery");
+        assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 2);
+        service
+            .index(&models, incremental.clone())
+            .await
+            .expect("settled");
+        assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 2);
+
+        // 4. Explicit --rebuild also clears zg_stale_names before publication.
+        options.rebuild = true;
+        service.index(&models, options).await.expect("rebuild");
+        assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 3);
+        assert_eq!(stale_name_count(root), 0);
+        incremental.changes.clear();
+        service.index(&models, incremental).await.expect("noop");
+        assert_eq!(service.resolution_sweeps.load(Ordering::Acquire), 3);
+
+        models.close();
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(address);
+        server.join().expect("server thread");
     }
 }

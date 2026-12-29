@@ -22,7 +22,7 @@ The contract is a correct, visible target or an unresolved call when evidence is
 
 Additional project-reader unit cases cover normalized identity, matching versus unrelated changes, ordering, disabled metadata and unknown expressions. Integration checks reopen persisted stores. Incremental source and project changes must agree with rebuilds.
 
-After a rebuild, the regression harness runs an unchanged incremental pass and asserts that no files were added or modified. This consumes rebuild-time invalidation evidence before the next mutation, so a stale name from setup cannot hide a missing dependency.
+Rebuilds clear rebuild-time invalidation evidence before publishing, so the regression harness queries the reopened store directly without a post-rebuild settle pass; a subsequent single-file mutation only invalidates what that mutation changed, so setup names cannot hide a missing dependency.
 
 No full MSBuild evaluation, compiler type inference, ordinary namespace-import or inheritance resolution is promised. Unknown pattern types still declare names; unknown configuration must not become evidence of visibility. Invalid references to top-level locals and calls on unknown pattern types are deliberate negative fixtures, not compilable programs.
 
