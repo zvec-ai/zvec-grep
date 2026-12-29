@@ -6810,6 +6810,7 @@ dependencies = [
  "cc",
  "clap",
  "crossterm",
+ "hex",
  "llama-cpp-sys-2",
  "ripgrep",
  "rustix",
@@ -6973,7 +6974,7 @@ dependencies = [
 
 [[package]]
 name = "zg-lite"
-version = "0.3.1"
+version = "0.0.1"
 dependencies = [
  "serde_json",
  "tempfile",

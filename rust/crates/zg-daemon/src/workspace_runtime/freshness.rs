@@ -268,6 +268,16 @@ impl WorkspaceRuntime {
         .then_some(state.reconciled_epoch)
     }
 
+    #[cfg(test)]
+    pub(super) fn pending_proofs(&self) -> usize {
+        lock(&self.freshness).jobs.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn required_epoch(&self) -> u64 {
+        lock(&self.freshness).required_epoch
+    }
+
     pub(super) fn submit_tracked(
         &self,
         scheduler: &IndexJobScheduler,
@@ -282,6 +292,7 @@ impl WorkspaceRuntime {
         let full_epoch = (reason == JobReason::Watch && full).then_some(state.required_epoch);
         let submitted = match scheduler.submit(self.canonical_root.clone(), options, reason) {
             Ok(submitted) => submitted,
+            Err(SchedulerError::Cancelled) => return Err(SchedulerError::Cancelled),
             Err(error) => {
                 // A later narrow batch cannot repair changes rejected by the queue.
                 state.required_epoch += 1;
@@ -292,6 +303,10 @@ impl WorkspaceRuntime {
                 return Err(error);
             }
         };
+        if reason == JobReason::Manual {
+            state.required_epoch += 1;
+            self.invalidate_status();
+        }
         if !submitted.reused || submitted.job.state == JobState::Queued {
             let status_epoch = {
                 let mut cache = lock(&self.index_status);

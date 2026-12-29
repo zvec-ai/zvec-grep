@@ -63,7 +63,7 @@ export async function stageVerificationMetadata({ release, tarballRoot, destinat
   }
 }
 
-export async function collectRelease({ manifest, version, tarballRoot, targets }) {
+export async function collectRelease({ manifest, version, tarballRoot, targets, writeInstructions = true }) {
   if (
     targets !== undefined &&
     (!Array.isArray(targets) ||
@@ -165,6 +165,7 @@ export async function collectRelease({ manifest, version, tarballRoot, targets }
     join(tarballRoot, "SHA256SUMS"),
     packages.map((entry) => `${entry.sha256}  ${entry.file}\n`).join(""),
   );
+  if (!writeInstructions) return release;
   const instructions = [
     `# Rust zvec-grep ${version}${partial ? " — partial validation candidate" : ""}`,
     "",
