@@ -234,11 +234,7 @@ impl LanguageAdapter {
         self.scope_types.contains(&node.kind()) && self.should_enter_scope(node)
     }
 
-    pub fn resolve_entities<'tree>(
-        self,
-        node: Node<'tree>,
-        source: &[u8],
-    ) -> Vec<Node<'tree>> {
+    pub fn resolve_entities<'tree>(self, node: Node<'tree>, source: &[u8]) -> Vec<Node<'tree>> {
         if matches!(self.kind, Language::JavaScript | Language::TypeScript)
             && node.kind() == "variable_declarator"
         {

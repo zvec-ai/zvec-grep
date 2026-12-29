@@ -63,6 +63,6 @@ pub use source::PdfRect;
 pub use source::Range;
 pub use source::SourcePath;
 pub use source::TextRange;
-pub use source::{PdfBlock, PdfRange, PdfPageLocation, PdfSourceMap, PdfSourcePart};
+pub use source::{PdfBlock, PdfPageLocation, PdfRange, PdfSourceMap, PdfSourcePart};
 // Consumed by the cross-file reference resolver.
 pub use source::{formats_for_path, reference_compatible_with};

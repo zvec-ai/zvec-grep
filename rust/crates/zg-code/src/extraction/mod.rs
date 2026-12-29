@@ -26,12 +26,12 @@ pub use code::{code_outline, rust_file_modules, supports_symbol_extraction};
 
 // File-local graphs and name resolution.
 pub use code::graph::{
-    Constructs, FILE_SCOPE_INDEX, PendingNameRef, PYTHON_NONE_TYPE, PYTHON_UNBOUND_TYPE,
-    PartitionedGraph, ResolvedNameEdge,
+    Constructs, FILE_SCOPE_INDEX, PYTHON_NONE_TYPE, PYTHON_UNBOUND_TYPE, PartitionedGraph,
+    PendingNameRef, ResolvedNameEdge,
 };
 
-use crate::{EngineError, utils::slice_text};
 use crate::domain::{Content, FileCategory, FileFormat, Range};
+use crate::{EngineError, utils::slice_text};
 
 /// Extract entities for direct search, skipping file-local graph collection.
 ///

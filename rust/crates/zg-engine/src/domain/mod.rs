@@ -79,9 +79,9 @@ pub(crate) use zg_code::domain::SourcePath;
 pub(crate) use zg_code::domain::TextRange;
 pub(crate) use zg_code::domain::{PdfBlock, PdfRange, PdfSourceMap, PdfSourcePart};
 // Consumed by the cross-file reference resolver.
-pub(crate) use zg_code::domain::{formats_for_path, reference_compatible_with};
 #[cfg(test)]
 pub(crate) use zg_code::domain::PdfPageLocation;
+pub(crate) use zg_code::domain::{formats_for_path, reference_compatible_with};
 
 // Workspaces.
 pub use workspace::ScanRules;

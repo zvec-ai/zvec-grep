@@ -22,10 +22,7 @@ pub enum DecodeFailure {
 /// # Errors
 /// Returns [`DecodeFailure`] when the bytes hold no text: binary content, or a
 /// BOM that does not match the encoding it declares.
-pub fn decode_index_text(
-    formats: &[FileFormat],
-    bytes: Vec<u8>,
-) -> Result<String, DecodeFailure> {
+pub fn decode_index_text(formats: &[FileFormat], bytes: Vec<u8>) -> Result<String, DecodeFailure> {
     if has_bom(&bytes) {
         return decode_text(&bytes, true)
             .map(Cow::into_owned)
