@@ -25,7 +25,7 @@ pub(crate) use zg_code::domain::FragmentId;
 pub(crate) use zg_code::domain::content_has_value;
 
 // Glob rules.
-pub use zg_code::domain::GlobRule;
+pub use zg_code::domain::{GlobRule, validate_globs};
 
 // Indexes.
 pub(crate) use index::ContentIndex;

@@ -375,6 +375,44 @@ fn find_definition_validates_input_and_limits_results() -> Result<(), Box<dyn Er
 }
 
 #[test]
+fn find_definition_validates_globs() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
+    fs::write(root.join("b.txt"), "needle\n")?;
+    // The pattern compiler treats an empty glob or a lone "!" as a no-op;
+    // both fail before searching, as in the full CLI.
+    let empty = fixture.run(ZG, &["--find-definition", "needle", "-g", ""], 2);
+    assert_eq!(
+        String::from_utf8(empty.stderr)?,
+        "error: invalid glob \"\": expected a non-empty pattern of at most 4096 bytes\n"
+    );
+    let negation = fixture.run(ZG, &["--find-definition", "needle", "--iglob", "!"], 2);
+    assert_eq!(
+        String::from_utf8(negation.stderr)?,
+        "error: invalid glob \"!\": expected a non-empty pattern of at most 4096 bytes\n"
+    );
+    // A missing value must not swallow the next option.
+    let missing = fixture.run(
+        ZG,
+        &["--find-definition", "needle", "-g", "--preview=none"],
+        2,
+    );
+    assert_eq!(
+        String::from_utf8(missing.stderr)?,
+        "error: -g requires a value\n"
+    );
+    // An attached value filters like the separate form.
+    let output = fixture.run(ZG, &["--find-definition", "needle", "-g*.rs"], 0);
+    assert_eq!(
+        output.stdout,
+        b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
 fn find_definition_marks_omitted_matches_beyond_the_limit() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
     let root = fixture.root.path();

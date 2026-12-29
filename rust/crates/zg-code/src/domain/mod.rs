@@ -23,7 +23,7 @@ pub use entity::FragmentId;
 pub use entity::content_has_value;
 
 // Glob rules.
-pub use glob::GlobRule;
+pub use glob::{GlobRule, validate_globs};
 
 // Metadata.
 pub use metadata::CodeMetadata;

@@ -8,7 +8,7 @@ use std::{
 };
 
 use zg_code::{
-    domain::GlobRule,
+    domain::{GlobRule, validate_globs},
     find::{
         self, DefinitionCandidate, DefinitionOptions, DefinitionPreview, DefinitionResult,
         DefinitionSource, MAX_DEFINITION_LIMIT,
@@ -116,6 +116,9 @@ fn find_definition(args: &[OsString]) -> ExitCode {
     if let Some(error) = validate_definition(&symbol, limit) {
         return print_error(error);
     }
+    if let Err(error) = validate_globs(&globs) {
+        return print_error(error);
+    }
     let root = root.map_or_else(|| PathBuf::from("."), PathBuf::from);
     let query = candidate_query(&symbol, &globs);
     let hits = match pattern_search(&root, query) {
@@ -157,10 +160,19 @@ fn parse_definition_args(args: &[OsString]) -> Result<ParsedDefinition, String> 
             continue;
         };
         let value = |i: &mut usize, flag: &str| -> Result<OsString, String> {
-            args.get(*i)
-                .cloned()
-                .ok_or_else(|| format!("{flag} requires a value"))
-                .inspect(|_| *i += 1)
+            let next = args
+                .get(*i)
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            // The next token looking like another option means the value is
+            // missing, as in the full CLI: a lone "-" is still a value.
+            if next
+                .to_str()
+                .is_some_and(|text| text.starts_with('-') && text != "-")
+            {
+                return Err(format!("{flag} requires a value"));
+            }
+            *i += 1;
+            Ok(next.clone())
         };
         match flag {
             "--" => positional_only = true,
@@ -192,6 +204,15 @@ fn parse_definition_args(args: &[OsString]) -> Result<ParsedDefinition, String> 
                 {
                     let flag = format!("--{name}");
                     parse_definition_option(&flag, attached, &mut globs, &mut limit, &mut preview)?;
+                    continue;
+                }
+                // As with clap, the rest of a short option token is its
+                // attached value, with an optional '=' separator.
+                if let Some(rest) = flag.strip_prefix("-g") {
+                    globs.push(GlobRule {
+                        pattern: rest.strip_prefix('=').unwrap_or(rest).to_owned(),
+                        case_insensitive: false,
+                    });
                     continue;
                 }
                 if flag.starts_with('-') && flag != "-" {
