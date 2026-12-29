@@ -1,0 +1,216 @@
+name: Publish Lite to npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish both verified Linux packages and the Lite entry point to npm.
+        type: boolean
+        default: false
+      dist_tag:
+        description: Latest requires the matching lite-vX.Y.Z tag and both registry checks.
+        type: choice
+        options: [rust-canary, latest]
+        default: rust-canary
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-lite-${{ inputs.publish && 'publish' || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: rust
+    shell: bash
+
+jobs:
+  source:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - &npm
+        run: npm install --global npm@11.21.0
+      - id: version
+        name: Check Lite release identity
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          version="$(node scripts/lite-release.mjs version)"
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$GITHUB_REPOSITORY" == zvec-ai/zvec-grep ]] || { echo "::error::Publish from the official repository"; exit 1; }
+            if [[ "$GITHUB_REF" != "refs/tags/lite-v$version" ]]; then
+              [[ "$DIST_TAG" == rust-canary && "$GITHUB_REF" == refs/heads/main ]] || {
+                echo "::error::Select lite-v$version for publication, or main for a canary"
+                exit 1
+              }
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test packaging and build the shared Lite entry point
+        run: |
+          node --test scripts/lite-*.test.mjs npm/lite/install.test.cjs
+          node scripts/lite-release.mjs meta
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lite-candidate-meta
+          path: rust/dist/npm/lite/tarballs/*.tgz
+          if-no-files-found: error
+
+  build:
+    needs: source
+    strategy: &linux
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64-gnu
+            runner: ubuntu-24.04
+          - target: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.source.outputs.version }}
+      SMOKE_MODE: artifacts
+    steps:
+      - *checkout
+      - *node
+      - *npm
+      - name: Build and audit the standalone binary on glibc 2.28
+        working-directory: ${{ github.workspace }}
+        run: |
+          source rust/scripts/linux-release-images.sh "$TARGET"
+          rust_version="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust/rust-toolchain.toml)"
+          build_linux_release_image "$rust_version"
+          mkdir -p "$RUNNER_TEMP/lite-build"
+          docker run --rm --platform "$CONTAINER_PLATFORM" \
+            --volume "$GITHUB_WORKSPACE:/work:ro" \
+            --volume "$RUNNER_TEMP/lite-build:/work-target" \
+            --env CARGO_TARGET_DIR=/work-target --env VERSION \
+            zvec-grep-release-builder bash -euo pipefail -c '
+              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.28"
+              cargo test --locked -p zg-pattern -p zg-lite --features zg-lite/cli
+              cargo build --locked -p zg-lite --features cli --profile lite --bin zg
+              binary=/work-target/lite/zg
+              python3 scripts/check-glibc.py "$binary" --max 2.28
+              libraries="$(ldd "$binary")"
+              echo "$libraries"
+              [[ "$libraries" != *libpcre2* && "$libraries" != *"not found"* ]]
+              test "$("$binary" --version)" = "$VERSION"
+            '
+      - name: Pack the audited Linux binary
+        run: node scripts/lite-release.mjs platform "$TARGET" "$RUNNER_TEMP/lite-build/lite/zg"
+      - uses: actions/download-artifact@v8
+        with:
+          name: lite-candidate-meta
+          path: rust/dist/npm/lite/tarballs
+      - &smoke
+        name: Verify the installed npm command on clean AlmaLinux 8.10
+        working-directory: ${{ github.workspace }}
+        run: |
+          source rust/scripts/linux-release-images.sh "$TARGET"
+          node_root="$(node -p 'require("node:path").dirname(require("node:path").dirname(process.execPath))')"
+          docker run --rm --platform "$CONTAINER_PLATFORM" \
+            --volume "$GITHUB_WORKSPACE:/work:ro" --workdir /work/rust \
+            --volume "$node_root:/opt/node:ro" \
+            --env PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            --env SMOKE_MODE --env TARGET --env VERSION \
+            "$RUNTIME_IMAGE" bash -euo pipefail -c '
+              dnf install --assumeyes --setopt=install_weak_deps=False ca-certificates libstdc++ >/dev/null
+              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.28"
+              node scripts/lite-smoke.mjs "$SMOKE_MODE" "$TARGET" "$VERSION"
+            '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lite-candidate-${{ matrix.target }}
+          path: rust/dist/npm/lite/tarballs/*-${{ matrix.target }}-*.tgz
+          if-no-files-found: error
+
+  collect:
+    needs: [source, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - *checkout
+      - *node
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: lite-candidate-*
+          merge-multiple: true
+          path: rust/dist/npm/lite/tarballs
+      - run: node scripts/lite-release.mjs collect
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lite-release-${{ needs.source.outputs.version }}
+          path: rust/dist/npm/lite/tarballs
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish
+    needs: [source, collect]
+    runs-on: ubuntu-22.04
+    permissions: &publish-permissions
+      contents: read
+      id-token: write
+    steps:
+      - *checkout
+      - &registry
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - *npm
+      - &release
+        uses: actions/download-artifact@v8
+        with:
+          name: lite-release-${{ needs.source.outputs.version }}
+          path: rust/dist/npm/lite/tarballs
+      - name: Publish platform packages first, then the Lite entry point
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: node scripts/lite-release.mjs publish
+      - run: node scripts/lite-release.mjs wait
+
+  registry-smoke:
+    if: inputs.publish
+    needs: [source, publish]
+    strategy: *linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.source.outputs.version }}
+      SMOKE_MODE: registry
+    steps:
+      - *checkout
+      - *node
+      - *npm
+      - *smoke
+
+  promote:
+    if: inputs.publish && inputs.dist_tag == 'latest' && needs.registry-smoke.result == 'success'
+    needs: [source, publish, registry-smoke]
+    runs-on: ubuntu-22.04
+    permissions: *publish-permissions
+    steps:
+      - *checkout
+      - *registry
+      - *npm
+      - *release
+      - name: Promote the verified Lite packages to latest
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: node scripts/lite-release.mjs promote

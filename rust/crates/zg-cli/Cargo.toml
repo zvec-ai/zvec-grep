@@ -22,6 +22,7 @@ cuda = ["zg-engine/cuda", "dep:llama-cpp-sys-2"]
 llama-cpp-sys-2 = { workspace = true, optional = true }
 clap.workspace = true
 crossterm = { workspace = true, features = ["bracketed-paste"] }
+hex = "0.4.3"
 ripgrep.workspace = true
 same-file.workspace = true
 serde = { workspace = true, features = ["derive"] }

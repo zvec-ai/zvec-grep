@@ -17,7 +17,8 @@ use crate::{
     },
     domain::{
         CollectionKind, ContentIndex, ContentKind, FileId, FileRecord, IndexDescriptor, IndexState,
-        Workspace, model::ModelConfig,
+        Workspace,
+        model::{HttpHeaders, ModelConfig},
     },
     models::{ModelError, ModelRuntimeLease, ModelRuntimeManager, ModelRuntimeRequest},
     pipelines::{
@@ -556,13 +557,14 @@ fn search_model_request(
         options.endpoint.as_deref(),
         false,
     )?;
-    let (http_descriptor, endpoint) = if let Some(http) = http {
-        (http.http, http.endpoint)
+    let (http_descriptor, headers, endpoint) = if let Some(http) = http {
+        (http.http, http.headers, http.endpoint)
     } else if local {
-        (None, None)
+        (None, HttpHeaders::default(), None)
     } else {
         (
             None,
+            HttpHeaders::default(),
             Some(crate::authorization::remote_endpoint(
                 &reference,
                 options.endpoint.as_deref().or(runtime.endpoint.as_deref()),
@@ -607,6 +609,7 @@ fn search_model_request(
             http: http_descriptor,
             api_key,
             endpoint,
+            headers,
             device: if local {
                 crate::config::runtime_device(&config, &reference, options.device, runtime.device)?
             } else {

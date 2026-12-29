@@ -13,14 +13,8 @@
 //!    (calls/imports/extends/implements) are buffered in `name_edges` because
 //!    their targets are unknown during the walk.
 //!
-//! Unlike the TypeScript original, which mints string entity IDs during the
-//! walk, this context works in *entity-index space*: the indexing pipeline
-//! mints `EntityId`s from `sha256(fileId \0 headFragmentIndex)` and the
-//! extraction layer never sees the file ID. Indices here are per-file entity
-//! ordinals allocated in walk order; `extract_code` appends fragments in the
-//! same order, so each ordinal maps onto its entity's head fragment index
-//! during the append loop, and the pipeline-side assembly resolves that index
-//! into the minted `EntityId`.
+//! References use per-file entity ordinals allocated in walk order. The
+//! pipeline binds those ordinals to entity IDs after extraction.
 //!
 //! Walker integration: `walk_code_node` threads a `WalkContext` through its
 //! recursion, so every indexed code file buffers its containment edges and
@@ -50,8 +44,7 @@ use crate::domain::{GraphEdgeKind, PreprocessorDirective};
 
 /// Owner index standing in for file scope. Import references belong to the
 /// file, not to any entity; the TypeScript original passes the file ID here.
-/// The partition step maps this sentinel onto the file node's ID. Never
-/// allocated by [`WalkContext::next_entity_index`].
+/// Graph assembly maps this sentinel to the file node ID.
 pub(crate) const FILE_SCOPE_INDEX: usize = usize::MAX;
 
 /// The bound type extraction records for a Python name a body rebinds to a
@@ -300,7 +293,6 @@ pub(crate) struct WalkContext {
     /// Declaration scopes for assignment lookup, prepared once from the AST.
     /// This is walk-only state; only the existing `scope_end` travels with edges.
     binding_scopes: HashMap<String, Vec<BindingScope>>,
-    entity_counter: usize,
     /// False when the workspace does not keep a graph: every collector
     /// returns immediately and no buffer is ever filled.
     collecting: bool,
@@ -341,7 +333,6 @@ impl WalkContext {
             return_types: HashMap::new(),
             preprocessor: Vec::new(),
             binding_scopes: HashMap::new(),
-            entity_counter: 0,
             collecting,
         }
     }
@@ -356,14 +347,6 @@ impl WalkContext {
         if self.collecting {
             self.preprocessor = directives;
         }
-    }
-
-    /// Allocates the next per-file entity ordinal. Ordinals follow walk order,
-    /// so they are stable for unchanged file content.
-    pub(crate) fn next_entity_index(&mut self) -> usize {
-        let index = self.entity_counter;
-        self.entity_counter += 1;
-        index
     }
 
     /// Index of the innermost containing entity, or `None` at file top level.
@@ -909,22 +892,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allocates_entity_indices_in_walk_order() {
-        let mut context = WalkContext::new();
-        assert_eq!(context.next_entity_index(), 0);
-        assert_eq!(context.next_entity_index(), 1);
-        assert_eq!(context.next_entity_index(), 2);
-    }
-
-    #[test]
     fn contains_edges_follow_the_scope_stack() {
         let mut context = WalkContext::new();
-        let outer = context.next_entity_index();
+        let outer = 0;
         context.push_scope(outer);
-        let inner = context.next_entity_index();
+        let inner = 1;
         context.add_contains_edge(inner, 10, 4);
         context.pop_scope();
-        let top_level = context.next_entity_index();
+        let top_level = 2;
         context.add_contains_edge(top_level, 20, 0);
         // Top-level entities are linked to the file node during assembly, so
         // they produce no walk-time edge.
@@ -998,9 +973,10 @@ mod tests {
     #[test]
     fn buffers_call_import_and_inheritance_references() {
         let mut context = WalkContext::new();
-        let owner = context.next_entity_index();
+        let class = 1;
+        let method = 2;
         context.add_call_edge(
-            owner,
+            method,
             "bark",
             Some("dog"),
             Some("dog.bark()"),
@@ -1009,15 +985,15 @@ mod tests {
             11,
         );
         context.add_import_edge("./utils.js", Some("import './utils.js'"), 1, 0);
-        context.add_inheritance_edge(GraphEdgeKind::Extends, owner, "Animal", None, 2, 5);
-        context.add_inheritance_edge(GraphEdgeKind::Implements, owner, "Runnable", None, 2, 5);
+        context.add_inheritance_edge(GraphEdgeKind::Extends, class, "Animal", None, 2, 5);
+        context.add_inheritance_edge(GraphEdgeKind::Implements, class, "Runnable", None, 2, 5);
 
         let edges = context.name_edges();
         assert_eq!(
             edges[0],
             NameEdge {
                 ref_kind: GraphEdgeKind::Calls,
-                owner_index: owner,
+                owner_index: method,
                 ref_name: "bark".to_owned(),
                 receiver_name: Some("dog".to_owned()),
                 raw_text: Some("dog.bark()".to_owned()),
@@ -1035,6 +1011,8 @@ mod tests {
         assert_eq!(edges[1].owner_index, FILE_SCOPE_INDEX);
         assert_eq!(edges[1].ref_name, "./utils.js");
         assert_eq!(edges[2].ref_kind, GraphEdgeKind::Extends);
+        assert_eq!(edges[2].owner_index, class);
         assert_eq!(edges[3].ref_kind, GraphEdgeKind::Implements);
+        assert_eq!(edges[3].owner_index, class);
     }
 }
