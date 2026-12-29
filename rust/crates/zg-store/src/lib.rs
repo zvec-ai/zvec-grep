@@ -1,9 +1,10 @@
 //! Persistent index collections shared by the engine and zg-lite.
 //!
-//! Each collection (files, directories, entities, fragments) is an
-//! independent zvec `Collection` under its own directory; graph edges live
-//! in the sibling `zg-graph` crate. Cross-store consistency is maintained
-//! purely by write ordering (see the engine's `IndexStore`).
+//! The files, directories, entities, and fragments tables run behind
+//! backend-neutral traits with two engines: native zvec collections, or one
+//! bundled-SQLite database (`sqlite`). Graph edges live in the sibling
+//! `zg-graph` crate. Cross-store consistency is maintained purely by write
+//! ordering (see the engine's `IndexStore`).
 
 pub mod directories;
 pub mod entities;
@@ -16,6 +17,7 @@ pub mod path;
 pub mod query;
 pub mod record;
 pub mod resolver;
+mod sqlite;
 pub mod store;
 pub mod types;
 pub mod utils;

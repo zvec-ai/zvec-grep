@@ -38,7 +38,10 @@ use crate::{
         ModelError, ModelRuntimeLease, ModelRuntimeManager, ModelRuntimeRequest,
         resolve_index_concurrency,
     },
-    storage::{IndexStore, InspectPublished, types::WorkspaceIndexStorageOptions},
+    storage::{
+        IndexStore, InspectPublished,
+        types::{StorageBackend, WorkspaceIndexStorageOptions},
+    },
     utils::{directory_exists, file_exists, resolve_directory},
     workspace::{
         CURRENT_INDEX_VERSION,
@@ -415,6 +418,7 @@ impl WorkspaceIndexService {
         };
         let descriptor = workspace.index().descriptor().expect("indexed workspace");
         let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             graph_enabled: descriptor.graph(),
             storage_path: storage_path.to_path_buf(),
             indexes: descriptor.content_indexes(),
@@ -3603,7 +3607,10 @@ mod tests {
                 indexed_search::service::context,
                 indexing::pipeline::{IndexEmbeddingRuntime, IndexingContext, index_workspace},
             },
-            storage::{IndexStore, types::WorkspaceIndexStorageOptions},
+            storage::{
+                IndexStore,
+                types::{StorageBackend, WorkspaceIndexStorageOptions},
+            },
             workspace::{lock::LockMode, manifest::read_workspace_manifest},
         };
 
@@ -3787,6 +3794,7 @@ mod tests {
             let descriptor = workspace.index().descriptor().expect("descriptor");
             let model_info = descriptor.default_embedding_model().clone();
             let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                backend: StorageBackend::Zvec,
                 fts: descriptor.fts(),
                 graph_enabled: false,
                 storage_path: workspace.layout().index_dir().to_path_buf(),

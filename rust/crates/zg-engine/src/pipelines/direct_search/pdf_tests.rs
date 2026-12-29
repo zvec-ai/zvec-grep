@@ -9,7 +9,7 @@ use crate::{
     },
     storage::{
         IndexStore,
-        types::{IndexedFragment, WorkspaceIndexStorageOptions},
+        types::{IndexedFragment, StorageBackend, WorkspaceIndexStorageOptions},
     },
     workspace::{CURRENT_INDEX_VERSION, manifest::write_workspace_manifest},
 };
@@ -57,6 +57,7 @@ fn write_fixture(
     .expect("schema");
     fs::create_dir_all(layout.index_dir()).expect("index directory");
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
         indexes: vec![crate::domain::ContentIndex::text(schema.clone())],
@@ -769,6 +770,7 @@ async fn pdf_rg_borrows_published_writer_and_excludes_failed_files() {
         acquire_workspace_lock(&layout, LockMode::Exclusive, "test writer").expect("lock"),
     );
     let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         graph_enabled: false,
         storage_path: layout.index_dir().into(),
         indexes: descriptor.content_indexes(),

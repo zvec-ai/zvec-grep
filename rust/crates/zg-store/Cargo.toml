@@ -15,6 +15,8 @@ hex = "0.4.3"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 ripgrep = { git = "https://github.com/zvec-ai/ripgrep.git", rev = "933f73f0d4426b9422784cab550f11e561452680" }
 roxmltree = "0.20.0"
+# Bundled so lite ships one self-contained SQLite, matching the graph storage.
+rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1.1.4", features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true

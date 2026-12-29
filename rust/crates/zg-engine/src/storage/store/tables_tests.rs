@@ -34,6 +34,7 @@ fn model() -> EmbeddingModelInfo {
 
 fn metadata_store(path: &Path) -> IndexStore {
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: path.to_owned(),
@@ -343,6 +344,7 @@ fn counts_live_fragments_across_files_and_read_only_reopens() {
     let temporary = tempfile::tempdir().expect("temporary storage");
     let indexes = vec![ContentIndex::text(model())];
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: temporary.path().to_owned(),
@@ -385,6 +387,7 @@ fn counts_live_fragments_across_files_and_read_only_reopens() {
     reader.close().expect("close reader");
 
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: temporary.path().to_owned(),
@@ -635,6 +638,7 @@ fn entity_content_is_canonical_and_fragments_have_one_model() {
         other = serde_json::from_value(metadata).expect("valid model metadata");
     }
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.path().to_owned(),
@@ -727,6 +731,7 @@ fn fragment_ids_cannot_be_reused_by_another_file_in_a_different_model_table() {
         second = serde_json::from_value(metadata).expect("valid model metadata");
     }
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.path().to_owned(),

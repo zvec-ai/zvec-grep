@@ -39,6 +39,7 @@ impl Fixture {
         let storage_home = layout.index_dir().to_path_buf();
         fs::create_dir_all(&storage_home).expect("generation");
         let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: true,
             storage_path: storage_home.clone(),
@@ -96,6 +97,7 @@ impl Fixture {
 
     pub(super) fn open_store(&self) -> IndexStore {
         IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: true,
             storage_path: self.storage_home().to_owned(),

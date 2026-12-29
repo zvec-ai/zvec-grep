@@ -15,7 +15,7 @@ use super::zvec::{
     string_field, u32_field, write_docs,
 };
 
-mod codec;
+pub(crate) mod codec;
 
 /// Backend-neutral operations on the canonical entity table. The concrete
 /// implementation owns the storage engine; callers hold it as a trait object

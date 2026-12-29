@@ -15,7 +15,7 @@ use crate::domain::{
 use crate::extraction::{ChunkOptions, TextSource, extract_for_indexing};
 use crate::storage::IndexStore;
 use crate::storage::graph::Direction;
-use crate::storage::types::{IndexedFragment, WorkspaceIndexStorageOptions};
+use crate::storage::types::{IndexedFragment, StorageBackend, WorkspaceIndexStorageOptions};
 use tokio_util::sync::CancellationToken;
 
 use super::graph_assembly::assemble_file_graph;
@@ -26,6 +26,7 @@ const MODEL: &str = "fixture/fixture-model";
 
 pub(super) fn open(path: &std::path::Path) -> IndexStore {
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         storage_path: path.to_owned(),
         graph_enabled: true,

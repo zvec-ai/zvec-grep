@@ -7092,6 +7092,7 @@ dependencies = [
  "jsonc-parser",
  "ripgrep",
  "roxmltree",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

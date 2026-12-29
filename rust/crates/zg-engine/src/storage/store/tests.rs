@@ -487,7 +487,7 @@ fn query_attributes_follow_replacement_failure_deletion_and_reopen() {
     reopened.close().expect("close");
 }
 
-fn schema() -> EmbeddingModelInfo {
+pub(super) fn schema() -> EmbeddingModelInfo {
     EmbeddingModelInfo::new(
         crate::domain::model::ModelInfo::new(
             "fixture".to_owned(),
@@ -521,6 +521,7 @@ fn stored_model_info_preserves_metadata_and_only_checks_index_fields() {
     )
     .expect("model");
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.to_owned(),
@@ -534,7 +535,7 @@ fn stored_model_info_preserves_metadata_and_only_checks_index_fields() {
     let record: serde_json::Value = serde_json::from_slice(&persisted).expect("descriptor JSON");
     assert_eq!(
         record,
-        serde_json::json!({"path_encoding": "components", "indexes": [{"kind":"text","embedding": original}], "fts": crate::domain::FtsConfig::default()})
+        serde_json::json!({"path_encoding": "components", "backend": "zvec", "indexes": [{"kind":"text","embedding": original}], "fts": crate::domain::FtsConfig::default()})
     );
     assert_eq!(
         read_json::<SchemaRecord>(&descriptor)
@@ -561,6 +562,7 @@ fn stored_model_info_preserves_metadata_and_only_checks_index_fields() {
     .expect("embedding");
 
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.to_owned(),
@@ -584,6 +586,7 @@ fn stored_model_info_preserves_metadata_and_only_checks_index_fields() {
         }
         let changed = serde_json::from_value(data).expect("valid model metadata");
         let error = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: home.to_owned(),
@@ -611,6 +614,7 @@ fn rejects_corrupt_embedding_limits_before_opening_native_storage() {
     let path = directory.path();
     for field in ["maxBatchSize", "maxInputTokens", "maxImageBytes"] {
         let mut record = serde_json::to_value(SchemaRecord::new(
+            StorageBackend::Zvec,
             &[ContentIndex::text(schema())],
             crate::domain::FtsConfig::default(),
         ))
@@ -631,6 +635,7 @@ fn rejects_corrupt_embedding_limits_before_opening_native_storage() {
                 storage_path: directory.path().to_owned(),
             },
             WorkspaceIndexStorageOptions::ReadWrite {
+                backend: StorageBackend::Zvec,
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: directory.path().to_owned(),
@@ -673,6 +678,7 @@ fn rejects_existing_collections_without_schema_before_opening_them() {
                 storage_path: directory.path().to_owned(),
             },
             WorkspaceIndexStorageOptions::ReadWrite {
+                backend: StorageBackend::Zvec,
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: directory.path().to_owned(),
@@ -702,6 +708,7 @@ fn open(path: &Path, read_only: bool) -> IndexStore {
         }
     } else {
         WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: path.to_owned(),
@@ -716,6 +723,7 @@ fn storage_requires_its_recorded_fts_configuration() {
     let root = tempfile::tempdir().expect("storage");
     let open_writer = |fts| {
         IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             storage_path: root.path().to_owned(),
             graph_enabled: false,
             indexes: vec![ContentIndex::text(schema())],
@@ -753,6 +761,7 @@ fn storage_requires_its_recorded_fts_configuration() {
 /// cross-file resolver sweeps.
 fn open_graph(path: &Path) -> IndexStore {
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         storage_path: path.to_owned(),
         graph_enabled: true,
@@ -1143,6 +1152,7 @@ fn rejects_invalid_writes_without_poisoning_storage() {
     }
     assert!(
         IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: home.to_owned(),
@@ -1454,6 +1464,7 @@ fn multi_model_schema() -> Vec<ContentIndex> {
 
 fn open_multi_model(path: &Path) -> IndexStore {
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: path.to_owned(),
@@ -1790,6 +1801,7 @@ fn duplicate_collection_kinds_are_rejected_before_opening_storage() {
     let home = tempfile::tempdir().expect("workspace");
     let indexes = vec![ContentIndex::text(schema()), ContentIndex::text(schema())];
     let error = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.path().to_owned(),
@@ -1809,6 +1821,7 @@ fn duplicate_collection_kinds_are_rejected_before_opening_storage() {
     fs::write(
         home.path().join("schema.json"),
         serde_json::to_vec(&SchemaRecord::new(
+            StorageBackend::Zvec,
             &indexes,
             crate::domain::FtsConfig::default(),
         ))
@@ -1835,6 +1848,7 @@ fn model_set_changes_require_rebuild_and_order_does_not() {
     let mut reversed = multi_model_schema();
     reversed.reverse();
     IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: home.path().to_owned(),
@@ -1849,6 +1863,7 @@ fn model_set_changes_require_rebuild_and_order_does_not() {
     ] {
         assert!(
             IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                backend: StorageBackend::Zvec,
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: home.path().to_owned(),
@@ -1996,6 +2011,7 @@ fn native_path_schema_requires_rebuild_without_mutating_collections() {
             storage_path: root.path().to_owned(),
         },
         WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: root.path().to_owned(),
@@ -2027,6 +2043,7 @@ fn missing_or_malformed_collections_are_not_recreated() {
                 storage_path: root.path().to_owned(),
             },
             WorkspaceIndexStorageOptions::ReadWrite {
+                backend: StorageBackend::Zvec,
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: root.path().to_owned(),
@@ -2074,6 +2091,7 @@ fn critical_storage_symlinks_are_rejected_before_opening_the_target() {
         fs::write(&target, "preserve").expect("outside record");
         std::os::unix::fs::symlink(&target, index.join(name)).expect("alias");
         let error = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: index,
@@ -2490,6 +2508,7 @@ fn resolver_still_binds_rust_use_through_the_name_index() {
 fn resolver_returns_an_empty_sweep_when_the_workspace_has_no_graph() {
     let home = tempfile::tempdir().expect("workspace");
     let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         storage_path: home.path().to_owned(),
         graph_enabled: false,

@@ -29,9 +29,10 @@ use super::{
     files::{Files, FilesTable},
     fragments::{self, Fragments, FragmentsTable},
     graph::{self, OpenMode, SqliteGraphStorage},
+    sqlite,
     types::{
-        IndexedFragment, StorageSearchFilter, StorageSearchHit, StoredEntity, StoredFileAttributes,
-        StoredSearchData, WorkspaceIndexStorageOptions,
+        IndexedFragment, StorageBackend, StorageSearchFilter, StorageSearchHit, StoredEntity,
+        StoredFileAttributes, StoredSearchData, WorkspaceIndexStorageOptions,
     },
     zvec::{WAL_RECOVERY_REQUIRED, corrupt, initialize, recover_collection},
 };
@@ -99,6 +100,10 @@ pub struct IndexedSourceEntity {
 #[serde(deny_unknown_fields)]
 pub struct SchemaRecord {
     path_encoding: PathEncoding,
+    /// The engine that persisted the four tables. Indexes written before this
+    /// field existed are zvec.
+    #[serde(default)]
+    backend: StorageBackend,
     pub indexes: Vec<ContentIndex>,
     fts: zg_code::domain::FtsConfig,
 }
@@ -111,9 +116,14 @@ enum PathEncoding {
 
 impl SchemaRecord {
     #[must_use]
-    pub fn new(indexes: &[ContentIndex], fts: zg_code::domain::FtsConfig) -> Self {
+    pub fn new(
+        backend: StorageBackend,
+        indexes: &[ContentIndex],
+        fts: zg_code::domain::FtsConfig,
+    ) -> Self {
         Self {
             path_encoding: PathEncoding::Components,
+            backend,
             indexes: indexes.to_vec(),
             fts,
         }
@@ -223,7 +233,6 @@ impl IndexStore {
     ) -> EngineResult<Self> {
         let graph_enabled = options.graph_enabled();
         validate_write_options(&options)?;
-        initialize()?;
         let home = options.storage_path();
         if !home.is_absolute() {
             return Err(EngineError::invalid_argument(
@@ -249,6 +258,11 @@ impl IndexStore {
             return Self::reuse_reader(shared, layout, &options, inspect_only);
         }
         let (mut lock, mut schema, new_storage) = prepare_storage(layout, options.clone())?;
+        // The native runtime serves only the zvec collections; SQLite tables
+        // open without it.
+        if schema.backend == StorageBackend::Zvec {
+            initialize()?;
+        }
         let optimize_marker = layout.optimize_marker_path();
         let needs_optimize = file_exists(&optimize_marker)?;
         let graph_path = layout.graph_db_path();
@@ -735,17 +749,28 @@ fn open_tables(
     schema: &SchemaRecord,
     read_only: bool,
 ) -> EngineResult<OpenedTables> {
-    Ok((
-        Box::new(Files::open(layout, read_only)?),
-        Box::new(Directories::open(layout, read_only)?),
-        Box::new(Entities::open(layout, read_only)?),
-        Box::new(Fragments::open(
-            layout,
-            &schema.indexes,
-            &schema.fts,
-            read_only,
-        )?),
-    ))
+    match schema.backend {
+        StorageBackend::Sqlite => {
+            let (files, directories, entities, fragments) = sqlite::open_tables(layout, read_only)?;
+            Ok((
+                Box::new(files),
+                Box::new(directories),
+                Box::new(entities),
+                Box::new(fragments),
+            ))
+        }
+        StorageBackend::Zvec => Ok((
+            Box::new(Files::open(layout, read_only)?),
+            Box::new(Directories::open(layout, read_only)?),
+            Box::new(Entities::open(layout, read_only)?),
+            Box::new(Fragments::open(
+                layout,
+                &schema.indexes,
+                &schema.fts,
+                read_only,
+            )?),
+        )),
+    }
 }
 
 fn recover_wal(
@@ -1065,6 +1090,14 @@ fn load_schema(
                 ))
             })?
             .validate()?;
+        if let WorkspaceIndexStorageOptions::ReadWrite { backend, .. } = &options
+            && schema.backend != *backend
+        {
+            return Err(EngineError::invalid_argument(
+                "storage backend changed; rebuild the index",
+            )
+            .with_help("Rebuild the index with `zg --index --rebuild`."));
+        }
         if let WorkspaceIndexStorageOptions::ReadWrite { indexes, fts, .. } = &options {
             schema.fts.ensure_index_compatible(fts).map_err(|error| {
                 error.with_help("Rebuild the index with `zg --index --rebuild`.")
@@ -1086,15 +1119,28 @@ fn load_schema(
                     })?;
             }
         }
-        for collection_path in layout.collection_dirs(&schema.indexes) {
-            if !directory_exists(&collection_path)? {
-                let collection = collection_path
-                    .strip_prefix(layout.root())
-                    .unwrap_or(&collection_path)
-                    .display();
-                return Err(EngineError::storage_failure(format!(
-                    "index collection {collection} is missing; rebuild the index"
-                )));
+        match schema.backend {
+            StorageBackend::Zvec => {
+                for collection_path in layout.collection_dirs(&schema.indexes) {
+                    if !directory_exists(&collection_path)? {
+                        let collection = collection_path
+                            .strip_prefix(layout.root())
+                            .unwrap_or(&collection_path)
+                            .display();
+                        return Err(EngineError::storage_failure(format!(
+                            "index collection {collection} is missing; rebuild the index"
+                        )));
+                    }
+                }
+            }
+            StorageBackend::Sqlite => {
+                let database = layout.tables_db_path();
+                if !file_exists(&database)? {
+                    return Err(EngineError::storage_failure(format!(
+                        "index tables database {} is missing; rebuild the index",
+                        database.display()
+                    )));
+                }
             }
         }
         return Ok((schema, false));
@@ -1116,12 +1162,18 @@ fn load_schema(
             "existing workspace storage is missing its schema; rebuild the index",
         ));
     }
-    let WorkspaceIndexStorageOptions::ReadWrite { indexes, fts, .. } = options else {
+    let WorkspaceIndexStorageOptions::ReadWrite {
+        backend,
+        indexes,
+        fts,
+        ..
+    } = options
+    else {
         return Err(EngineError::not_found(
             "workspace storage schema does not exist",
         ));
     };
-    let schema = SchemaRecord::new(&indexes, fts);
+    let schema = SchemaRecord::new(backend, &indexes, fts);
     write_record(
         &descriptor,
         &serde_json::to_vec(&schema).map_err(|error| json_error(&error))?,

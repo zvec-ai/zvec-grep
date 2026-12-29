@@ -19,7 +19,7 @@ use crate::{
     pipelines::{indexed_search::writer::WriterSession, indexing::service::WorkspaceIndexService},
     storage::{
         IndexStore,
-        types::{IndexedFragment, WorkspaceIndexStorageOptions},
+        types::{IndexedFragment, StorageBackend, WorkspaceIndexStorageOptions},
     },
     workspace::{
         CURRENT_INDEX_VERSION,

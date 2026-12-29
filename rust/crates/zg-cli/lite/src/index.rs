@@ -43,7 +43,7 @@ use zg_store::{
     },
     resolver::resolve_pending,
     store::IndexStore,
-    types::{IndexedFragment, WorkspaceIndexStorageOptions},
+    types::{IndexedFragment, StorageBackend, WorkspaceIndexStorageOptions},
     workspace::{
         CURRENT_INDEX_VERSION,
         domain::{ScanRules, Workspace, WorkspaceLayout},
@@ -311,6 +311,7 @@ fn build_pass(workspace: &Workspace, rebuilding: bool) -> Result<Summary, Engine
     };
     let descriptor = workspace.index().descriptor().expect("indexed workspace");
     let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Sqlite,
         graph_enabled: descriptor.graph(),
         storage_path: storage_path.to_path_buf(),
         indexes: descriptor.content_indexes(),

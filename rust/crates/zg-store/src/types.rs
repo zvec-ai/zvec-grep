@@ -18,6 +18,29 @@ use zg_code::{
 /// answer a path filter treat an unresolved directory as a non-match.
 pub type DirectoryResolver<'a> = &'a dyn Fn(&SourcePath) -> EngineResult<Option<DirectoryId>>;
 
+/// The engine that persists the four index tables. The graph keeps its own
+/// SQLite database under either backend; this selects only the files,
+/// directories, entities, and fragments tables.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageBackend {
+    /// Native zvec collections, one directory per table.
+    #[default]
+    Zvec,
+    /// One bundled-SQLite database holding all four tables.
+    Sqlite,
+}
+
+impl StorageBackend {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zvec => "zvec",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
 /// Opening options. With `graph_enabled: false`, neither mode opens SQLite;
 /// canonical reads/writes remain available and graph operations report Unsupported.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -29,12 +52,25 @@ pub enum WorkspaceIndexStorageOptions {
     ReadWrite {
         storage_path: PathBuf,
         graph_enabled: bool,
+        /// The backend a fresh store uses; an existing store keeps the backend
+        /// its schema recorded and rejects a different one.
+        backend: StorageBackend,
         indexes: Vec<ContentIndex>,
         fts: zg_code::domain::FtsConfig,
     },
 }
 
 impl WorkspaceIndexStorageOptions {
+    /// The backend this open requests, discovered from the stored schema when
+    /// reading. Readers open whichever backend the index on disk selected.
+    #[must_use]
+    pub fn backend(&self) -> Option<StorageBackend> {
+        match self {
+            Self::ReadOnly { .. } => None,
+            Self::ReadWrite { backend, .. } => Some(*backend),
+        }
+    }
+
     #[must_use]
     pub fn storage_path(&self) -> &Path {
         match self {

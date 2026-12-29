@@ -22,8 +22,8 @@ use zg_code::{
     domain::{DirectoryId, FileId, FileIndexStatus, FileRecord, IndexLayout, SourcePath},
 };
 
-mod codec;
-mod ids;
+pub(crate) mod codec;
+pub(crate) mod ids;
 use ids::FileIds;
 
 const PATH_LOOKUP_BATCH: usize = 256;

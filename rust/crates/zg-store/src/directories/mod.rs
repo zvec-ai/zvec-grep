@@ -15,7 +15,7 @@ use zg_code::{
     domain::{DirectoryId, DirectoryRecord, IndexLayout, SourcePath},
 };
 
-mod ids;
+pub(crate) mod ids;
 use ids::DirectoryIds;
 
 /// Backend-neutral operations on the directory table. The concrete

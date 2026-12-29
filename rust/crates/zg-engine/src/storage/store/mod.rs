@@ -82,11 +82,15 @@ pub(crate) fn zvec_fragments(table: &dyn FragmentsTable) -> &Fragments {
 
 #[cfg(test)]
 pub(crate) use zg_store::types::{
-    IndexedFragment, StorageSearchFilter, StoredFileAttributes, WorkspaceIndexStorageOptions,
+    IndexedFragment, StorageBackend, StorageSearchFilter, StoredFileAttributes,
+    WorkspaceIndexStorageOptions,
 };
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sqlite_tests;
 
 #[cfg(test)]
 mod tables_tests;

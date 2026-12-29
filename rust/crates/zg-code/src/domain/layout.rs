@@ -64,6 +64,13 @@ impl<'a> IndexLayout<'a> {
         self.graph_dir().join("graph.sqlite")
     }
 
+    /// The single database file of the SQLite table backend. Unused by zvec
+    /// collections, which live in their own sibling directories.
+    #[must_use]
+    pub fn tables_db_path(self) -> PathBuf {
+        self.root.join("tables.sqlite")
+    }
+
     #[must_use]
     pub fn content_dir(self, kind: CollectionKind) -> PathBuf {
         self.root.join(kind.as_str())
