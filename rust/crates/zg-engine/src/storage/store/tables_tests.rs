@@ -199,9 +199,12 @@ impl FixtureWriter for IndexStore {
 fn entity_document(store: &IndexStore, id: &str) -> Doc {
     store
         .read(|state| {
-            Ok(fetch_map(state.entities.collection(), &[id.to_owned()])?
-                .remove(id)
-                .expect("stored entity"))
+            Ok(fetch_map(
+                zvec_entities(state.entities.as_ref()).collection(),
+                &[id.to_owned()],
+            )?
+            .remove(id)
+            .expect("stored entity"))
         })
         .expect("fetch entity")
 }
@@ -209,11 +212,12 @@ fn entity_document(store: &IndexStore, id: &str) -> Doc {
 fn fragment_document(store: &IndexStore, kind: CollectionKind, id: &str) -> Doc {
     store
         .read(|state| {
-            Ok(
-                fetch_map(state.fragments.collection(kind)?, &[id.to_owned()])?
-                    .remove(id)
-                    .expect("stored fragment"),
-            )
+            Ok(fetch_map(
+                zvec_fragments(state.fragments.as_ref()).collection(kind)?,
+                &[id.to_owned()],
+            )?
+            .remove(id)
+            .expect("stored fragment"))
         })
         .expect("fetch fragment")
 }
@@ -422,10 +426,12 @@ fn stores_shared_metadata_once_and_filters_windows_by_owner_fields() {
     );
     assert_eq!(
         store
-            .read(|state| fetch_map(
-                state.entities.collection(),
-                &[entities[0].fragments()[1].id.as_str().to_owned()]
-            ))
+            .read(|state| {
+                fetch_map(
+                    zvec_entities(state.entities.as_ref()).collection(),
+                    &[entities[0].fragments()[1].id.as_str().to_owned()],
+                )
+            })
             .expect("window entity lookup")
             .len(),
         0
@@ -509,7 +515,7 @@ fn retrieval_defers_corrupt_metadata_until_selected_details_are_loaded() {
     doc.add_string("metadata", "invalid metadata JSON")
         .expect("corrupt metadata");
     store
-        .write(|state| state.entities.write(&[doc]))
+        .write(|state| zvec_entities(state.entities.as_ref()).write(&[doc]))
         .expect("write corrupt metadata");
     store
         .write(|state| super::flush(state))
@@ -670,8 +676,9 @@ fn entity_content_is_canonical_and_fragments_have_one_model() {
     );
     store
         .read(|state| {
+            let fragments = zvec_fragments(state.fragments.as_ref());
             for kind in [CollectionKind::Text, CollectionKind::Image] {
-                let schema = state.fragments.collection(kind)?.schema().expect("schema");
+                let schema = fragments.collection(kind)?.schema().expect("schema");
                 assert_eq!(schema.has_index("text"), kind == CollectionKind::Text);
                 assert!(schema.has_index("embedding"));
                 assert!(!schema.has_field("payload"));
@@ -933,7 +940,7 @@ fn result_loading_skips_missing_files_and_canonical_fragments() {
     )
     .expect("valid entity with one remaining fragment");
     store
-        .write(|state| state.entities.write(&Entities::prepare(&entities)?))
+        .write(|state| state.entities.insert(&entities))
         .expect("partial replacement");
     let loaded = store
         .load_search_hits(&hits)
@@ -989,13 +996,20 @@ fn maximum_u32_directory_id_survives_reopen_and_filters_both_retrieval_collectio
         .expect("maximum membership");
     store
         .write(|state| {
-            native(state.files.collection().optimize(), "optimize files")?;
             native(
-                state.directories.collection().optimize(),
+                zvec_files(state.files.as_ref()).collection().optimize(),
+                "optimize files",
+            )?;
+            native(
+                zvec_directories(state.directories.as_ref())
+                    .collection()
+                    .optimize(),
                 "optimize directories",
             )?;
             native(
-                state.fragments.collection(CollectionKind::Text)?.optimize(),
+                zvec_fragments(state.fragments.as_ref())
+                    .collection(CollectionKind::Text)?
+                    .optimize(),
                 "optimize membership",
             )
         })
@@ -1029,8 +1043,7 @@ fn maximum_u32_directory_id_survives_reopen_and_filters_both_retrieval_collectio
     let docs = reader
         .read(|state| {
             native(
-                state
-                    .files
+                zvec_files(state.files.as_ref())
                     .collection()
                     .query(&SearchQuery::scalar(1).expect("query")),
                 "read source records",

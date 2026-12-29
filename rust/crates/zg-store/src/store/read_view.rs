@@ -5,7 +5,6 @@ use std::{
     path::Path,
 };
 
-use super::{IndexStore, StoreState, graph_error};
 use zg_code::{
     EngineError, EngineResult,
     domain::{CodeMetadata, EntityId, FileEdge, FileId, FileRecord, GraphEdgeKind, IndexedEntity},
@@ -14,6 +13,8 @@ use zg_code::{
 use crate::fragments;
 use crate::graph::Direction;
 use crate::types::{StorageSearchFilter, StorageSearchHit};
+
+use super::{IndexStore, StoreState, graph_error};
 
 impl IndexStore {
     /// Read several tables without an in-process write between operations.
@@ -72,10 +73,9 @@ impl ReadView<'_> {
         if fragments::empty_filter(filter) {
             return Ok(Vec::new());
         }
-        let filter = fragments::build_filter(filter, &|path| self.state.directories.get(path))?;
         self.state
             .fragments
-            .find_symbol_entity_ids(name, filter.as_deref())
+            .find_symbol_entity_ids(name, filter, &|path| self.state.directories.get(path))
     }
 
     ///
@@ -191,10 +191,11 @@ impl ReadView<'_> {
         if limit == 0 || fragments::empty_filter(filter) {
             return Ok(Vec::new());
         }
-        let filter = fragments::build_filter(filter, &|path| self.state.directories.get(path))?;
         self.state
             .fragments
-            .search_fts(query, limit, filter.as_deref())
+            .search_fts(query, limit, filter, &|path| {
+                self.state.directories.get(path)
+            })
     }
 }
 

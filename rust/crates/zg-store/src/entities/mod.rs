@@ -1,4 +1,5 @@
 //! Canonical entities, content, metadata, and fragment selectors.
+use std::any::Any;
 use std::collections::HashMap;
 
 use tokio_util::sync::CancellationToken;
@@ -15,6 +16,83 @@ use super::zvec::{
 };
 
 mod codec;
+
+/// Backend-neutral operations on the canonical entity table. The concrete
+/// implementation owns the storage engine; callers hold it as a trait object
+/// through the store state.
+pub trait EntitiesTable: Send + Sync {
+    /// Exposes the concrete table for tests and maintenance commands.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Encode and store entities without removing previous rows. Fixture
+    /// writers use this to persist partial replacements that simulate an
+    /// interrupted pass.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn insert(&self, entities: &[Entity]) -> EngineResult<()>;
+
+    /// Replace one file's entity rows: encode the replacement, delete the
+    /// previous rows, then write. Encoding happens before any stored row is
+    /// removed, so a failure leaves the previous rows intact.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn replace_file_rows(&self, file_id: FileId, entities: &[Entity]) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, IndexedEntity>>;
+
+    /// Fetch endpoint identity and ownership without loading content or metadata.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn fetch_file_ids(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, FileId>>;
+
+    /// Read code metadata and ownership without loading canonical bodies.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn fetch_code_metadata(
+        &self,
+        ids: &[EntityId],
+    ) -> EngineResult<HashMap<EntityId, (FileId, CodeMetadata)>>;
+
+    /// Every entity projected as `(entity_id, file_id, metadata)` for the
+    /// resolver's workspace snapshot, with `None` metadata for entities that
+    /// carry no code metadata: ownership must cover every endpoint, while the
+    /// name index reads only the metadata-bearing ones. Canonical bodies and
+    /// fragments stay unread. The scan is long on a large workspace, so
+    /// `signal` interrupts it between documents: the caller discards the
+    /// partial projection instead of scanning past a cancelled pass.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn list_symbol_projection(
+        &self,
+        signal: Option<&CancellationToken>,
+    ) -> EngineResult<Vec<(String, FileId, Option<CodeMetadata>)>>;
+
+    /// Read every canonical ID before replacing or deleting a file's entities.
+    /// The caller must hold the store lock throughout this read and the update.
+    /// Full query batches are split into disjoint indexed ranges so a retrieval
+    /// limit cannot silently omit IDs needed to invalidate incoming graph edges.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn list_ids_for_file(&self, file_id: FileId) -> EngineResult<Vec<String>>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn validate_ownership(&self, entities: &[Entity], file_id: FileId) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn delete_file(&self, file_id: FileId) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn flush(&self) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn optimize(&self) -> EngineResult<()>;
+}
 
 pub struct Entities {
     collection: Collection,
@@ -52,10 +130,25 @@ impl Entities {
             "write entities and canonical fragments",
         )
     }
+}
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
+impl EntitiesTable for Entities {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn insert(&self, entities: &[Entity]) -> EngineResult<()> {
+        self.write(&Self::prepare(entities)?)
+    }
+
+    fn replace_file_rows(&self, file_id: FileId, entities: &[Entity]) -> EngineResult<()> {
+        // Encode the replacement before any stored row is removed.
+        let docs = Self::prepare(entities)?;
+        self.delete_file(file_id)?;
+        self.write(&docs)
+    }
+
+    fn fetch(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, IndexedEntity>> {
         let keys = ids
             .iter()
             .map(|id| id.as_str().to_owned())
@@ -66,10 +159,7 @@ impl Entities {
             .collect()
     }
 
-    /// Fetch endpoint identity and ownership without loading content or metadata.
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn fetch_file_ids(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, FileId>> {
+    fn fetch_file_ids(&self, ids: &[EntityId]) -> EngineResult<HashMap<EntityId, FileId>> {
         let mut owners = HashMap::with_capacity(ids.len());
         for batch in ids.chunks(WRITE_BATCH) {
             let keys: Vec<_> = batch.iter().map(EntityId::as_str).collect();
@@ -91,10 +181,7 @@ impl Entities {
         Ok(owners)
     }
 
-    /// Read code metadata and ownership without loading canonical bodies.
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn fetch_code_metadata(
+    fn fetch_code_metadata(
         &self,
         ids: &[EntityId],
     ) -> EngineResult<HashMap<EntityId, (FileId, CodeMetadata)>> {
@@ -124,16 +211,7 @@ impl Entities {
         Ok(owners)
     }
 
-    /// Every entity projected as `(entity_id, file_id, metadata)` for the
-    /// resolver's workspace snapshot, with `None` metadata for entities that
-    /// carry no code metadata: ownership must cover every endpoint, while the
-    /// name index reads only the metadata-bearing ones. Canonical bodies and
-    /// fragments stay unread. The scan is long on a large workspace, so
-    /// `signal` interrupts it between documents: the caller discards the
-    /// partial projection instead of scanning past a cancelled pass.
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn list_symbol_projection(
+    fn list_symbol_projection(
         &self,
         signal: Option<&CancellationToken>,
     ) -> EngineResult<Vec<(String, FileId, Option<CodeMetadata>)>> {
@@ -161,13 +239,7 @@ impl Entities {
         Ok(projection)
     }
 
-    /// Read every canonical ID before replacing or deleting a file's entities.
-    /// The caller must hold the store lock throughout this read and the update.
-    /// Full query batches are split into disjoint indexed ranges so a retrieval
-    /// limit cannot silently omit IDs needed to invalidate incoming graph edges.
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn list_ids_for_file(&self, file_id: FileId) -> EngineResult<Vec<String>> {
+    fn list_ids_for_file(&self, file_id: FileId) -> EngineResult<Vec<String>> {
         collect_entity_ids(
             &self.collection,
             &format!("file_id = {}", file_id.get()),
@@ -183,9 +255,7 @@ impl Entities {
         )
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn validate_ownership(&self, entities: &[Entity], file_id: FileId) -> EngineResult<()> {
+    fn validate_ownership(&self, entities: &[Entity], file_id: FileId) -> EngineResult<()> {
         let ids = entities
             .iter()
             .map(|entity| entity.id().clone())
@@ -200,9 +270,7 @@ impl Entities {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
+    fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
         native(
             self.collection
                 .delete_by_filter(&format!("file_id = {}", file_id.get())),
@@ -210,15 +278,11 @@ impl Entities {
         )
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn flush(&self) -> EngineResult<()> {
+    fn flush(&self) -> EngineResult<()> {
         native(self.collection.flush(), "flush entities")
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn optimize(&self) -> EngineResult<()> {
+    fn optimize(&self) -> EngineResult<()> {
         native(self.collection.optimize(), "optimize entities")
     }
 }

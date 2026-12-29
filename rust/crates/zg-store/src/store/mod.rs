@@ -24,10 +24,10 @@ use crate::utils::{
 };
 
 use super::{
-    directories::Directories,
-    entities::Entities,
-    files::Files,
-    fragments::{self, Fragments},
+    directories::{Directories, DirectoriesTable},
+    entities::{Entities, EntitiesTable},
+    files::{Files, FilesTable},
+    fragments::{self, Fragments, FragmentsTable},
     graph::{self, OpenMode, SqliteGraphStorage},
     types::{
         IndexedFragment, StorageSearchFilter, StorageSearchHit, StoredEntity, StoredFileAttributes,
@@ -41,6 +41,15 @@ use zg_code::domain::{CollectionKind, ContentIndex, FileGraphResult};
 mod read_view;
 mod resolver_access;
 pub use read_view::ReadView;
+
+/// The four index tables opened by [`open_tables`], boxed behind their
+/// backend-neutral interfaces so the store state can hold any implementation.
+type OpenedTables = (
+    Box<dyn FilesTable>,
+    Box<dyn DirectoriesTable>,
+    Box<dyn EntitiesTable>,
+    Box<dyn FragmentsTable>,
+);
 
 type StoreRegistry = Mutex<HashMap<PathBuf, Weak<SharedStore>>>;
 static STORES: OnceLock<StoreRegistry> = OnceLock::new();
@@ -56,10 +65,10 @@ pub struct SharedStore {
 
 /// Mutable state shared by every collection under the store lock.
 pub struct StoreState {
-    pub files: Files,
-    pub directories: Directories,
-    pub entities: Entities,
-    pub fragments: Fragments,
+    pub files: Box<dyn FilesTable>,
+    pub directories: Box<dyn DirectoriesTable>,
+    pub entities: Box<dyn EntitiesTable>,
+    pub fragments: Box<dyn FragmentsTable>,
     // A failed graph reader must not prevent canonical text/vector reads.
     pub graph: Result<SqliteGraphStorage, zg_code::ErrorReport>,
     pub optimize_marker: PathBuf,
@@ -492,8 +501,9 @@ impl IndexStore {
             return Ok(BTreeSet::new());
         }
         self.read(|state| {
-            let filter = fragments::build_filter(filter, &|path| state.directories.get(path))?;
-            state.fragments.filtered_kinds(kinds, filter.as_deref())
+            state
+                .fragments
+                .filtered_kinds(kinds, filter, &|path| state.directories.get(path))
         })
     }
 
@@ -512,10 +522,11 @@ impl IndexStore {
             if limit == 0 || fragments::empty_filter(filter) {
                 return Ok(Vec::new());
             }
-            let filter = fragments::build_filter(filter, &|path| state.directories.get(path))?;
             state
                 .fragments
-                .search_vector(kind, vector, limit, filter.as_deref())
+                .search_vector(kind, vector, limit, filter, &|path| {
+                    state.directories.get(path)
+                })
         })
     }
 
@@ -723,12 +734,17 @@ fn open_tables(
     layout: IndexLayout<'_>,
     schema: &SchemaRecord,
     read_only: bool,
-) -> EngineResult<(Files, Directories, Entities, Fragments)> {
+) -> EngineResult<OpenedTables> {
     Ok((
-        Files::open(layout, read_only)?,
-        Directories::open(layout, read_only)?,
-        Entities::open(layout, read_only)?,
-        Fragments::open(layout, &schema.indexes, &schema.fts, read_only)?,
+        Box::new(Files::open(layout, read_only)?),
+        Box::new(Directories::open(layout, read_only)?),
+        Box::new(Entities::open(layout, read_only)?),
+        Box::new(Fragments::open(
+            layout,
+            &schema.indexes,
+            &schema.fts,
+            read_only,
+        )?),
     ))
 }
 
@@ -809,9 +825,6 @@ pub fn replace_file(
     let paths_changed = previous_indexed != file.index_status().is_indexed();
     state.needs_optimize = true;
     let directories = state.directories.ensure(file.relative_path())?;
-    // Encode every projection before removing any of the previous file's data.
-    let entity_docs = Entities::prepare(entities)?;
-    let fragment_docs = Fragments::prepare(file, entities, entries, &directories)?;
     let old_ids = invalidation_entity_ids(state, file.id())?;
     let mut unfinished = file.clone();
     unfinished.set_index_status(FileIndexStatus::NotIndexed)?;
@@ -846,10 +859,10 @@ pub fn replace_file(
             )
             .map_err(graph_error)?;
     }
-    state.fragments.delete_file(file.id())?;
-    state.entities.delete_file(file.id())?;
-    state.entities.write(&entity_docs)?;
-    state.fragments.write(&fragment_docs)?;
+    state.entities.replace_file_rows(file.id(), entities)?;
+    state
+        .fragments
+        .replace_file_rows(file, entities, entries, &directories)?;
     // Indexed is the publication marker: all content must already be durable.
     state.files.put(file, &directories)
 }

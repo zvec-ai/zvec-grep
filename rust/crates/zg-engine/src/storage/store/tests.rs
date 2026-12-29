@@ -1484,8 +1484,7 @@ fn multi_model_file(storage: &IndexStore) -> (FileRecord, Vec<FixtureEntity>) {
 fn vector_index_completeness(storage: &IndexStore, kind: CollectionKind) -> f32 {
     storage
         .read(|state| {
-            let stats = state
-                .fragments
+            let stats = zvec_fragments(state.fragments.as_ref())
                 .collection(kind)?
                 .stats()
                 .expect("native index statistics");

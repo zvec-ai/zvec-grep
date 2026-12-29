@@ -5,10 +5,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zg_code::domain::{
-    CollectionKind, ContentIndex, EntityFragment, EntityId, FileId, FileRecord, FragmentId,
-    IndexedEntity, SourcePath, SymbolType,
+use zg_code::{
+    EngineResult,
+    domain::{
+        CollectionKind, ContentIndex, DirectoryId, EntityFragment, EntityId, FileId, FileRecord,
+        FragmentId, IndexedEntity, SourcePath, SymbolType,
+    },
 };
+
+/// Resolves a directory path to its stored identity while a search filter is
+/// translated into the active backend's query dialect. Backends that cannot
+/// answer a path filter treat an unresolved directory as a non-match.
+pub type DirectoryResolver<'a> = &'a dyn Fn(&SourcePath) -> EngineResult<Option<DirectoryId>>;
 
 /// Opening options. With `graph_enabled: false`, neither mode opens SQLite;
 /// canonical reads/writes remain available and graph operations report Unsupported.

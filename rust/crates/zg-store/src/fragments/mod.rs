@@ -1,6 +1,7 @@
 //! Text and code share BM25 and FP16 vectors. The image collection stores only vector projections.
 
 use std::{
+    any::Any,
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
@@ -13,8 +14,8 @@ use zvec_rust::{
 use super::{
     path::{file_membership_doc, file_membership_schema},
     types::{
-        IndexedFragment, StoragePathFilter, StorageSearchFilter, StorageSearchHit,
-        StorageSearchPath,
+        DirectoryResolver, IndexedFragment, StoragePathFilter, StorageSearchFilter,
+        StorageSearchHit, StorageSearchPath,
     },
     zvec::{
         WRITE_BATCH, collect_entity_ids, corrupt, doc_key, fetch_map, native, open_collection,
@@ -26,12 +27,106 @@ use zg_code::{
     domain::{
         CodeMetadata, CollectionKind, ContentIndex, DirectoryId, Entity, EntityFragment, EntityId,
         EntityMetadata, FileId, FileRecord, FragmentId, FtsConfig, IndexField, IndexLayout,
-        SourcePath, model::EmbeddingMetric,
+        model::EmbeddingMetric,
     },
     utils::{replace_nul_with_space, sha256_hex_parts},
 };
 
 const MAX_TOP_K: usize = 100_000;
+
+/// Backend-neutral operations on the search projection tables. The concrete
+/// implementation owns the storage engine; callers hold it as a trait object
+/// through the store state. Search filters arrive in their structured form
+/// together with a directory resolver so each backend applies them through its
+/// own query dialect.
+pub trait FragmentsTable: Send + Sync {
+    /// Exposes the concrete table for tests and maintenance commands.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Replace one file's search projections: encode the replacement, delete
+    /// the previous rows, then write. Encoding happens before any stored row
+    /// is removed, so a failure leaves the previous rows intact.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn replace_file_rows(
+        &self,
+        file: &FileRecord,
+        entities: &[Entity],
+        entries: &[IndexedFragment],
+        directories: &[DirectoryId],
+    ) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn validate_ownership(&self, entries: &[IndexedFragment], file_id: FileId) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn delete_file(&self, file_id: FileId) -> EngineResult<()>;
+
+    /// Count live search projections without loading text or embedding vectors.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn count(&self) -> EngineResult<u64>;
+
+    /// Read only the identities of live projections for a diagnostic's watched files.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn projected_fragments(&self, keys: &[&str]) -> EngineResult<HashSet<String>>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn flush(&self) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn needs_optimize(&self) -> EngineResult<bool>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn optimize(&self) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn search_fts(
+        &self,
+        query: &str,
+        limit: usize,
+        filter: Option<&StorageSearchFilter>,
+        resolve_directory: DirectoryResolver<'_>,
+    ) -> EngineResult<Vec<StorageSearchHit>>;
+
+    /// Collect matching text entities, independent of fragment count.
+    /// The existing hashed symbol-name projection preserves exact case and literals.
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn find_symbol_entity_ids(
+        &self,
+        name: &str,
+        filter: Option<&StorageSearchFilter>,
+        resolve_directory: DirectoryResolver<'_>,
+    ) -> EngineResult<Vec<EntityId>>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn search_vector(
+        &self,
+        kind: CollectionKind,
+        vector: &[f32],
+        limit: usize,
+        filter: Option<&StorageSearchFilter>,
+        resolve_directory: DirectoryResolver<'_>,
+    ) -> EngineResult<Vec<StorageSearchHit>>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn filtered_kinds(
+        &self,
+        kinds: &[CollectionKind],
+        filter: Option<&StorageSearchFilter>,
+        resolve_directory: DirectoryResolver<'_>,
+    ) -> EngineResult<BTreeSet<CollectionKind>>;
+}
 
 pub struct Fragments {
     indexes: BTreeMap<CollectionKind, Collection>,
@@ -137,13 +232,39 @@ impl Fragments {
         Ok(())
     }
 
+    fn index(&self, kind: CollectionKind) -> EngineResult<&Collection> {
+        self.indexes.get(&kind).ok_or_else(|| {
+            EngineError::invalid_argument(format!("missing {} collection", kind.as_str()))
+        })
+    }
+
+    /// Exposes the underlying collection for tests and maintenance commands.
     /// # Errors
     /// Returns storage access or encoding failures.
-    pub fn validate_ownership(
+    pub fn collection(&self, kind: CollectionKind) -> EngineResult<&Collection> {
+        self.index(kind)
+    }
+}
+
+impl FragmentsTable for Fragments {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn replace_file_rows(
         &self,
+        file: &FileRecord,
+        entities: &[Entity],
         entries: &[IndexedFragment],
-        file_id: FileId,
+        directories: &[DirectoryId],
     ) -> EngineResult<()> {
+        // Encode the replacement before any stored row is removed.
+        let docs = Self::prepare(file, entities, entries, directories)?;
+        self.delete_file(file.id())?;
+        self.write(&docs)
+    }
+
+    fn validate_ownership(&self, entries: &[IndexedFragment], file_id: FileId) -> EngineResult<()> {
         let keys = entries
             .iter()
             .map(|entry| entry.fragment_id.as_str().to_owned())
@@ -154,9 +275,7 @@ impl Fragments {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
+    fn delete_file(&self, file_id: FileId) -> EngineResult<()> {
         let filter = format!("file_id = {}", file_id.get());
         for index in self.indexes.values() {
             native(index.delete_by_filter(&filter), "delete source fragments")?;
@@ -164,10 +283,7 @@ impl Fragments {
         Ok(())
     }
 
-    /// Count live search projections without loading text or embedding vectors.
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn count(&self) -> EngineResult<u64> {
+    fn count(&self) -> EngineResult<u64> {
         let mut count = 0_u64;
         for index in self.indexes.values() {
             let iterator = native(
@@ -184,10 +300,7 @@ impl Fragments {
         Ok(count)
     }
 
-    /// Read only the identities of live projections for a diagnostic's watched files.
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn projected_fragments(&self, keys: &[&str]) -> EngineResult<HashSet<String>> {
+    fn projected_fragments(&self, keys: &[&str]) -> EngineResult<HashSet<String>> {
         let mut projected = HashSet::new();
         for index in self.indexes.values() {
             for batch in keys.chunks(WRITE_BATCH) {
@@ -202,18 +315,14 @@ impl Fragments {
         Ok(projected)
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn flush(&self) -> EngineResult<()> {
+    fn flush(&self) -> EngineResult<()> {
         for index in self.indexes.values() {
             native(index.flush(), "flush fragment collection")?;
         }
         Ok(())
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn needs_optimize(&self) -> EngineResult<bool> {
+    fn needs_optimize(&self) -> EngineResult<bool> {
         for index in self.indexes.values() {
             let stats = native(index.stats(), "inspect fragment indexes")?;
             if stats.indexes.iter().any(|stat| stat.completeness < 1.0) {
@@ -223,26 +332,24 @@ impl Fragments {
         Ok(false)
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn optimize(&self) -> EngineResult<()> {
+    fn optimize(&self) -> EngineResult<()> {
         for index in self.indexes.values() {
             native(index.optimize(), "optimize fragment collection")?;
         }
         Ok(())
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn search_fts(
+    fn search_fts(
         &self,
         query: &str,
         limit: usize,
-        filter: Option<&str>,
+        filter: Option<&StorageSearchFilter>,
+        resolve_directory: DirectoryResolver<'_>,
     ) -> EngineResult<Vec<StorageSearchHit>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let filter = build_filter(filter, resolve_directory)?;
         let mut fts = native(Fts::new(), "create full-text request")?;
         native(
             fts.set_match_string(&replace_nul_with_space(query)),
@@ -254,7 +361,7 @@ impl Fragments {
         )?;
         configure_query(
             &mut request,
-            filter,
+            filter.as_deref(),
             &["document_id", "entity_id", "file_id"],
         )?;
         let mut hits = native(
@@ -273,45 +380,43 @@ impl Fragments {
         Ok(hits)
     }
 
-    /// Collect matching text entities, independent of fragment count.
-    /// The existing hashed symbol-name projection preserves exact case and literals.
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn find_symbol_entity_ids(
+    fn find_symbol_entity_ids(
         &self,
         name: &str,
-        path_filter: Option<&str>,
+        filter: Option<&StorageSearchFilter>,
+        resolve_directory: DirectoryResolver<'_>,
     ) -> EngineResult<Vec<EntityId>> {
-        let mut filter = metadata_in_filter(CodeMetadata::SYMBOL_NAME, std::iter::once(name));
+        let path_filter = build_filter(filter, resolve_directory)?;
+        let mut expression = metadata_in_filter(CodeMetadata::SYMBOL_NAME, std::iter::once(name));
         if let Some(path_filter) = path_filter {
-            filter.push_str(" AND (");
-            filter.push_str(path_filter);
-            filter.push(')');
+            expression.push_str(" AND (");
+            expression.push_str(&path_filter);
+            expression.push(')');
         }
-        let ids = collect_entity_ids(self.index(CollectionKind::Text)?, &filter, |_| Ok(()))?;
+        let ids = collect_entity_ids(self.index(CollectionKind::Text)?, &expression, |_| Ok(()))?;
         Ok(ids.into_iter().map(EntityId::from_string).collect())
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn search_vector(
+    fn search_vector(
         &self,
         kind: CollectionKind,
         vector: &[f32],
         limit: usize,
-        filter: Option<&str>,
+        filter: Option<&StorageSearchFilter>,
+        resolve_directory: DirectoryResolver<'_>,
     ) -> EngineResult<Vec<StorageSearchHit>> {
         let index = self.index(kind)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let filter = build_filter(filter, resolve_directory)?;
         let mut request = native(
             embedding_query(vector, top_k(limit)?),
             "create vector query",
         )?;
         configure_query(
             &mut request,
-            filter,
+            filter.as_deref(),
             &["document_id", "entity_id", "file_id"],
         )?;
         native(index.query(&request), "search vector index")?
@@ -320,19 +425,14 @@ impl Fragments {
             .collect()
     }
 
-    fn index(&self, kind: CollectionKind) -> EngineResult<&Collection> {
-        self.indexes.get(&kind).ok_or_else(|| {
-            EngineError::invalid_argument(format!("missing {} collection", kind.as_str()))
-        })
-    }
-
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn filtered_kinds(
+    fn filtered_kinds(
         &self,
         kinds: &[CollectionKind],
-        filter: Option<&str>,
+        filter: Option<&StorageSearchFilter>,
+        resolve_directory: DirectoryResolver<'_>,
     ) -> EngineResult<BTreeSet<CollectionKind>> {
+        let filter = build_filter(filter, resolve_directory)?;
+        let filter = filter.as_deref();
         let mut populated = BTreeSet::new();
         for &kind in kinds {
             let collection = self.index(kind)?;
@@ -356,13 +456,6 @@ impl Fragments {
             }
         }
         Ok(populated)
-    }
-
-    /// Exposes the underlying collection for tests and maintenance commands.
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn collection(&self, kind: CollectionKind) -> EngineResult<&Collection> {
-        self.index(kind)
     }
 }
 
@@ -503,9 +596,9 @@ fn configure_query(
 
 /// # Errors
 /// Returns storage access or encoding failures.
-pub fn build_filter(
+fn build_filter(
     filter: Option<&StorageSearchFilter>,
-    resolve_directory: &impl Fn(&SourcePath) -> EngineResult<Option<DirectoryId>>,
+    resolve_directory: DirectoryResolver<'_>,
 ) -> EngineResult<Option<String>> {
     let Some(filter) = filter else {
         return Ok(None);
@@ -585,7 +678,7 @@ fn in_filter(field: &str, values: impl Iterator<Item = impl AsRef<str>>) -> Stri
 
 /// Push negation to field operators; execution support and errors belong to zvec.
 fn path_filter(
-    resolve_directory: &impl Fn(&SourcePath) -> EngineResult<Option<DirectoryId>>,
+    resolve_directory: DirectoryResolver<'_>,
     filter: &StoragePathFilter,
     negated: bool,
 ) -> EngineResult<String> {
@@ -652,7 +745,7 @@ fn constant_filter(value: bool) -> String {
 }
 
 fn boolean_filter(
-    resolve_directory: &impl Fn(&SourcePath) -> EngineResult<Option<DirectoryId>>,
+    resolve_directory: DirectoryResolver<'_>,
     filters: &[StoragePathFilter],
     conjunction: bool,
     negated: bool,

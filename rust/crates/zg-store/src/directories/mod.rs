@@ -1,5 +1,6 @@
 //! Directory identities and their parent relationships.
 
+use std::any::Any;
 use std::sync::{Mutex, MutexGuard};
 use zvec_rust::{Collection, CollectionSchema, DataType, Doc};
 
@@ -16,6 +17,38 @@ use zg_code::{
 
 mod ids;
 use ids::DirectoryIds;
+
+/// Backend-neutral operations on the directory table. The concrete
+/// implementation owns the storage engine; callers hold it as a trait object
+/// through the store state.
+pub trait DirectoriesTable: Send + Sync {
+    /// Exposes the concrete table for tests and maintenance commands.
+    fn as_any(&self) -> &dyn Any;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn load(&self) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    /// # Panics
+    /// Panics when internal invariants are violated.
+    fn get(&self, path: &SourcePath) -> EngineResult<Option<DirectoryId>>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    /// # Panics
+    /// Panics when internal invariants are violated.
+    fn ensure(&self, path: &SourcePath) -> EngineResult<Vec<DirectoryId>>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn flush(&self) -> EngineResult<()>;
+
+    /// # Errors
+    /// Returns storage access or encoding failures.
+    fn optimize(&self) -> EngineResult<()>;
+}
 
 pub struct Directories {
     collection: Collection,
@@ -41,25 +74,6 @@ impl Directories {
     /// Exposes the underlying collection for tests and maintenance commands.
     pub fn collection(&self) -> &Collection {
         &self.collection
-    }
-
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn load(&self) -> EngineResult<()> {
-        drop(self.loaded_ids()?);
-        Ok(())
-    }
-
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    /// # Panics
-    /// Panics when internal invariants are violated.
-    pub fn get(&self, path: &SourcePath) -> EngineResult<Option<DirectoryId>> {
-        Ok(self
-            .loaded_ids()?
-            .as_ref()
-            .expect("loaded directories")
-            .get(path))
     }
 
     fn loaded_ids(&self) -> EngineResult<MutexGuard<'_, Option<DirectoryIds>>> {
@@ -104,11 +118,37 @@ impl Directories {
         }
         Ok(ids)
     }
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    /// # Panics
-    /// Panics when internal invariants are violated.
-    pub fn ensure(&self, path: &SourcePath) -> EngineResult<Vec<DirectoryId>> {
+
+    fn assert_writable(&self) -> EngineResult<()> {
+        if self.read_only {
+            Err(EngineError::invalid_argument(
+                "cannot modify read-only index storage",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl DirectoriesTable for Directories {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn load(&self) -> EngineResult<()> {
+        drop(self.loaded_ids()?);
+        Ok(())
+    }
+
+    fn get(&self, path: &SourcePath) -> EngineResult<Option<DirectoryId>> {
+        Ok(self
+            .loaded_ids()?
+            .as_ref()
+            .expect("loaded directories")
+            .get(path))
+    }
+
+    fn ensure(&self, path: &SourcePath) -> EngineResult<Vec<DirectoryId>> {
         self.assert_writable()?;
         let mut guard = self.loaded_ids()?;
         let ids = guard.as_mut().expect("loaded directories");
@@ -141,28 +181,14 @@ impl Directories {
         result
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn flush(&self) -> EngineResult<()> {
+    fn flush(&self) -> EngineResult<()> {
         self.assert_writable()?;
         native(self.collection.flush(), "flush directories")
     }
 
-    /// # Errors
-    /// Returns storage access or encoding failures.
-    pub fn optimize(&self) -> EngineResult<()> {
+    fn optimize(&self) -> EngineResult<()> {
         self.assert_writable()?;
         native(self.collection.optimize(), "optimize directories")
-    }
-
-    fn assert_writable(&self) -> EngineResult<()> {
-        if self.read_only {
-            Err(EngineError::invalid_argument(
-                "cannot modify read-only index storage",
-            ))
-        } else {
-            Ok(())
-        }
     }
 }
 

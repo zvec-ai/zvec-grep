@@ -2,8 +2,8 @@ use super::*;
 use std::path::{Path, PathBuf};
 use zg_code::domain::EmbeddingModelInfo;
 use zg_code::domain::{
-    ByteRange, Content, FileIndexStatus, FileSnapshot, MarkdownMetadata, Range, SymbolType,
-    TextRange,
+    ByteRange, Content, FileIndexStatus, FileSnapshot, MarkdownMetadata, Range, SourcePath,
+    SymbolType, TextRange,
 };
 
 fn file(id: u32, path: impl Into<PathBuf>) -> FileRecord {
@@ -83,7 +83,10 @@ fn fts_language_presets_work_with_the_native_analyzer_and_stem_english_by_defaul
             "running"
         };
         assert_eq!(
-            reopened.search_fts(query, 10, None).expect("query").len(),
+            reopened
+                .search_fts(query, 10, None, &DIRECTORY_LOOKUP)
+                .expect("query")
+                .len(),
             1,
             "{}",
             preset.name
@@ -145,7 +148,7 @@ fn configured_fts_analysis_controls_real_queries_and_survives_reopening() {
         for (query, expected) in queries {
             assert_eq!(
                 reopened
-                    .search_fts(query, 10, None)
+                    .search_fts(query, 10, None, &DIRECTORY_LOOKUP)
                     .expect("FTS query")
                     .len(),
                 expected,
@@ -393,8 +396,14 @@ fn symbol_filters_distinguish_classes_enums_and_unclassified_entities() {
     write_fixture(&store, &source, &entities, &entries);
     store.flush().expect("flush storage");
 
-    let vector = |filter: Option<&str>| {
-        store.search_vector(CollectionKind::Text, &entries[1].vector, 10, filter)
+    let vector = |filter: Option<&StorageSearchFilter>| {
+        store.search_vector(
+            CollectionKind::Text,
+            &entries[1].vector,
+            10,
+            filter,
+            &DIRECTORY_LOOKUP,
+        )
     };
     for (index, symbol_type) in [SymbolType::Class, SymbolType::Enum]
         .into_iter()
@@ -404,10 +413,12 @@ fn symbol_filters_distinguish_classes_enums_and_unclassified_entities() {
             symbol_types: Some(vec![symbol_type]),
             ..StorageSearchFilter::default()
         };
-        let filter = build_filter(Some(&filter), &DIRECTORY_LOOKUP).expect("symbol filter");
         for (hits, count) in [
-            (store.search_fts("orchard", 10, filter.as_deref()), 1),
-            (vector(filter.as_deref()), 2),
+            (
+                store.search_fts("orchard", 10, Some(&filter), &DIRECTORY_LOOKUP),
+                1,
+            ),
+            (vector(Some(&filter)), 2),
         ] {
             let hits = hits.expect("filtered results");
             assert_eq!(hits.len(), count);
@@ -430,13 +441,12 @@ fn symbol_filters_distinguish_classes_enums_and_unclassified_entities() {
         ]),
         ..StorageSearchFilter::default()
     };
-    let classified = build_filter(Some(&classified), &DIRECTORY_LOOKUP).expect("classified filter");
     for (all, filtered) in [
         (
-            store.search_fts("orchard", 10, None),
-            store.search_fts("orchard", 10, classified.as_deref()),
+            store.search_fts("orchard", 10, None, &DIRECTORY_LOOKUP),
+            store.search_fts("orchard", 10, Some(&classified), &DIRECTORY_LOOKUP),
         ),
-        (vector(None), vector(classified.as_deref())),
+        (vector(None), vector(Some(&classified))),
     ] {
         let all = all.expect("unfiltered results");
         assert!(
@@ -531,11 +541,10 @@ fn filename_like_negation_propagates_native_query_errors() {
             path: Some(StoragePathFilter::Not(Box::new(positive))),
             ..StorageSearchFilter::default()
         };
-        let filter = build_filter(Some(&filter), &DIRECTORY_LOOKUP).expect("negated filter");
         for (operation, result) in [
             (
                 "search full-text index",
-                store.search_fts("orchard", 10, filter.as_deref()),
+                store.search_fts("orchard", 10, Some(&filter), &DIRECTORY_LOOKUP),
             ),
             (
                 "search vector index",
@@ -543,7 +552,8 @@ fn filename_like_negation_propagates_native_query_errors() {
                     CollectionKind::Text,
                     &[1.0, 0.0, 0.0],
                     10,
-                    filter.as_deref(),
+                    Some(&filter),
+                    &DIRECTORY_LOOKUP,
                 ),
             ),
         ] {
@@ -582,11 +592,10 @@ fn assert_filter_file_ids(store: &Fragments, path: &StoragePathFilter, expected:
         path: Some(path.clone()),
         ..StorageSearchFilter::default()
     };
-    let filter = build_filter(Some(&filter), &DIRECTORY_LOOKUP).expect("path filter");
     for (label, result, fragments_per_file) in [
         (
             "FTS",
-            store.search_fts("orchard", 100, filter.as_deref()),
+            store.search_fts("orchard", 100, Some(&filter), &DIRECTORY_LOOKUP),
             1,
         ),
         (
@@ -595,7 +604,8 @@ fn assert_filter_file_ids(store: &Fragments, path: &StoragePathFilter, expected:
                 CollectionKind::Text,
                 &[1.0, 0.0, 0.0],
                 100,
-                filter.as_deref(),
+                Some(&filter),
+                &DIRECTORY_LOOKUP,
             ),
             2,
         ),
@@ -784,7 +794,9 @@ fn fragment_ownership_is_checked_across_model_collections() {
         entry.model = "fixture/other".into();
     }
     assert!(store.validate_ownership(&foreign, FileId::new(0)).is_err());
-    let hits = store.search_fts("orchard", 10, None).expect("search");
+    let hits = store
+        .search_fts("orchard", 10, None, &DIRECTORY_LOOKUP)
+        .expect("search");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].file_id, source.id());
     assert_eq!(hits[0].document_id, entries[1].fragment_id.as_str());
@@ -793,7 +805,7 @@ fn fragment_ownership_is_checked_across_model_collections() {
     store.delete_file(source.id()).expect("idempotent delete");
     assert!(
         store
-            .search_fts("orchard", 10, None)
+            .search_fts("orchard", 10, None, &DIRECTORY_LOOKUP)
             .expect("search deleted")
             .is_empty()
     );
@@ -830,7 +842,13 @@ fn embeddings_round_trip_as_fp16_and_remain_searchable() {
     );
 
     let hits = store
-        .search_vector(CollectionKind::Text, &entries[1].vector, 1, None)
+        .search_vector(
+            CollectionKind::Text,
+            &entries[1].vector,
+            1,
+            None,
+            &DIRECTORY_LOOKUP,
+        )
         .expect("vector search");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].document_id, entries[1].fragment_id.as_str());
@@ -923,12 +941,12 @@ fn exact_symbol_lookup_deduplicates_large_fragment_sets() {
     write_fixture(&store, &file(1, "harvest.rs"), &entities, &entries);
     let expected: BTreeSet<_> = entities.iter().map(|entity| entity.id().clone()).collect();
     let found = store
-        .find_symbol_entity_ids("harvest 春'\\crop", None)
+        .find_symbol_entity_ids("harvest 春'\\crop", None, &DIRECTORY_LOOKUP)
         .expect("all exact definitions");
     assert_eq!(found, expected.into_iter().collect::<Vec<_>>());
     assert!(
         store
-            .find_symbol_entity_ids("Harvest 春'\\crop", None)
+            .find_symbol_entity_ids("Harvest 春'\\crop", None, &DIRECTORY_LOOKUP)
             .expect("case-sensitive lookup")
             .is_empty()
     );

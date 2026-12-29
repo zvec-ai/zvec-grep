@@ -47,9 +47,38 @@ pub(crate) use zg_code::domain::FileGraphResult;
 pub(crate) use zg_store::fragments;
 
 #[cfg(test)]
-pub(crate) use zg_store::directories::Directories;
+pub(crate) use zg_store::directories::{Directories, DirectoriesTable};
 #[cfg(test)]
-pub(crate) use zg_store::entities::Entities;
+pub(crate) use zg_store::entities::{Entities, EntitiesTable};
+#[cfg(test)]
+pub(crate) use zg_store::files::{Files, FilesTable};
+#[cfg(test)]
+pub(crate) use zg_store::fragments::{Fragments, FragmentsTable};
+
+// Downcast helpers for in-crate tests that inspect concrete zvec tables
+// behind the backend-neutral store state.
+#[cfg(test)]
+pub(crate) fn zvec_directories(table: &dyn DirectoriesTable) -> &Directories {
+    table
+        .as_any()
+        .downcast_ref()
+        .expect("zvec directories table")
+}
+
+#[cfg(test)]
+pub(crate) fn zvec_entities(table: &dyn EntitiesTable) -> &Entities {
+    table.as_any().downcast_ref().expect("zvec entities table")
+}
+
+#[cfg(test)]
+pub(crate) fn zvec_files(table: &dyn FilesTable) -> &Files {
+    table.as_any().downcast_ref().expect("zvec files table")
+}
+
+#[cfg(test)]
+pub(crate) fn zvec_fragments(table: &dyn FragmentsTable) -> &Fragments {
+    table.as_any().downcast_ref().expect("zvec fragments table")
+}
 
 #[cfg(test)]
 pub(crate) use zg_store::types::{

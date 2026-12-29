@@ -87,7 +87,9 @@ impl IndexStore {
             ));
         }
         self.read(|state| {
-            let ids = state.fragments.find_symbol_entity_ids(name, None)?;
+            let ids = state
+                .fragments
+                .find_symbol_entity_ids(name, None, &|path| state.directories.get(path))?;
             let mut result = Vec::new();
             for batch in ids.chunks(128) {
                 let mut metadata = state.entities.fetch_code_metadata(batch)?;
