@@ -17,6 +17,7 @@ tracing.workspace = true
 zg-code = { path = "../zg-code" }
 
 [dev-dependencies]
+rusqlite = { version = "0.37", features = ["hooks"] }
 tempfile.workspace = true
 
 [lints]
