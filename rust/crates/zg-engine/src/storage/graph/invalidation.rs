@@ -341,12 +341,12 @@ impl SqliteGraphStorage {
         for language in languages {
             requeued += requeue_language_resolutions_tx(&tx, language)?;
         }
-        tx.execute(
-            "DELETE FROM zg_resolver_state WHERE key = ?1",
-            [SWEEP_COMPLETE_KEY],
-        )?;
         match value {
             Some(value) => {
+                tx.execute(
+                    "DELETE FROM zg_resolver_state WHERE key = ?1",
+                    [SWEEP_COMPLETE_KEY],
+                )?;
                 tx.execute(
                     "INSERT INTO zg_resolver_state (key, value) VALUES (?1, ?2)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -354,7 +354,10 @@ impl SqliteGraphStorage {
                 )?;
             }
             None => {
-                tx.execute("DELETE FROM zg_resolver_state WHERE key = ?1", [key])?;
+                tx.execute(
+                    "DELETE FROM zg_resolver_state WHERE key IN (?1, ?2)",
+                    [SWEEP_COMPLETE_KEY, key],
+                )?;
             }
         }
         tx.commit()?;

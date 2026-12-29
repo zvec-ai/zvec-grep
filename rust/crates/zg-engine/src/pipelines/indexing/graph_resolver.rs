@@ -119,8 +119,8 @@ enum ScopeConfigState {
     /// A config change, mid-sweep drift or read error requires requeuing
     /// this scope before its next sweep.
     Dirty,
-    /// External config paths consulted for this scope as of the last converged
-    /// sweep.
+    /// External config paths consulted by committed work, including a sweep
+    /// that reached its pass limit before converging.
     Tracked(BTreeMap<String, ConfigFingerprint>),
 }
 
@@ -484,9 +484,14 @@ pub(crate) fn resolve_pending(
         source_root: source_root.map(Path::to_path_buf),
         ..RuleCaches::default()
     };
-    // Clear any prior completion marker before sweeping so cancellation or
-    // failure mid-sweep always leaves the next pass aware it must resume.
-    store.clear_sweep_complete()?;
+    // Pages commit before their new config dependencies can be published.
+    // Keep the plan in memory and invalidate both records before the first
+    // writeback so an interrupted sweep rediscovers dependencies on retry.
+    if config_plan.is_some() {
+        store.requeue_languages_and_update_state(&[], CONFIG_DEPENDENCIES_KEY, None)?;
+    } else {
+        store.clear_sweep_complete()?;
+    }
     csharp::sync_project_layout(store, &snapshot, &mut caches, signal)?;
     let mut converged = false;
     for pass in 0..MAX_CONVERGENCE_PASSES {
@@ -502,34 +507,29 @@ pub(crate) fn resolve_pending(
             break;
         }
     }
-    if converged {
-        match config_plan.as_ref() {
-            Some(plan) => {
-                let merged = merge_config_dependencies(plan, &caches.config_deps, &snapshot);
-                let config_json = serialize_config_dependencies(&merged)?;
-                if merged
-                    .values()
-                    .any(|state| matches!(state, ScopeConfigState::Dirty))
-                {
-                    // Keep successful scopes' fingerprints across a read error
-                    // or mid-sweep drift. Leave `sweep_complete` cleared so
-                    // the next pass requeues the dirty scopes.
-                    store.requeue_languages_and_update_state(
-                        &[],
-                        CONFIG_DEPENDENCIES_KEY,
-                        Some(&config_json),
-                    )?;
-                } else {
-                    store.mark_sweep_complete_with_state(
-                        Some((CONFIG_DEPENDENCIES_KEY, Some(&config_json))),
-                        signal,
-                    )?;
-                }
-            }
-            None => {
-                store.mark_sweep_complete_with_state(None, signal)?;
-            }
+    if let Some(plan) = config_plan {
+        let merged = merge_config_dependencies(&plan, &caches.config_deps, &snapshot);
+        let config_json = serialize_config_dependencies(&merged)?;
+        let dirty = merged
+            .values()
+            .any(|state| matches!(state, ScopeConfigState::Dirty));
+        if converged && !dirty {
+            store.mark_sweep_complete_with_state(
+                Some((CONFIG_DEPENDENCIES_KEY, Some(&config_json))),
+                signal,
+            )?;
+        } else {
+            // Preserve successful scopes across read errors or mid-sweep drift.
+            // At the pass limit, save progress without marking completion so
+            // the next sweep resumes instead of requeuing the same work.
+            store.requeue_languages_and_update_state(
+                &[],
+                CONFIG_DEPENDENCIES_KEY,
+                Some(&config_json),
+            )?;
         }
+    } else if converged {
+        store.mark_sweep_complete_with_state(None, signal)?;
     }
     Ok(sweep)
 }

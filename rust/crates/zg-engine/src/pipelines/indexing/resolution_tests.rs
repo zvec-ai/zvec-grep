@@ -3005,6 +3005,13 @@ fn index_ts_alias_call(store: &IndexStore) -> (String, FileId, FileId) {
     (pending_call_owner(store, user, "run"), src_foo, other_foo)
 }
 
+fn assert_rebuilt_alias_targets_other(root: &std::path::Path) {
+    let rebuilt = open(&root.join("rebuilt"));
+    let (owner, _, other) = index_ts_alias_call(&rebuilt);
+    resolve_pending(&rebuilt, Some(root), None).expect("fresh rebuild");
+    assert_eq!(call_target_files(&rebuilt, &owner), vec![other]);
+}
+
 #[test]
 fn missing_config_dependencies_initialize_existing_calls_once() {
     use super::graph_resolver::needs_resolution_sweep;
@@ -3035,13 +3042,100 @@ fn missing_config_dependencies_initialize_existing_calls_once() {
     assert_eq!(call_target_files(&store, &owner), vec![other]);
     assert!(!needs_resolution_sweep(&store, source, None).expect("settled"));
 
-    let rebuilt = open(&root.path().join("rebuilt"));
-    let (rebuilt_owner, _, rebuilt_other) = index_ts_alias_call(&rebuilt);
-    resolve_pending(&rebuilt, source, None).expect("fresh rebuild");
+    assert_rebuilt_alias_targets_other(root.path());
+}
+
+#[test]
+fn interrupted_sweep_rediscovers_config_for_committed_calls() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("ts workspace");
+    let source = Some(root.path());
+    let index = root.path().join("index");
+    let store = open(&index);
+    resolve_pending(&store, source, None).expect("initial sweep");
     assert_eq!(
-        call_target_files(&rebuilt, &rebuilt_owner),
-        vec![rebuilt_other]
+        store
+            .resolver_state("config_dependencies")
+            .expect("state")
+            .as_deref(),
+        Some("{}")
     );
+
+    write_ts_alias(root.path(), "src/*");
+    let (owner, src, other) = index_ts_alias_call(&store);
+    store.requeue_stale_resolutions().expect("consume edits");
+    let db = rusqlite::Connection::open(crate::domain::IndexLayout::new(&index).graph_db_path())
+        .expect("graph db");
+    // Let the page commit its call, then abort the final marker transaction.
+    db.execute_batch(
+        "CREATE TRIGGER fail_completion BEFORE INSERT ON zg_resolver_state
+         WHEN NEW.key = 'sweep_complete'
+         BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END;",
+    )
+    .expect("inject failure");
+    resolve_pending(&store, source, None).expect_err("completion must fail");
+    assert_eq!(call_target_files(&store, &owner), vec![src]);
+    for key in ["sweep_complete", "config_dependencies"] {
+        assert!(store.resolver_state(key).expect("state").is_none(), "{key}");
+    }
+    db.execute_batch("DROP TRIGGER fail_completion")
+        .expect("allow completion");
+    drop(db);
+    drop(store);
+
+    write_ts_alias(root.path(), "other/*");
+    let store = open(&index);
+    assert!(needs_resolution_sweep(&store, source, None).expect("retry needed"));
+    resolve_pending(&store, source, None).expect("retry");
+    assert_eq!(call_target_files(&store, &owner), vec![other]);
+    assert!(!needs_resolution_sweep(&store, source, None).expect("settled"));
+
+    assert_rebuilt_alias_targets_other(root.path());
+    write_ts_alias(root.path(), "src/*");
+    assert!(needs_resolution_sweep(&store, source, None).expect("tracking restored"));
+}
+
+#[test]
+fn sweep_pass_limit_preserves_config_and_resumes_without_replaying_calls() {
+    use super::graph_resolver::needs_resolution_sweep;
+
+    let root = tempfile::tempdir().expect("workspace");
+    let source = Some(root.path());
+    let index = root.path().join("index");
+    let store = open(&index);
+    write_ts_alias(root.path(), "src/*");
+    let (owner, src, _) = index_ts_alias_call(&store);
+    index_source(&store, "helper.py", "def tick():\n    pass\n");
+    index_source(&store, "main.py", "def run():\n    tick()\n    missing()\n");
+    store
+        .clear_stale_resolutions()
+        .expect("clear build evidence");
+
+    // Keep one resolvable call and one deferred call in every pass so the
+    // sweep stops at its pass limit without touching the TypeScript call.
+    let db = rusqlite::Connection::open(crate::domain::IndexLayout::new(&index).graph_db_path())
+        .expect("graph db");
+    db.execute_batch(
+        "CREATE TRIGGER repeat_tick AFTER UPDATE OF status ON edges
+         WHEN NEW.status = 'resolved' AND NEW.reference_name = 'tick'
+         BEGIN
+           UPDATE edges SET status = 'pending', target = NULL, provenance = NULL WHERE id = NEW.id;
+         END;",
+    )
+    .expect("force more passes");
+    resolve_pending(&store, source, None).expect("bounded sweep");
+    assert_eq!(call_target_files(&store, &owner), vec![src]);
+    assert!(needs_resolution_sweep(&store, source, None).expect("still incomplete"));
+    db.execute_batch("DROP TRIGGER repeat_tick")
+        .expect("allow convergence");
+    drop(db);
+
+    let resumed = resolve_pending(&store, source, None).expect("resume");
+    assert_eq!(resumed.resolved, 1, "only tick should need resolution");
+    assert!(!needs_resolution_sweep(&store, source, None).expect("settled"));
+    write_ts_alias(root.path(), "other/*");
+    assert!(needs_resolution_sweep(&store, source, None).expect("alias tracked"));
 }
 
 #[test]
