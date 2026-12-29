@@ -14,7 +14,7 @@ pub(super) fn apply(scored: &mut [Scored], weight: f64) {
             .symbol_type
             .is_none_or(|kind| kind == SymbolType::Value)
             || code.symbol_name.is_none()
-            || (item.symbol_bonus == 0.0 && item.path_bonus == 0.0)
+            || (item.symbol_bonus == 0.0 && item.path_bonus == 0.0 && item.lexical_bonus < 0.08)
             || interval(&item.hit.entity.source_range()).is_none()
         {
             continue;
@@ -38,7 +38,7 @@ pub(super) fn apply(scored: &mut [Scored], weight: f64) {
         });
         let mut selected = Vec::<usize>::new();
         let mut names = HashSet::new();
-        for index in indices {
+        for &index in &indices {
             let Some(EntityMetadata::Code(code)) = scored[index].hit.entity.metadata() else {
                 continue;
             };
@@ -62,17 +62,24 @@ pub(super) fn apply(scored: &mut [Scored], weight: f64) {
         if selected.len() < 2 {
             continue;
         }
-        let best = selected[0];
-        let support = selected
+        let bases = selected
             .iter()
-            .skip(1)
             .map(|&i| scored[i].base.min(1.0))
-            .sum::<f64>()
-            / 2.0;
-        let bonus = weight * support * scored[best].roles.factor(scored[best].overrides);
-        scored[best].static_score += bonus;
-        scored[best].support_bonus = bonus;
-        scored[best].support_count = u32::try_from(selected.len() - 1).unwrap_or(2);
+            .collect::<Vec<_>>();
+        let peer_count = u32::try_from(selected.len() - 1).unwrap_or(2);
+        for (pos, &target) in selected.iter().enumerate() {
+            let support = bases
+                .iter()
+                .enumerate()
+                .filter(|&(other, _)| other != pos)
+                .map(|(_, &base)| base)
+                .sum::<f64>()
+                / 2.0;
+            let bonus = weight * support * scored[target].roles.factor(scored[target].overrides);
+            scored[target].static_score += bonus;
+            scored[target].support_bonus = bonus;
+            scored[target].support_count = peer_count;
+        }
     }
 }
 

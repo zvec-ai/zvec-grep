@@ -2376,12 +2376,15 @@ fn only_independent_anchored_functions_keep_their_scores() {
         (trace(1).file_count_at_selection, trace(1).diversity_factor),
         (1, 1.0)
     );
+    let field_index = ids.iter().position(|&id| id == "field");
     for (index, hit) in out.iter().enumerate().skip(3) {
         let r = trace(index);
         assert!(r.file_count_at_selection >= 2);
-        // Selecting `field` (Value) does not add an extra decay step to the
-        // following non-Value `unknown-range` function, which still loses its waiver.
-        let expected_decay_count = if hit.entity.id().as_str() == "unknown-range" {
+        // Selecting `field` (Value) earlier in the pass does not add an extra
+        // decay step to a following non-Value function, which still loses its waiver.
+        let expected_decay_count = if hit.entity.id().as_str() == "unknown-range"
+            && field_index.is_some_and(|p| p < index)
+        {
             r.file_count_at_selection - 1
         } else {
             r.file_count_at_selection
@@ -2552,6 +2555,231 @@ fn ranking_traces_default_omitted_evidence_fields() {
     assert_eq!(ranking.path_bonus, 0.0);
     assert_eq!(ranking.file_support_bonus, 0.0);
     assert_eq!(ranking.file_support_count, 0);
+}
+
+#[test]
+fn lexical_matcher_matches_inflections_and_weights_rare_terms_higher() {
+    let query = QueryFeatures::new("how does compressed cache handle ethereum headers");
+    let common_a = fixture_hit(
+        "common_a",
+        1,
+        "src/a.rs",
+        0.8,
+        1,
+        Content::Code("fn cache_entry() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "cache_entry", None)),
+    );
+    let common_b = fixture_hit(
+        "common_b",
+        2,
+        "src/b.rs",
+        0.8,
+        2,
+        Content::Code("fn caching_layer() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "caching_layer", None)),
+    );
+    let rare = fixture_hit(
+        "rare",
+        3,
+        "src/c.rs",
+        0.8,
+        3,
+        Content::Code("fn compress_ethereum_header() { /* cache */ }".into()),
+        Some(code(SymbolType::Function, "compress_ethereum_header", None)),
+    );
+    let bonuses = compute_lexical_bonuses(&[common_a, common_b, rare], &query, 0.28);
+    assert!(bonuses[2] > bonuses[0]);
+    assert!(bonuses[2] > bonuses[1]);
+    assert!(bonuses[1] > 0.0, "inflection caching<->cache must match");
+}
+
+#[test]
+fn lexical_bonus_is_halved_for_pure_fts_routes_relative_to_vector_and_hybrid() {
+    let query = "how does compressed cache handle ethereum headers";
+    let make_hits = || {
+        vec![
+            fixture_hit(
+                "other",
+                1,
+                "src/a.rs",
+                0.8,
+                1,
+                Content::Code("fn cache_entry() {}".into()),
+                Some(code(SymbolType::Function, "cache_entry", None)),
+            ),
+            fixture_hit(
+                "rare",
+                2,
+                "src/b.rs",
+                0.8,
+                2,
+                Content::Code("fn run() { compress_ethereum_header(); }".into()),
+                Some(code(SymbolType::Function, "run", None)),
+            ),
+        ]
+    };
+    let score_for = |routes: &[ResolvedSearchRoute]| {
+        let (_, scored) = score_code(
+            make_hits(),
+            routes,
+            &QueryFilter::default(),
+            1.0,
+            Policy::CURRENT,
+        );
+        scored
+            .into_iter()
+            .find(|item| item.hit.entity.id().as_str() == "rare")
+            .expect("rare hit")
+            .lexical_bonus
+    };
+    let fts = [ResolvedSearchRoute {
+        id: "fts".into(),
+        mode: ContextRouteMode::Fts,
+        query: query.into(),
+    }];
+    let vector = [ResolvedSearchRoute {
+        id: "vector".into(),
+        mode: ContextRouteMode::Vector,
+        query: query.into(),
+    }];
+    let hybrid = [fts[0].clone(), vector[0].clone()];
+
+    let fts_bonus = score_for(&fts);
+    let vector_bonus = score_for(&vector);
+    let hybrid_bonus = score_for(&hybrid);
+    assert!(fts_bonus > 0.0);
+    assert!((vector_bonus - 2.0 * fts_bonus).abs() < 1e-12);
+    assert!((hybrid_bonus - vector_bonus).abs() < 1e-12);
+}
+
+#[test]
+fn behavioral_queries_apply_value_prior_unless_requesting_values() {
+    let make_hits = || {
+        vec![
+            hit(
+                "val",
+                1,
+                "src/a.rs",
+                0.9,
+                1,
+                Some(code(SymbolType::Value, "alpha", None)),
+            ),
+            hit(
+                "func",
+                2,
+                "src/b.rs",
+                0.85,
+                2,
+                Some(code(SymbolType::Function, "beta", None)),
+            ),
+        ]
+    };
+    let behavioral = run(
+        "how retry backoff handles jitter",
+        make_hits(),
+        &QueryFilter::default(),
+        2,
+    );
+    assert_eq!(behavioral[0].entity.id().as_str(), "func");
+    let val_trace = behavioral[1]
+        .trace
+        .as_ref()
+        .and_then(|t| t.ranking.as_ref())
+        .expect("val trace");
+    assert!((val_trace.static_score - 0.9 * Policy::CURRENT.value_prior).abs() < 1e-12);
+
+    let explicit_constant = run(
+        "retry backoff jitter constant",
+        make_hits(),
+        &QueryFilter::default(),
+        2,
+    );
+    assert_eq!(explicit_constant[0].entity.id().as_str(), "val");
+}
+
+#[test]
+fn file_support_mutually_rewards_independent_peers_with_lexical_evidence() {
+    let make_fn = |id: &str, rank: usize, start: u64, body: &str| {
+        with_range(
+            fixture_hit(
+                id,
+                1,
+                "src/pipeline.rs",
+                0.8,
+                rank,
+                Content::Code(body.into()),
+                Some(code(SymbolType::Function, id, None)),
+            ),
+            start,
+            start + 40,
+        )
+    };
+    let hits = vec![
+        make_fn(
+            "first_op",
+            1,
+            0,
+            "fn first_op() { parse_header_checksum(); }",
+        ),
+        make_fn(
+            "second_op",
+            2,
+            100,
+            "fn second_op() { parse_header_checksum(); }",
+        ),
+        fixture_hit(
+            "noise",
+            2,
+            "src/other.rs",
+            0.8,
+            3,
+            Content::Code("fn unrelated() {}".into()),
+            Some(code(SymbolType::Function, "unrelated", None)),
+        ),
+    ];
+    let routes = [ResolvedSearchRoute {
+        id: "vector".into(),
+        mode: ContextRouteMode::Vector,
+        query: "how header checksum parsing works".into(),
+    }];
+    let (_, scored) = score_code(hits, &routes, &QueryFilter::default(), 1.0, Policy::CURRENT);
+    for id in ["first_op", "second_op"] {
+        let item = scored
+            .iter()
+            .find(|s| s.hit.entity.id().as_str() == id)
+            .expect("peer hit");
+        assert_eq!(item.symbol_bonus, 0.0);
+        assert_eq!(item.path_bonus, 0.0);
+        assert!(item.lexical_bonus >= 0.08);
+        assert_eq!(item.support_count, 1);
+        assert!(item.support_bonus > 0.0);
+    }
+}
+
+#[test]
+fn weak_name_tokens_match_inflections_and_share_half_budget_with_path() {
+    let query = QueryFeatures::new("how caching headers works");
+    let candidate = code(SymbolType::Function, "cache_entry", None);
+    let (kind, symbol_bonus, _) = query.symbol_bonus(&candidate);
+    assert_eq!(kind, "tokens");
+    assert!(symbol_bonus > 0.0);
+
+    let routes = [ResolvedSearchRoute {
+        id: "fts".into(),
+        mode: ContextRouteMode::Fts,
+        query: "how caching headers works".into(),
+    }];
+    let (_, scored) = score_code(
+        vec![hit("a", 1, "src/cache.rs", 0.8, 1, Some(candidate))],
+        &routes,
+        &QueryFilter::default(),
+        1.0,
+        Policy::CURRENT,
+    );
+    let expected_path = (Policy::CURRENT.path_weight * query.path_affinity("src/cache.rs")
+        - 0.5 * symbol_bonus)
+        .max(0.0);
+    assert!((scored[0].path_bonus - expected_path).abs() < 1e-12);
 }
 
 #[test]
