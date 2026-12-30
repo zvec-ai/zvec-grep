@@ -281,13 +281,17 @@ fn create_temporary(parent: &Path) -> io::Result<NamedTempFile> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn publish_after_rename_error(
-    error: rustix::io::Errno,
+fn publish_new(
     source: &Path,
     destination: &Path,
+    rename: impl FnOnce(&Path, &Path) -> rustix::io::Result<()>,
+    unlink: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     use rustix::io::Errno;
 
+    let Err(error) = rename(source, destination) else {
+        return Ok(());
+    };
     #[cfg(target_os = "macos")]
     let unsupported = matches!(error, Errno::NOTSUP | Errno::OPNOTSUPP);
     #[cfg(target_os = "linux")]
@@ -297,31 +301,30 @@ fn publish_after_rename_error(
     }
     // Some volumes lack exclusive rename. Linking publishes the complete file
     // atomically and still fails if another writer created the destination.
-    fs::hard_link(source, destination).map_err(hard_link_error)?;
-    fs::remove_file(source)
+    fs::hard_link(source, destination).map_err(|link| hard_link_error(error, &link))?;
+    // The destination is already published. Cleanup must not prevent parent sync.
+    let _ = unlink(source);
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn hard_link_error(error: io::Error) -> io::Error {
+fn hard_link_error(rename: rustix::io::Errno, link: &io::Error) -> io::Error {
     use rustix::io::Errno;
 
-    let Some(errno) = Errno::from_io_error(&error) else {
-        return error;
-    };
+    let errno = Errno::from_io_error(link);
     #[cfg(target_os = "macos")]
-    let unsupported = matches!(errno, Errno::NOTSUP | Errno::OPNOTSUPP);
+    let unsupported = matches!(errno, Some(Errno::NOTSUP | Errno::OPNOTSUPP));
     // Linux can also return EPERM when the filesystem lacks hard links.
     #[cfg(target_os = "linux")]
-    let unsupported = matches!(errno, Errno::OPNOTSUPP | Errno::NOSYS | Errno::PERM);
-    if !unsupported {
-        return error;
-    }
+    let unsupported = matches!(errno, Some(Errno::OPNOTSUPP | Errno::NOSYS | Errno::PERM));
+    let hint = if unsupported {
+        ". For workspace indexes, use --index-dir on a filesystem supporting exclusive rename or hard links"
+    } else {
+        ""
+    };
     io::Error::new(
-        error.kind(),
-        format!(
-            "atomic creation requires exclusive rename or hard links (hard link failed: {error}). \
-             For workspace indexes, use --index-dir on a filesystem supporting either operation"
-        ),
+        link.kind(),
+        format!("exclusive rename failed: {rename}, hard link failed: {link}{hint}"),
     )
 }
 
@@ -337,9 +340,12 @@ fn publish(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use rustix::fs::{CWD, RenameFlags, renameat_with};
-            let source = temporary.path();
-            renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
-                .or_else(|error| publish_after_rename_error(error, source, destination))
+            publish_new(
+                temporary.path(),
+                destination,
+                |from, to| renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE),
+                |path| fs::remove_file(path),
+            )
         }
         #[cfg(windows)]
         {
@@ -662,8 +668,16 @@ mod tests {
         let source = root.path().join("temporary");
         let destination = root.path().join("record");
         fs::write(&source, b"first").expect("prepare file");
-        let error = publish_after_rename_error(Errno::ACCESS, &source, &destination)
-            .expect_err("permission errors must propagate");
+        let publish_with_error = |errno| {
+            publish_new(
+                &source,
+                &destination,
+                |_, _| Err(errno),
+                |path| fs::remove_file(path),
+            )
+        };
+        let error =
+            publish_with_error(Errno::ACCESS).expect_err("permission errors must propagate");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_entries(root.path(), &["temporary"]);
 
@@ -671,14 +685,15 @@ mod tests {
         let unsupported = Errno::NOTSUP;
         #[cfg(target_os = "linux")]
         let unsupported = Errno::INVAL;
-        publish_after_rename_error(unsupported, &source, &destination).expect("publish file");
+        publish_with_error(unsupported).expect("publish file");
         assert_entries(root.path(), &["record"]);
 
         fs::write(&source, b"second").expect("prepare competing file");
         let assert_conflict = |errno| {
-            let error = publish_after_rename_error(errno, &source, &destination)
-                .expect_err("must not replace existing file");
+            let error = publish_with_error(errno).expect_err("must not replace existing file");
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert!(error.to_string().contains(&errno.to_string()));
+            assert!(error.to_string().contains("hard link failed"));
         };
         assert_conflict(Errno::OPNOTSUPP);
         #[cfg(target_os = "linux")]
@@ -689,19 +704,44 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn failed_unlink_does_not_fail_publication() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let source = root.path().join("temporary");
+        let destination = root.path().join("record");
+        fs::write(&source, b"contents").expect("prepare file");
+        let mut attempted = false;
+        publish_new(
+            &source,
+            &destination,
+            |_, _| Err(rustix::io::Errno::NOTSUP),
+            |_| {
+                attempted = true;
+                Err(io::ErrorKind::PermissionDenied.into())
+            },
+        )
+        .expect("hard link already published");
+        assert!(attempted);
+        assert_eq!(fs::read(&destination).expect("published file"), b"contents");
+        assert_entries(root.path(), &["record", "temporary"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn unavailable_hard_links_suggest_external_index_storage() {
         use rustix::io::Errno;
 
-        let error = hard_link_error(Errno::NOTSUP.into());
+        let error = hard_link_error(Errno::NOTSUP, &Errno::NOTSUP.into());
         assert!(error.to_string().contains("--index-dir"));
         #[cfg(target_os = "linux")]
         {
-            let error = hard_link_error(Errno::PERM.into());
+            let error = hard_link_error(Errno::INVAL, &Errno::PERM.into());
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert!(error.to_string().contains("--index-dir"));
         }
-        let error = hard_link_error(Errno::NOSPC.into());
-        assert_eq!(Errno::from_io_error(&error), Some(Errno::NOSPC));
+        let error = hard_link_error(Errno::NOTSUP, &Errno::NOSPC.into());
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(error.to_string().contains(&Errno::NOSPC.to_string()));
+        assert!(!error.to_string().contains("--index-dir"));
     }
 
     #[test]
