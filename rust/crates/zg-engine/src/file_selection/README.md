@@ -1,6 +1,8 @@
 # File selection
 
-Domain `GlobRule` defines an ordered path pattern using ripgrep's command-line glob semantics. `GlobMatcher` compiles a slice of these rules relative to a supplied root without filesystem access. Workspace scanning and indexed queries both resolve patterns against the workspace root.
+Domain `GlobRule` defines an ordered path pattern using ripgrep's command-line glob semantics. `GlobMatcher` compiles a slice of these rules relative to a supplied root without filesystem access.
+
+Workspace scanning and indexed queries both resolve patterns against the workspace root. On macOS, globs and ignore rules compare the NFC form of both pattern and candidate path, so names stored decomposed (NFD) by the filesystem still match the composed spelling users write; results keep the on-disk spelling. Other platforms compare unchanged.
 
 `Workspace.scan` owns `ScanRules`, defined alongside `Workspace` in `domain/workspace/mod.rs`. These rules contain included/excluded filename formats, globs, and hidden, ignore, nested-repository, symlink, depth, and size settings. Construction and deserialization validate the rules; callers read them through getters. Indexing and watcher registration consume this value, and the manifest persists it directly. API `ScanRulesUpdate` returns validated rules with only the supplied fields changed; explicit empty format lists clear their restrictions.
 

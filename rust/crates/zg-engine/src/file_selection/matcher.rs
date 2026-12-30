@@ -5,6 +5,7 @@ use ripgrep::ignore::{
     overrides::{Override, OverrideBuilder},
 };
 
+use super::{compose, compose_path};
 use crate::{EngineError, EngineResult, domain::GlobRule};
 
 const MAX_GLOB_RULES: usize = 1_024;
@@ -39,7 +40,7 @@ impl GlobMatcher {
                 .case_insensitive(rule.case_insensitive)
                 .map_err(|error| glob_error(&error))?;
             builder
-                .add(&rule.pattern)
+                .add(&compose(&rule.pattern))
                 .map_err(|error| glob_error(&error))?;
         }
         Ok(Self {
@@ -48,7 +49,9 @@ impl GlobMatcher {
     }
 
     pub(crate) fn path_match(&self, path: &Path, is_directory: bool) -> Match<()> {
-        self.paths.matched(path, is_directory).map(|_| ())
+        self.paths
+            .matched(compose_path(path).as_ref(), is_directory)
+            .map(|_| ())
     }
 
     pub(crate) fn matches_path(&self, relative: &Path) -> bool {

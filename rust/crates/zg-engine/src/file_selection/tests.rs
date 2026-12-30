@@ -847,3 +847,89 @@ async fn fixed_index_and_its_symlink_aliases_are_never_source_files() {
             .is_empty()
     );
 }
+
+#[cfg(target_os = "macos")]
+const COMPOSED_NAMES: [(&str, &str); 2] = [
+    ("caf\u{e9}", "cafe\u{301}"),
+    (
+        "\u{d55c}\u{ae00}",
+        "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+    ),
+];
+
+/// macOS stores some names decomposed (NFD) while `.gitignore` and `-g`
+/// spell them composed (NFC). Matching compares NFC on both sides and keeps
+/// the on-disk spelling in results.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn decomposed_names_match_composed_ignore_and_globs() {
+    for (composed, decomposed) in COMPOSED_NAMES {
+        let temporary = tempfile::tempdir().expect("workspace");
+        let root = temporary.path();
+        let nested = format!("{decomposed}/private.md");
+        let accented = format!("{decomposed}.md");
+        write(root, &nested, "probe");
+        write(root, &accented, "probe");
+        write(root, "keep.md", "probe");
+        let options = ScanRules::default();
+
+        write(root, ".gitignore", &format!("{composed}/\n{composed}.md\n"));
+        let policy = make_policy(root, &[], &options).expect("policy");
+        for excluded in [&nested, &accented] {
+            assert!(
+                !policy
+                    .includes_file(&root.join(excluded))
+                    .expect("ignored file"),
+                "{excluded}"
+            );
+        }
+        assert!(policy.includes_file(&root.join("keep.md")).expect("kept"));
+        let expected = vec![PathBuf::from("keep.md")];
+        assert_eq!(scan(root, &[], &options, vec![]).await, expected);
+
+        fs::remove_file(root.join(".gitignore")).expect("remove ignore file");
+        for exclude in [&composed, &decomposed] {
+            let rule = GlobRule {
+                pattern: format!("!{exclude}/**"),
+                case_insensitive: false,
+            };
+            let policy = make_policy(root, &[rule.clone()], &options).expect("policy");
+            assert!(
+                !policy
+                    .includes_file(&root.join(&nested))
+                    .expect("excluded file"),
+                "{rule:?}"
+            );
+            let mut expected = [PathBuf::from(accented.as_str()), PathBuf::from("keep.md")];
+            expected.sort();
+            assert_eq!(
+                scan(root, &[rule], &options, vec![]).await,
+                expected,
+                "{exclude}"
+            );
+            let rule = GlobRule {
+                pattern: format!("{exclude}/**"),
+                case_insensitive: false,
+            };
+            let matcher = GlobMatcher::new(root, &[rule.clone()]).expect("matcher");
+            assert!(matcher.matches_path(Path::new(&nested)), "{rule:?}");
+            assert!(!matcher.matches_path(Path::new("keep.md")), "{rule:?}");
+            assert_eq!(
+                scan(root, &[rule], &options, vec![]).await,
+                vec![PathBuf::from(nested.as_str())],
+                "{exclude}"
+            );
+        }
+        for pattern in [&composed, &decomposed] {
+            let matcher = GlobMatcher::new(
+                root,
+                &[GlobRule {
+                    pattern: format!("!{pattern}.md"),
+                    case_insensitive: false,
+                }],
+            )
+            .expect("matcher");
+            assert!(!matcher.matches_path(Path::new(&accented)), "{pattern}");
+        }
+    }
+}
