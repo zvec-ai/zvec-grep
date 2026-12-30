@@ -461,6 +461,13 @@ impl LanguageAdapter {
     fn should_index_entity(self, node: Node<'_>) -> bool {
         match self.kind {
             Language::Kotlin => kotlin::should_index(node),
+            // In `struct T;` the semicolon follows the specifier. In
+            // `struct T *p;` the same bodyless node only names the type of p.
+            Language::Cpp if bodyless_type_specifier(node) => {
+                std::iter::successors(node.next_sibling(), Node::next_sibling)
+                    .find(|sibling| !sibling.is_extra())
+                    .is_some_and(|token| token.kind() == ";" && !token.is_missing())
+            }
             // Only function-shaped declarations (`void f(int);`, in-class
             // member declarations, function-pointer variables) become
             // entities; plain variable declarations stay unindexed. A member
@@ -498,6 +505,9 @@ impl LanguageAdapter {
     /// shadow them in name-based binding, but a lone declaration is the only
     /// known location of its symbol and stays bindable.
     pub(super) fn is_declaration(self, node: Node<'_>, source: &[u8]) -> bool {
+        if self.kind == Language::Cpp && bodyless_type_specifier(node) {
+            return true;
+        }
         if self.kind == Language::CSharp && node.kind() == "method_declaration" {
             let mut cursor = node.walk();
             return node.child_by_field_name("body").is_none()
@@ -727,14 +737,22 @@ fn nested_type_specifier(node: Node<'_>) -> Option<Node<'_>> {
         return None;
     }
     let type_node = node.child_by_field_name("type")?;
-    if !matches!(
-        type_node.kind(),
-        "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier"
-    ) {
+    if !is_type_specifier(type_node) {
         return None;
     }
     type_node.child_by_field_name("body")?;
     Some(type_node)
+}
+
+fn is_type_specifier(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier"
+    )
+}
+
+fn bodyless_type_specifier(node: Node<'_>) -> bool {
+    is_type_specifier(node) && node.child_by_field_name("body").is_none()
 }
 
 pub(super) fn named_children(node: Node<'_>) -> Vec<Node<'_>> {

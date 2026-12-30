@@ -444,6 +444,72 @@ def B.flush; end
 }
 
 #[tokio::test]
+async fn find_definition_ranks_cpp_bodies_before_forward_declarations() -> TestResult {
+    let temporary = tempdir()?;
+    let root = temporary.path();
+    fs::write(
+        root.join("range.h"),
+        "namespace App {\nstruct CellAddress;\nstruct CellAddress { int row; };\n}\n",
+    )?;
+    fs::write(
+        root.join("forward.h"),
+        "namespace App { struct CellAddress; }\n",
+    )?;
+    let engine = ZvecGrep::new();
+    let server = EmbeddingServer::start()?;
+    let request = |pattern: &str, limit| DefinitionOptions {
+        root: Some(root.into()),
+        symbol: "App::CellAddress".into(),
+        globs: vec![pattern.into()],
+        limit: Some(limit),
+        ..DefinitionOptions::default()
+    };
+    for graph in [None, Some(false), Some(true)] {
+        if graph == Some(false) {
+            configure_remote_model(root, server.address)?;
+        }
+        if graph.is_some() {
+            engine
+                .index(IndexOptions {
+                    graph_indexing: graph,
+                    rebuild: true,
+                    ..index_options(root)
+                })
+                .await?;
+        }
+        let top = engine.find_definition(request("range.h", 1)).await?;
+        assert_eq!(top.indexed, graph.is_some());
+        assert!(top.truncated);
+        assert_eq!(top.matches[0].symbol.start_line, 3, "graph={graph:?}");
+        let all = engine.find_definition(request("*.h", 3)).await?;
+        let locations: Vec<_> = all
+            .matches
+            .iter()
+            .map(|m| {
+                assert_eq!(m.symbol.name, "App::CellAddress");
+                (
+                    m.symbol.file_path.as_path(),
+                    m.symbol.start_line,
+                    m.declaration,
+                )
+            })
+            .collect();
+        assert_eq!(
+            locations,
+            [
+                (Path::new("range.h"), 3, false),
+                (Path::new("forward.h"), 1, true),
+                (Path::new("range.h"), 2, true),
+            ]
+        );
+        let lone = engine.find_definition(request("forward.h", 1)).await?;
+        assert!(!lone.truncated);
+        assert!(lone.matches[0].declaration);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn find_definition_keeps_cpp_scopes_with_and_without_an_index() -> TestResult {
     let temporary = tempdir()?;
     let root = temporary.path();

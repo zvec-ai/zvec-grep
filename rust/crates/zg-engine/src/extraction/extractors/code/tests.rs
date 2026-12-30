@@ -1673,6 +1673,57 @@ fn empty_brace_initializer_queues_no_nameless_construction() {
 }
 
 #[test]
+fn cpp_forward_declarations_are_distinct_from_empty_bodies() {
+    for (kind, name) in [
+        ("class", "Widget"),
+        ("struct", "Record"),
+        ("union", "Value"),
+        ("enum class", "Color"),
+    ] {
+        let text = format!("{kind} {name} /* forward */;\n{kind} {name} {{}};\n");
+        let source = test_source(&[FileFormat::Cpp], "types.hpp", &text);
+        let fragments = extract(source, ChunkOptions::default()).expect("C++ extraction");
+        let flags: Vec<_> = fragments
+            .iter()
+            .filter_map(|item| {
+                let Some(EntityMetadata::Code(code)) = test_metadata(item) else {
+                    return None;
+                };
+                (code.symbol_name.as_deref() == Some(name)).then_some(code.is_declaration)
+            })
+            .collect();
+        assert_eq!(flags, [true, false], "{kind}");
+    }
+}
+
+#[test]
+fn cpp_type_uses_do_not_declare_the_return_or_variable_type() {
+    let source = test_source(
+        &[FileFormat::Cpp],
+        "uses.hpp",
+        concat!(
+            "struct User *user;\n",
+            "struct User getUser();\n",
+            "struct Holder { struct User *member; };\n",
+            "struct AppExport Address { int row; };\n",
+        ),
+    );
+    let fragments = extract(source, ChunkOptions::default()).expect("C++ extraction");
+    for (name, declaration) in [("getUser", true), ("Address", false)] {
+        let Some(EntityMetadata::Code(code)) = test_metadata(named(&fragments, name)) else {
+            panic!("missing metadata for {name}");
+        };
+        assert_eq!(code.is_declaration, declaration, "{name}");
+    }
+    assert!(fragments.iter().any(|item| matches!(
+        test_content(item), Content::Code(text) if text.contains("struct User *user")
+    )));
+    assert!(!fragments.iter().any(|item| matches!(
+        test_metadata(item), Some(EntityMetadata::Code(code)) if code.symbol_name.as_deref() == Some("User")
+    )));
+}
+
+#[test]
 fn recovery_declarator_binds_no_nameless_name() {
     // An export macro between `class` and the class name leaves the body's
     // statements in error recovery, and a call through a function pointer
