@@ -1,52 +1,39 @@
 //! Shared utilities.
+//!
+//! Text, encoding, hash and base64-byte helpers live in [`zg_code::utils`];
+//! filesystem helpers live in [`zg_store::utils`]. This module re-exports
+//! both and adds the image helpers owned by the full engine.
 
-pub(crate) mod base64_bytes;
-mod encoding;
-mod filesystem;
-mod hash;
+pub use zg_code::utils::base64_bytes;
 pub(crate) mod image;
-mod text;
 
 // Encoding.
-pub(crate) use encoding::DecodeFailure;
-pub(crate) use encoding::decode_index_text;
-pub(crate) use encoding::decode_text;
+pub(crate) use zg_code::utils::DecodeFailure;
+pub(crate) use zg_code::utils::decode_index_text;
+pub(crate) use zg_code::utils::decode_text;
 
 // Filesystem.
-pub(crate) use filesystem::atomic_write;
-pub(crate) use filesystem::directory_exists;
-pub(crate) use filesystem::ensure_directory;
-pub(crate) use filesystem::file_exists;
-pub(crate) use filesystem::reject_symlink;
-pub(crate) use filesystem::resolve_directory;
-pub(crate) use filesystem::sync_directory;
+pub(crate) use zg_store::utils::atomic_write;
+pub(crate) use zg_store::utils::current_username;
+pub(crate) use zg_store::utils::directory_exists;
+pub(crate) use zg_store::utils::ensure_directory;
+pub(crate) use zg_store::utils::file_exists;
+pub(crate) use zg_store::utils::reject_symlink;
+pub(crate) use zg_store::utils::resolve_directory;
+pub(crate) use zg_store::utils::sync_directory;
 
 // Hashes.
-pub(crate) use hash::sha256_hex;
-pub(crate) use hash::sha256_hex_parts;
-pub(crate) use hash::sha256_parts;
+pub(crate) use zg_code::utils::sha256_hex;
+#[cfg(test)]
+pub(crate) use zg_code::utils::sha256_hex_parts;
 
 // Text.
-pub(crate) use text::byte_offset_at_utf16_ceil;
-pub(crate) use text::byte_offset_at_utf16_floor;
-pub(crate) use text::collapse_whitespace;
-pub(crate) use text::line_byte_offsets;
-pub(crate) use text::map_text_range;
-pub(crate) use text::replace_nul_with_space;
-pub(crate) use text::slice_text;
-pub(crate) use text::take_utf16;
-pub(crate) use text::text_range_from_offsets;
-pub(crate) use text::utf16_len;
-
-pub(crate) fn current_username() -> Option<String> {
-    let names = if cfg!(windows) {
-        ["USERNAME", "USER"]
-    } else {
-        ["USER", "USERNAME"]
-    };
-    names.into_iter().find_map(|name| {
-        std::env::var(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    })
-}
+pub(crate) use zg_code::utils::byte_offset_at_utf16_ceil;
+pub(crate) use zg_code::utils::collapse_whitespace;
+pub(crate) use zg_code::utils::line_byte_offsets;
+pub(crate) use zg_code::utils::map_text_range;
+pub(crate) use zg_code::utils::replace_nul_with_space;
+pub(crate) use zg_code::utils::slice_text;
+pub(crate) use zg_code::utils::take_utf16;
+pub(crate) use zg_code::utils::text_range_from_offsets;
+pub(crate) use zg_code::utils::utf16_len;

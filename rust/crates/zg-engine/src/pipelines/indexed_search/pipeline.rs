@@ -1355,7 +1355,7 @@ mod tests {
     fn native_collection_coverage_obeys_filters_and_merges_by_metric() {
         use crate::storage::{
             IndexStore,
-            types::{IndexedFragment, WorkspaceIndexStorageOptions},
+            types::{IndexedFragment, StorageBackend, WorkspaceIndexStorageOptions},
         };
         let (fixture, _) = image_storage();
         for metric in [
@@ -1374,6 +1374,7 @@ mod tests {
                 .expect("descriptor")
                 .content_indexes();
             let store = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                backend: StorageBackend::Zvec,
                 fts: crate::domain::FtsConfig::default(),
                 graph_enabled: false,
                 storage_path: dir.path().join("index"),

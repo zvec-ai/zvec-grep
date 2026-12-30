@@ -5,7 +5,7 @@ use image::ImageFormat;
 use crate::{
     EngineError, EngineResult,
     domain::{FileFormat, ImageContent},
-    utils::image::{ImageError, decode_image},
+    utils::image::{ImageError, decode_image, image_error},
 };
 
 pub(crate) const MAX_IMAGE_BYTES: u64 = crate::utils::image::MAX_IMAGE_BYTES as u64;
@@ -49,7 +49,7 @@ fn check_image_file(metadata: std::io::Result<std::fs::Metadata>) -> EngineResul
             "query image must be a regular file",
         ));
     }
-    check_encoded_size(metadata.len())?;
+    check_encoded_size(metadata.len()).map_err(image_error)?;
     Ok(metadata.len())
 }
 
@@ -59,7 +59,7 @@ pub(crate) fn open_image(path: &Path) -> EngineResult<File> {
 }
 
 pub(crate) fn read_image(path: &Path) -> EngineResult<ImageContent> {
-    validate_image(read_image_bytes(open_image(path)?)?, None).map_err(Into::into)
+    validate_image(read_image_bytes(open_image(path)?)?, None).map_err(image_error)
 }
 
 pub(crate) fn read_image_bytes(file: File) -> EngineResult<Vec<u8>> {
@@ -68,7 +68,7 @@ pub(crate) fn read_image_bytes(file: File) -> EngineResult<Vec<u8>> {
     file.take(MAX_IMAGE_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|error| EngineError::from_io("read query image", &error))?;
-    check_encoded_size(data.len() as u64)?;
+    check_encoded_size(data.len() as u64).map_err(image_error)?;
     Ok(data)
 }
 
@@ -87,7 +87,7 @@ pub(crate) fn detected_format(data: &[u8]) -> EngineResult<FileFormat> {
 
 /// Validate bounded encoded content while preserving the original bytes.
 pub(crate) fn prepare_image(data: Vec<u8>, format: FileFormat) -> EngineResult<ImageContent> {
-    validate_image(data, Some(format)).map_err(Into::into)
+    validate_image(data, Some(format)).map_err(image_error)
 }
 
 pub(super) fn index_image(data: Vec<u8>) -> EngineResult<Option<ImageContent>> {

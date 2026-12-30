@@ -10,7 +10,9 @@ use super::{
 use crate::{
     EngineError, ErrorReport,
     api::index::result::SkippedFileReason,
-    domain::{FileCategory, FileFormat, ImageContent, SourcePath, model::ModelProgress},
+    domain::{
+        FileCategory, FileFormat, ImageContent, SourcePath, is_text_document, model::ModelProgress,
+    },
     models::{LayoutModelConfig, ModelRuntimeManager},
     utils::{DecodeFailure, decode_index_text},
 };
@@ -302,22 +304,6 @@ fn is_supported_image(format: FileFormat) -> bool {
     matches!(
         format,
         FileFormat::Jpeg | FileFormat::Png | FileFormat::Webp
-    )
-}
-
-fn is_text_document(format: FileFormat) -> bool {
-    matches!(
-        format,
-        FileFormat::AsciiDoc
-            | FileFormat::Eml
-            | FileFormat::Markdown
-            | FileFormat::Mhtml
-            | FileFormat::Org
-            | FileFormat::Rst
-            | FileFormat::Rtf
-            | FileFormat::Srt
-            | FileFormat::Text
-            | FileFormat::WebVtt
     )
 }
 

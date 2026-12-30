@@ -6840,6 +6840,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "zg-code"
+version = "0.3.1"
+dependencies = [
+ "base64 0.23.1",
+ "encoding_rs",
+ "hex",
+ "http",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2 0.11.0",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-c",
+ "tree-sitter-c-sharp",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-kotlin-ng",
+ "tree-sitter-php",
+ "tree-sitter-python",
+ "tree-sitter-ruby",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "unicode-segmentation",
+ "url",
+ "zg-engine-macros",
+ "zg-pattern",
+]
+
+[[package]]
 name = "zg-daemon"
 version = "0.3.1"
 dependencies = [
@@ -6940,12 +6972,15 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "windows-sys 0.61.2",
+ "zg-code",
  "zg-engine-macros",
+ "zg-graph",
  "zg-host-native",
  "zg-llama-native",
  "zg-ort-native",
  "zg-pattern",
  "zg-pdfium",
+ "zg-store",
  "zvec-rust",
 ]
 
@@ -6956,6 +6991,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "zg-graph"
+version = "0.3.1"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "zg-code",
 ]
 
 [[package]]
@@ -6976,9 +7024,13 @@ dependencies = [
 name = "zg-lite"
 version = "0.0.1"
 dependencies = [
+ "ripgrep",
  "serde_json",
  "tempfile",
+ "uuid",
+ "zg-code",
  "zg-pattern",
+ "zg-store",
 ]
 
 [[package]]
@@ -7026,6 +7078,38 @@ dependencies = [
  "liteparse-pdfium",
  "liteparse-pdfium-sys",
  "tempfile",
+]
+
+[[package]]
+name = "zg-store"
+version = "0.3.1"
+dependencies = [
+ "chacha20poly1305",
+ "dunce",
+ "getrandom 0.4.3",
+ "hex",
+ "jsonc-parser",
+ "ripgrep",
+ "roxmltree",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tree-sitter",
+ "tree-sitter-cpp",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "unicode-segmentation",
+ "uuid",
+ "zg-code",
+ "zg-graph",
+ "zg-pattern",
+ "zvec-rust",
 ]
 
 [[package]]

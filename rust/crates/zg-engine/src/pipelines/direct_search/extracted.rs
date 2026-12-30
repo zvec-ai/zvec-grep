@@ -18,7 +18,11 @@ use crate::{
         read_access::{ReadSource, acquire_read_source},
     },
     storage::{IndexStore, read_session::ReadSessionLease},
-    workspace::{find_nearest_workspace, lock::LockWait, manifest::read_workspace_manifest},
+    workspace::{
+        find_nearest_workspace,
+        lock::{LockWait, lock_wait},
+        manifest::read_workspace_manifest,
+    },
 };
 use std::{
     borrow::Cow,
@@ -116,7 +120,7 @@ pub(super) async fn search(
             .1
             .push(absolute);
     }
-    let wait = LockWait::new(request.signal.as_ref(), timeout_ms)?;
+    let wait = lock_wait(request.signal.as_ref(), timeout_ms)?;
     for (root, (layout, paths)) in workspaces {
         let mut found = match search_workspace(
             &root,

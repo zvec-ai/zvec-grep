@@ -9,6 +9,7 @@ use crate::{
     domain::{CollectionKind, Workspace, WorkspaceLayout},
     models::{EmbeddingCatalogEntry, get_embedding_model_catalog_entry},
     pipelines::indexing::{pipeline::PendingEmbeddings, service},
+    storage::InspectPublished,
     utils::{
         atomic_write, current_username, directory_exists, ensure_directory, file_exists,
         resolve_directory, sync_directory,
@@ -266,12 +267,9 @@ pub async fn preflight_query(
     if options.waits_for_refresh() {
         let root = resolve_directory(options.root.as_deref())?;
         if let Some((_, layout)) = find_nearest_workspace(&root)? {
-            crate::workspace::lock::LockWait::new(
-                options.signal.as_ref(),
-                options.lock_timeout_ms,
-            )?
-            .wait_for_writers(&layout)
-            .await?;
+            crate::workspace::lock::lock_wait(options.signal.as_ref(), options.lock_timeout_ms)?
+                .wait_for_writers(&layout)
+                .await?;
         }
     }
     let signal = options

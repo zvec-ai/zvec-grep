@@ -12,7 +12,7 @@ use crate::{
     },
     models::ModelRuntimeManager,
     pipelines::{indexed_search::service::context, indexing::service::WorkspaceIndexService},
-    storage::types::IndexedFragment,
+    storage::types::{IndexedFragment, StorageBackend},
     workspace::{
         CURRENT_INDEX_VERSION, lock::acquire_workspace_lock, manifest::write_workspace_manifest,
     },
@@ -125,6 +125,7 @@ fn write_unclosed_text(
     let lock = acquire_workspace_lock(layout, LockMode::Exclusive, "test.write")
         .expect("writer drains cache");
     let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+        backend: StorageBackend::Zvec,
         fts: crate::domain::FtsConfig::default(),
         graph_enabled: false,
         storage_path: storage_home.to_path_buf(),

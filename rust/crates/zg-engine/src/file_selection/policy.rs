@@ -7,10 +7,11 @@ use std::{
 };
 
 use ripgrep::ignore::{
-    self, Match,
+    Match,
     gitignore::{Gitignore, GitignoreBuilder},
 };
 use zg_host_native::{HostError, PathPolicy, RootSpec};
+use zg_store::indexing::scan::IGNORE_NAMES;
 
 use super::GlobMatcher;
 use crate::{
@@ -23,7 +24,6 @@ const MAX_IGNORE_RULES: usize = 16_384;
 const MAX_CACHED_IGNORE_FILES: usize = 4_096;
 const MAX_CACHED_IGNORE_BYTES: usize = 4 * 1_048_576;
 const MAX_CACHED_DIRECTORIES: usize = 4_096;
-const IGNORE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
 
 /// Workspace policy used while walking and registering filesystem watches.
 #[derive(Debug)]
@@ -74,20 +74,10 @@ impl ScanPolicy {
             .iter()
             .map(|path| control_alias(path))
             .collect::<Vec<_>>();
-        let mut defaults = GitignoreBuilder::new(root);
-        if let Discovery::Index { images } = discovery {
-            for name in DEFAULT_IGNORED_DIRECTORY_NAMES {
-                defaults
-                    .add_line(None, &format!("{name}/"))
-                    .map_err(|error| ignore_error(&error))?;
-            }
-            let image_exclusions = if images { &[][..] } else { &IMAGE_PATTERNS[..] };
-            for pattern in DEFAULT_IGNORED_FILE_PATTERNS.iter().chain(image_exclusions) {
-                defaults
-                    .add_line(None, pattern)
-                    .map_err(|error| ignore_error(&error))?;
-            }
-        }
+        let defaults = match discovery {
+            Discovery::CurrentSource => Gitignore::empty(),
+            Discovery::Index { images } => zg_store::indexing::scan::default_ignores(root, images)?,
+        };
         let control_paths = control_paths(root, options.use_default_ignores(), &ignore_files);
         let policy = Self {
             root: root.to_path_buf(),
@@ -95,7 +85,7 @@ impl ScanPolicy {
             options: options.clone(),
             ignore_files,
             matcher,
-            defaults: defaults.build().map_err(|error| ignore_error(&error))?,
+            defaults,
             control_paths: Mutex::new(control_paths),
             cache: Mutex::new(IgnoreCache::default()),
             repositories: Mutex::new(HashMap::new()),
@@ -572,69 +562,3 @@ fn control_paths(root: &Path, use_default_ignores: bool, ignore_files: &[PathBuf
     paths.dedup();
     paths
 }
-
-fn ignore_error(error: &ignore::Error) -> EngineError {
-    EngineError::invalid_argument(format!("invalid default ignore pattern: {error}"))
-}
-const DEFAULT_IGNORED_DIRECTORY_NAMES: [&str; 36] = [
-    "node_modules",
-    "vendor",
-    "thirdparty",
-    "third_party",
-    "external",
-    "deps",
-    "dist",
-    "build",
-    "out",
-    "target",
-    "coverage",
-    "generated",
-    "__pycache__",
-    "venv",
-    ".venv",
-    "env",
-    ".tox",
-    ".eggs",
-    "Pods",
-    ".next",
-    ".nuxt",
-    ".svelte-kit",
-    ".turbo",
-    ".vite",
-    ".parcel-cache",
-    ".cache",
-    ".gradle",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    "tmp",
-    "temp",
-    "logs",
-    "locale",
-    "locales",
-    "translations",
-];
-
-const DEFAULT_IGNORED_FILE_PATTERNS: [&str; 19] = [
-    "*.lock",
-    "*.lockb",
-    "*-lock.json",
-    "*-lock.yaml",
-    "npm-shrinkwrap.json",
-    "go.sum",
-    "*.resolved",
-    "*.po",
-    "*.pot",
-    "*.map",
-    "*.min.*",
-    "*.bundle.*",
-    "*.generated.*",
-    "*.gen.*",
-    "*.designer.*",
-    "*.pb.*",
-    "*_pb2.*",
-    "*.g.*",
-    "*.gif",
-];
-
-const IMAGE_PATTERNS: [&str; 4] = ["*.jpeg", "*.jpg", "*.png", "*.webp"];

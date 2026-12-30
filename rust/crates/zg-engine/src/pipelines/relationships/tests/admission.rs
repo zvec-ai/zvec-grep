@@ -297,6 +297,7 @@ async fn relationship_queries_never_borrow_unpublished_generations() {
         let storage_home = fixture.layout().staged_index_dir().to_path_buf();
         fs::create_dir_all(&storage_home).expect("rebuild directory");
         let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             fts: crate::domain::FtsConfig::default(),
             graph_enabled: false,
             storage_path: storage_home,

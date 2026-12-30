@@ -945,7 +945,7 @@ async fn direct_queries_skip_workspace_discovery_unless_checked() {
     };
     let clean = success(
         checked("kumquat", "off")
-            .env("RUST_LOG", "zg_engine::storage::store=debug")
+            .env("RUST_LOG", "zg_store::store=debug")
             .output()
             .expect("run direct query"),
     );

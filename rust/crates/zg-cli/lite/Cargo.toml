@@ -17,7 +17,13 @@ required-features = ["cli"]
 cli = []
 
 [dependencies]
+ripgrep.workspace = true
+uuid.workspace = true
+zg-code = { path = "../../zg-code" }
 zg-pattern = { path = "../../zg-engine/pattern" }
+# SQLite-only storage: the zvec feature stays off so the binary neither links
+# nor ships libzvec_c_api.
+zg-store = { path = "../../zg-store", default-features = false }
 
 [dev-dependencies]
 serde_json.workspace = true

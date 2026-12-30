@@ -38,7 +38,10 @@ use crate::{
         ModelError, ModelRuntimeLease, ModelRuntimeManager, ModelRuntimeRequest,
         resolve_index_concurrency,
     },
-    storage::{IndexStore, types::WorkspaceIndexStorageOptions},
+    storage::{
+        IndexStore, InspectPublished,
+        types::{StorageBackend, WorkspaceIndexStorageOptions},
+    },
     utils::{directory_exists, file_exists, resolve_directory},
     workspace::{
         CURRENT_INDEX_VERSION,
@@ -48,7 +51,7 @@ use crate::{
             cleanup_committed_build, commit_build, discard_build, drop_index_storage,
             prepare_build, recover_build, recover_build_for_rebuild,
         },
-        lock::{LockGuard, LockMode, LockWait},
+        lock::{LockGuard, LockMode, LockWait, lock_wait},
         manifest::{
             ManifestState, delete_workspace_manifest, inspect_workspace_manifest,
             read_workspace_manifest, write_workspace_manifest,
@@ -123,7 +126,7 @@ impl WorkspaceIndexService {
                 .map_err(|error| EngineError::from_io("create index directory", &error))?;
         }
         let home_lock = Arc::new(
-            LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?
+            lock_wait(options.signal.as_ref(), options.lock_timeout_ms)?
                 .acquire(
                     &requested_root,
                     &layout,
@@ -351,7 +354,7 @@ impl WorkspaceIndexService {
         let now = epoch_millis();
         let existing_default = existing.as_ref().is_some_and(Workspace::index_enabled)
             && layout.storage_dir() == requested_root.join(".zvec-grep");
-        let wait = LockWait::new(options.signal.as_ref(), options.lock_timeout_ms)?;
+        let wait = lock_wait(options.signal.as_ref(), options.lock_timeout_ms)?;
         let publication = crate::workspace::location::publish(
             &requested_root,
             &layout,
@@ -415,6 +418,7 @@ impl WorkspaceIndexService {
         };
         let descriptor = workspace.index().descriptor().expect("indexed workspace");
         let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+            backend: StorageBackend::Zvec,
             graph_enabled: descriptor.graph(),
             storage_path: storage_path.to_path_buf(),
             indexes: descriptor.content_indexes(),
@@ -670,7 +674,7 @@ impl WorkspaceIndexService {
                 WorkspaceIndexPolicy::Uninitialized,
             ));
         };
-        let _lock = LockWait::new(None, None)?
+        let _lock = lock_wait(None, None)?
             .acquire(&source_root, &layout, LockMode::Shared, "info")
             .await?;
         let workspace = match inspect_workspace_manifest(&source_root, &layout)? {
@@ -770,7 +774,7 @@ impl WorkspaceIndexService {
         {
             return Ok(false.into());
         }
-        let wait = LockWait::new(None, None)?;
+        let wait = lock_wait(None, None)?;
         loop {
             if directory_exists(layout.storage_dir())? {
                 let _lock = wait.acquire_write(&layout, "index.drop").await?;
@@ -3090,7 +3094,7 @@ mod tests {
                 .workspace_needs_refresh(
                     directory.path(),
                     &layout,
-                    &super::LockWait::new(None, None).expect("wait"),
+                    &super::lock_wait(None, None).expect("wait"),
                     None,
                 )
                 .await
@@ -3126,13 +3130,13 @@ mod tests {
         let signal = super::CancellationToken::new();
         signal.cancel();
         // Admission stays uncancelled so this exercises the scanner's token.
-        let wait = super::LockWait::new(None, None).expect("wait");
+        let wait = super::lock_wait(None, None).expect("wait");
         let error = service
             .workspace_needs_refresh(directory.path(), &layout, &wait, Some(signal))
             .await
             .expect_err("cancelled scan");
         assert_eq!(error.code(), crate::EngineError::CANCELLED);
-        let _writer = super::LockWait::new(None, Some(0))
+        let _writer = super::lock_wait(None, Some(0))
             .expect("immediate acquisition")
             .acquire(
                 directory.path(),
@@ -3590,6 +3594,7 @@ mod tests {
             },
             index::progress::IndexProgressReporter,
         };
+        use crate::workspace::lock::lock_wait;
         use crate::{
             domain::{
                 Content,
@@ -3602,11 +3607,11 @@ mod tests {
                 indexed_search::service::context,
                 indexing::pipeline::{IndexEmbeddingRuntime, IndexingContext, index_workspace},
             },
-            storage::{IndexStore, types::WorkspaceIndexStorageOptions},
-            workspace::{
-                lock::{LockMode, LockWait},
-                manifest::read_workspace_manifest,
+            storage::{
+                IndexStore,
+                types::{StorageBackend, WorkspaceIndexStorageOptions},
             },
+            workspace::{lock::LockMode, manifest::read_workspace_manifest},
         };
 
         #[derive(Default)]
@@ -3685,7 +3690,7 @@ mod tests {
             let query = context(&service, &models, &options, None, None);
             let writer = async {
                 scanner.entered.notified().await;
-                let _writer = LockWait::new(None, None)?
+                let _writer = lock_wait(None, None)?
                     .acquire(root, &layout, LockMode::Exclusive, "queued writer")
                     .await?;
                 scanner.release.notify_one();
@@ -3789,6 +3794,7 @@ mod tests {
             let descriptor = workspace.index().descriptor().expect("descriptor");
             let model_info = descriptor.default_embedding_model().clone();
             let storage = IndexStore::open(WorkspaceIndexStorageOptions::ReadWrite {
+                backend: StorageBackend::Zvec,
                 fts: descriptor.fts(),
                 graph_enabled: false,
                 storage_path: workspace.layout().index_dir().to_path_buf(),
@@ -3870,7 +3876,7 @@ mod tests {
                     workspace.scan().include_hidden(),
                     "incremental settings published"
                 );
-                let _next_writer = LockWait::new(None, Some(0))?
+                let _next_writer = lock_wait(None, Some(0))?
                     .acquire(root, &layout, LockMode::Exclusive, "after publication")
                     .await?;
                 status_scan.release.notify_one();
@@ -3991,7 +3997,7 @@ mod tests {
             .await
             .expect("initial index");
         let layout = WorkspaceLayout::new(directory.path()).expect("layout");
-        let writer = super::LockWait::new(None, None)
+        let writer = super::lock_wait(None, None)
             .expect("lock wait")
             .acquire(
                 directory.path(),
@@ -4949,7 +4955,7 @@ mod tests {
             .await
             .expect("ordinary status skips failed count");
         let layout = WorkspaceLayout::new(root).expect("layout");
-        let wait = super::LockWait::new(None, None).expect("lock wait");
+        let wait = super::lock_wait(None, None).expect("lock wait");
         assert!(
             !service
                 .workspace_needs_refresh(root, &layout, &wait, None)

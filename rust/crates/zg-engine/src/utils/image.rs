@@ -37,12 +37,11 @@ impl From<image::ImageError> for ImageError {
     }
 }
 
-impl From<ImageError> for EngineError {
-    fn from(error: ImageError) -> Self {
-        match error {
-            ImageError::TooLarge(message) => Self::invalid_argument(message),
-            ImageError::Other(error) => error,
-        }
+/// Local image pipeline failures; image crate limits map to argument errors.
+pub(crate) fn image_error(error: ImageError) -> EngineError {
+    match error {
+        ImageError::TooLarge(message) => EngineError::invalid_argument(message),
+        ImageError::Other(error) => error,
     }
 }
 

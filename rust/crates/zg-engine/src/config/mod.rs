@@ -1,6 +1,6 @@
 //! Shared per-user global configuration for CLI and resident execution.
 
-pub mod fts_languages;
+pub use zg_store::fts_languages;
 
 use crate::{
     EngineError,
@@ -14,24 +14,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zg_pattern::selection::{self, ConfigError};
+use zg_pattern::selection;
 
-impl From<ConfigError> for EngineError {
-    fn from(error: ConfigError) -> Self {
-        match error {
-            ConfigError::Io(error) => Self::internal(error.to_string()),
-            ConfigError::Invalid(message) => Self::invalid_argument(message),
-        }
-    }
-}
-
-/// Returns the per-user configuration path, independently of the daemon home.
-/// # Errors
-/// Returns an error when the user home cannot be resolved.
-pub fn global_config_path() -> Result<PathBuf, EngineError> {
-    selection::global_config_path()
-        .ok_or_else(|| EngineError::invalid_argument("Cannot determine user home directory"))
-}
+pub use zg_store::global_config_path;
 
 pub(crate) fn read() -> Result<Value, EngineError> {
     read_at(&global_config_path()?)
@@ -132,11 +117,11 @@ fn listen_from_config(config: &Value) -> Result<String, EngineError> {
 }
 
 pub(crate) fn read_at(path: &Path) -> Result<Value, EngineError> {
-    parse_global_config(&selection::read_config(path)?)
+    parse_global_config(&selection::read_config(path).map_err(EngineError::from)?)
 }
 
 fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
-    let fields = selection::config_fields(value)?;
+    let fields = selection::config_fields(value).map_err(EngineError::from)?;
     check_known_fields(
         fields,
         &[
@@ -172,7 +157,7 @@ fn parse_global_config(value: &Value) -> Result<Value, EngineError> {
             }
         }
     }
-    if let Some(storage) = selection::workspace_storage(fields)? {
+    if let Some(storage) = selection::workspace_storage(fields).map_err(EngineError::from)? {
         parsed.insert(
             "workspaceStorage".to_owned(),
             Value::Object(storage.clone()),

@@ -74,11 +74,12 @@ fn candidates_are_complete_and_distinct_without_loading_source_bodies() {
     // The candidate path only needs metadata, so a source body must not be decoded.
     store
         .write(|state| {
+            let table = zvec_entities(state.entities.as_ref());
             let mut docs = Entities::prepare(&source.entities[..1])?;
             docs[0]
                 .add_string("payload", "invalid canonical body")
                 .expect("replace body");
-            state.entities.write(&docs)
+            table.write(&docs)
         })
         .expect("poison unused body");
     let candidates = store

@@ -85,7 +85,7 @@ fn only_a_route_flag_selects_rg() -> Result<(), Box<dyn Error>> {
     fs::write(fixture.root.path().join("--rg"), "--rg\n")?;
     for args in [
         &["needle"][..],
-        &["--index"],
+        &["--status"],
         &["-e", "--rg"],
         &["--", "--rg"],
     ] {
@@ -294,5 +294,230 @@ fn revision_reads_committed_bytes_without_checkout() -> Result<(), Box<dyn Error
         assert!(zg_lite::pattern_search(&dir, query)?.is_empty());
     }
     assert_eq!(fs::read(file)?, b"needle changed\n");
+    Ok(())
+}
+
+#[test]
+fn find_definition_scans_source_files_without_an_index() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(
+        root.join("a.rs"),
+        "fn helper() {}\n\npub fn needle(count: usize) -> Vec<String> {\n    let items = Vec::new();\n    items\n}\n",
+    )?;
+    fs::create_dir(root.join("sub"))?;
+    fs::write(root.join("sub/b.rs"), "pub fn needle() -> u32 { 0 }\n")?;
+    fs::write(root.join("use.rs"), "fn main() { crate::needle(1); }\n")?;
+    let output = fixture.run(ZG, &["--find-definition", "needle"], 0);
+    assert_eq!(
+        String::from_utf8(output.stdout.clone())?.replace('\\', "/"),
+        "needle  a.rs:3-6\n  3 | pub fn needle(count: usize) -> Vec<String> {\n  4 |     let items = Vec::new();\n  5 |     items\n  6 | }\nneedle  sub/b.rs:1\n  1 | pub fn needle() -> u32 { 0 }\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let output = fixture.run(ZG, &["--find-definition", "needle", "-g", "!use.rs"], 0);
+    assert_eq!(
+        String::from_utf8(output.stdout)?.replace('\\', "/"),
+        "needle  a.rs:3-6\n  3 | pub fn needle(count: usize) -> Vec<String> {\n  4 |     let items = Vec::new();\n  5 |     items\n  6 | }\nneedle  sub/b.rs:1\n  1 | pub fn needle() -> u32 { 0 }\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn find_definition_runs_from_an_explicit_root() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
+    fs::create_dir(root.join("sub"))?;
+    let output = fixture.run_in(
+        &root.join("sub"),
+        ZG,
+        &["--find-definition", "needle", ".."],
+        0,
+    );
+    assert_eq!(
+        output.stdout,
+        b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn find_definition_validates_input_and_limits_results() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
+    fixture.run(ZG, &["--find-definition"], 2);
+    fixture.run(ZG, &["--find-definition", "Foo::"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "--limit", "0"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "--limit", "51"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "--bogus"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "--preview", "long"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "-g"], 2);
+    let empty = fixture.run(ZG, &["--find-definition", "absent"], 0);
+    assert_eq!(empty.stdout, b"No matches.\n");
+    assert!(empty.stderr.is_empty());
+    let one = fixture.run(
+        ZG,
+        &["--find-definition", "needle", "--limit", "1", "-g", "a.rs"],
+        0,
+    );
+    assert_eq!(
+        one.stdout,
+        b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n"
+    );
+    let signatures = fixture.run(ZG, &["--find-definition", "needle", "--preview=none"], 0);
+    let signatures = String::from_utf8(signatures.stdout)?;
+    assert!(signatures.starts_with("needle  a.rs:1\n"), "{signatures}");
+    assert!(!signatures.contains(" | "), "{signatures}");
+    let help = fixture.run(ZG, &["--find-definition", "--help"], 0);
+    assert!(String::from_utf8(help.stdout)?.starts_with("Usage:\n  zg --find-definition"));
+    Ok(())
+}
+
+#[test]
+fn find_definition_marks_omitted_matches_beyond_the_limit() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    for index in 0..12 {
+        fs::write(
+            root.join(format!("m{index:02}.rs")),
+            format!("fn needle() -> u32 {{ {index} }}\n"),
+        )?;
+    }
+    let output = fixture.run(ZG, &["--find-definition", "needle", "--preview", "none"], 0);
+    let stdout = String::from_utf8(output.stdout)?;
+    let headers = stdout
+        .lines()
+        .filter(|line| line.starts_with("needle  "))
+        .count();
+    assert_eq!(headers, 10, "{stdout}");
+    assert_eq!(
+        stdout.lines().last(),
+        Some("... more matches omitted; narrow the scope or globs")
+    );
+    assert!(output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
+fn index_builds_and_refreshes_a_workspace_index() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.md"), "hello world\n")?;
+    fs::write(
+        root.join("b.rs"),
+        "fn main() {\n    helper();\n}\n\nfn helper() -> u32 {\n    1\n}\n",
+    )?;
+    fs::create_dir(root.join("node_modules"))?;
+    fs::write(root.join("node_modules/pkg.js"), "ignored\n")?;
+
+    let build = fixture.run(ZG, &["--index"], 0);
+    let stdout = String::from_utf8(build.stdout.clone())?;
+    assert!(stdout.starts_with("indexed 2 files"), "{stdout}");
+    assert!(output_has_no_failures(&build));
+    let storage = root.join(".zvec-grep");
+    assert!(storage.join("manifest.json").is_file());
+    assert!(!storage.join("index/graph/graph.sqlite").exists());
+
+    // A refresh sees identical bytes as unchanged and keeps the layout.
+    let refresh = fixture.run(ZG, &["--index"], 0);
+    let stdout = String::from_utf8(refresh.stdout.clone())?;
+    assert!(
+        stdout.starts_with("indexed 0 files") && stdout.contains("2 unchanged"),
+        "{stdout}"
+    );
+    assert!(output_has_no_failures(&refresh));
+
+    // A graph rebuild replaces the index and adds the graph database.
+    let rebuild = fixture.run(ZG, &["--index", "--graph", "--rebuild"], 0);
+    assert!(String::from_utf8(rebuild.stdout.clone())?.starts_with("indexed 2 files"));
+    assert!(output_has_no_failures(&rebuild));
+    assert!(storage.join("index/graph/graph.sqlite").is_file());
+
+    // The graph switch is part of the index identity; only a rebuild can flip it.
+    let flipped = fixture.run(ZG, &["--index", "--no-graph"], 2);
+    assert!(String::from_utf8_lossy(&flipped.stderr).contains("incompatible"));
+    assert!(String::from_utf8_lossy(&flipped.stderr).contains("help: "));
+
+    // Unknown flags and extra roots are rejected.
+    fixture.run(ZG, &["--index", "--bogus"], 2);
+    fixture.run(ZG, &["--index", "a.md", "b.rs"], 2);
+
+    // A modified file is reindexed; a removed one leaves with the sweep.
+    fs::write(root.join("a.md"), "changed bytes\n")?;
+    fs::remove_file(root.join("b.rs"))?;
+    let update = fixture.run(ZG, &["--index"], 0);
+    let stdout = String::from_utf8(update.stdout.clone())?;
+    assert!(
+        stdout.starts_with("indexed 1 files") && stdout.contains("1 deleted"),
+        "{stdout}"
+    );
+    assert!(output_has_no_failures(&update));
+    Ok(())
+}
+
+fn output_has_no_failures(output: &Output) -> bool {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .all(|line| !line.starts_with("failed "))
+}
+
+#[test]
+fn callers_and_callees_read_the_graph_index() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(
+        root.join("b.rs"),
+        "fn main() {\n    helper();\n    other();\n}\n\nfn helper() -> u32 {\n    1\n}\n\nfn other() {\n    helper();\n}\n",
+    )?;
+
+    // A query before any index exists reports the missing index.
+    let missing = fixture.run(ZG, &["--callers", "helper"], 2);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("run `zg --index` first"));
+
+    // A non-graph index rejects relationship queries.
+    fixture.run(ZG, &["--index"], 0);
+    let no_graph = fixture.run(ZG, &["--callees", "main"], 2);
+    assert!(String::from_utf8_lossy(&no_graph.stderr).contains("graph support is disabled"));
+
+    // A graph rebuild makes call edges queryable.
+    fixture.run(ZG, &["--index", "--graph", "--rebuild"], 0);
+    let callers = fixture.run(ZG, &["--callers", "helper"], 0);
+    assert_eq!(
+        String::from_utf8(callers.stdout.clone())?.replace('\\', "/"),
+        concat!(
+            "helper  b.rs:6\n  Callers:\n",
+            "    main  b.rs:1\n      call at b.rs:2:5\n",
+            "    other  b.rs:10\n      call at b.rs:11:5\n",
+        )
+    );
+    assert!(callers.stderr.is_empty(), "{callers:?}");
+    let outgoing = fixture.run(ZG, &["--callees", "main"], 0);
+    assert_eq!(
+        String::from_utf8(outgoing.stdout.clone())?.replace('\\', "/"),
+        concat!(
+            "main  b.rs:1\n  Callees:\n",
+            "    helper  b.rs:6\n      call at b.rs:2:5\n",
+            "    other  b.rs:10\n      call at b.rs:3:5\n",
+        )
+    );
+
+    let limited = fixture.run(ZG, &["--callers", "helper", "--limit", "1"], 0);
+    let limited = String::from_utf8(limited.stdout.clone())?;
+    assert!(limited.contains("call at b.rs:2:5"), "{limited}");
+    assert!(limited.contains("... more call sites omitted"), "{limited}");
+    let absent = fixture.run(ZG, &["--callees", "absent"], 0);
+    assert_eq!(absent.stdout, b"No matches.\n");
+
+    // Validation follows the shared relationship rules.
+    fixture.run(ZG, &["--callers"], 2);
+    fixture.run(ZG, &["--callers", "name", "--limit", "0"], 2);
+    fixture.run(ZG, &["--callers", "name", "--limit", "51"], 2);
+    fixture.run(ZG, &["--callees", "name", "--bogus"], 2);
+
+    // A query from a subdirectory finds the workspace above it.
+    fs::create_dir(root.join("sub"))?;
+    let nested = fixture.run_in(&root.join("sub"), ZG, &["--callers", "helper"], 0);
+    assert!(String::from_utf8(nested.stdout.clone())?.starts_with("helper  b.rs:6"));
     Ok(())
 }

@@ -16,7 +16,7 @@ pub(crate) fn extract_without_graph(
     extractors::extract_text(source, options, false)
 }
 
-pub(super) fn test_source<'a>(
+pub(crate) fn test_source<'a>(
     formats: &'a [FileFormat],
     relative_path: &'a str,
     text: &'a str,
@@ -28,11 +28,11 @@ pub(super) fn test_source<'a>(
     }
 }
 
-pub(super) fn test_metadata(entity: &ExtractedEntity) -> Option<&EntityMetadata> {
+pub(crate) fn test_metadata(entity: &ExtractedEntity) -> Option<&EntityMetadata> {
     entity.metadata.as_ref()
 }
 
-pub(super) fn test_content(entity: &ExtractedEntity) -> Content {
+pub(crate) fn test_content(entity: &ExtractedEntity) -> Content {
     entity.content.clone()
 }
 

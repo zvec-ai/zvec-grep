@@ -110,8 +110,12 @@ On Windows, run `.\target\lite\zg.exe`. On a matching host, Lite runs
 standalone. [Git revision searches](rg-revisions.md) need Git on PATH only
 for commit-message searches and named references in reftable repositories.
 
-Lite does not start a daemon or load an index. It searches PDF bytes directly,
-even when a Full index contains extracted text.
+Lite does not start a daemon. Besides `zg --rg`, it offers `zg --index` to
+build or refresh a workspace index with the shared storage: full-text search
+bodies and, with `--graph`, the code call graph. `zg --callers` and
+`zg --callees` then read call edges from that graph index. Embedding vectors
+are not computed, so semantic search needs the Full engine; PDF bytes are
+still searched directly, even when an index contains extracted text.
 
 Both CLI packages name their binary `zg`. Build them separately and use the
 Lite profile to keep Full's executable intact. The Lite package enables its

@@ -8,11 +8,11 @@ use crate::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::plain_text::extract_plain_text_entities;
-use crate::extraction::{
+use crate::extraction::source_map::{SourceMap, TextSourceMap};
+use zg_code::extraction::{
     ChunkOptions, ExtractedEntity, chunk_options_for_metadata,
     chunking::{overlap_start, section_cut, text_fragments},
-    source_map::{SourceMap, TextSourceMap},
+    plain_text::extract_plain_text_entities,
 };
 
 const DEFAULT_MARKDOWN_CHUNK_CHARS: usize = 3_600;
@@ -725,7 +725,7 @@ mod tests {
         assert!(entities.len() > 1);
         assert_eq!(
             entities,
-            super::super::plain_text::extract(&text, options).expect("plain text")
+            zg_code::extraction::plain_text::extract(&text, options).expect("plain text")
         );
         assert!(entities.iter().all(|entity| entity.metadata.is_none()));
         assert_source_backed(&text, &entities);

@@ -378,7 +378,7 @@ async fn check_publication_recovery(home: &Path) {
         ..Default::default()
     };
     prepare_index(&mut options).expect("prepare");
-    let wait = LockWait::new(None, None).expect("wait");
+    let wait = lock_wait(None, None).expect("wait");
     let error = publish(&root, &layout, &options, false, &wait, || {
         assert_eq!(
             storage_dir(&root).expect("registration precedes publication"),

@@ -250,13 +250,13 @@ impl Catalog {
             }
 
             impl FileFormat {
-                pub(crate) const ALL: &[Self] = &[
+                pub const ALL: &[Self] = &[
                     Self::Unknown,
                     #(Self::#variants,)*
                 ];
 
                 /// Exact, case-sensitive suffixes, without a leading dot.
-                pub(crate) const fn extensions(self) -> &'static [&'static str] {
+                pub const fn extensions(self) -> &'static [&'static str] {
                     match self {
                         Self::Unknown => &[],
                         #(#extensions_by_format)*
@@ -264,14 +264,14 @@ impl Catalog {
                 }
 
                 /// Exact, case-sensitive basenames.
-                pub(crate) const fn file_names(self) -> &'static [&'static str] {
+                pub const fn file_names(self) -> &'static [&'static str] {
                     match self {
                         Self::Unknown => &[],
                         #(#names_by_format)*
                     }
                 }
 
-                pub(crate) const fn categories(self) -> &'static [FileCategory] {
+                pub const fn categories(self) -> &'static [FileCategory] {
                     match self {
                         Self::Unknown => &[FileCategory::Unknown],
                         #(#category_arms)*
