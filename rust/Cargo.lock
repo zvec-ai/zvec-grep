@@ -6937,6 +6937,7 @@ dependencies = [
  "tree-sitter-ruby",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-normalization",
  "unicode-segmentation",
  "uuid",
  "windows-sys 0.61.2",

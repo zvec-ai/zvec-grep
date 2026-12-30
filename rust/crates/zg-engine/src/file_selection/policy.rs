@@ -12,7 +12,7 @@ use ripgrep::ignore::{
 };
 use zg_host_native::{HostError, PathPolicy, RootSpec};
 
-use super::GlobMatcher;
+use super::{GlobMatcher, compose, compose_path};
 use crate::{
     EngineError, EngineResult,
     domain::{FileFormat, ScanRules},
@@ -74,7 +74,7 @@ impl ScanPolicy {
             .iter()
             .map(|path| control_alias(path))
             .collect::<Vec<_>>();
-        let mut defaults = GitignoreBuilder::new(root);
+        let mut defaults = GitignoreBuilder::new(compose_path(root).as_ref());
         if let Discovery::Index { images } = discovery {
             for name in DEFAULT_IGNORED_DIRECTORY_NAMES {
                 defaults
@@ -203,6 +203,9 @@ impl ScanPolicy {
 
     fn matches_rules(&self, absolute: &Path, directory: bool) -> Result<bool, HostError> {
         let relative = absolute.strip_prefix(&self.root).unwrap_or(absolute);
+        // Ignore matchers compare NFC paths and patterns on macOS; reported
+        // paths keep the on-disk spelling.
+        let composed = compose_path(absolute);
         if !directory
             && (!self.options.included_formats().is_empty()
                 || !self.options.excluded_formats().is_empty())
@@ -226,7 +229,7 @@ impl ScanPolicy {
         }
         for file in self.ignore_files.iter().rev() {
             let rules = self.rules(file, true)?;
-            match rules.matched(absolute, directory) {
+            match rules.matched(composed.as_ref(), directory) {
                 Match::Ignore(_) => return Ok(false),
                 Match::Whitelist(_) => return Ok(true),
                 Match::None => {}
@@ -242,7 +245,7 @@ impl ScanPolicy {
                 for name in IGNORE_NAMES.into_iter().rev() {
                     match self
                         .rules(&parent.join(name), false)?
-                        .matched(absolute, directory)
+                        .matched(composed.as_ref(), directory)
                     {
                         Match::Ignore(_) => return Ok(false),
                         Match::Whitelist(_) => return Ok(true),
@@ -250,7 +253,11 @@ impl ScanPolicy {
                     }
                 }
             }
-            if self.defaults.matched(absolute, directory).is_ignore() {
+            if self
+                .defaults
+                .matched(composed.as_ref(), directory)
+                .is_ignore()
+            {
                 return Ok(false);
             }
         }
@@ -337,7 +344,7 @@ impl ScanPolicy {
         } else {
             path.parent().unwrap_or(&self.root)
         };
-        let mut builder = GitignoreBuilder::new(base);
+        let mut builder = GitignoreBuilder::new(compose_path(base).as_ref());
         let mut source_bytes = 0;
         let mut exists = false;
         match File::open(path) {
@@ -363,7 +370,7 @@ impl ScanPolicy {
                 source_bytes = contents.len();
                 for line in contents.lines() {
                     builder
-                        .add_line(Some(path.to_path_buf()), line)
+                        .add_line(Some(path.to_path_buf()), &compose(line))
                         .map_err(|error| {
                             HostError::invalid_argument(format!(
                                 "invalid ignore rule in {}: {error}",
