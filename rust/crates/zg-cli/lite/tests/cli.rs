@@ -296,3 +296,188 @@ fn revision_reads_committed_bytes_without_checkout() -> Result<(), Box<dyn Error
     assert_eq!(fs::read(file)?, b"needle changed\n");
     Ok(())
 }
+
+#[test]
+fn top_level_help_reflects_the_code_feature() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let help = fixture.run(ZG, &["--help"], 0);
+    assert_eq!(
+        String::from_utf8(help.stdout)?.contains("--find-definition"),
+        cfg!(feature = "code")
+    );
+    #[cfg(not(feature = "code"))]
+    {
+        let output = fixture.run(ZG, &["--find-definition", "--help"], 2);
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8(output.stderr)?.contains("--find-definition"));
+        fs::write(fixture.root.path().join("source"), "--find-definition\n")?;
+        let rg = fixture.run(ZG, &["-e", "--find-definition", "--rg", "source"], 0);
+        assert_eq!(rg.stdout, b"--find-definition\n");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn find_definition_scans_source_files_without_an_index() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(
+        root.join("a.rs"),
+        "fn helper() {}\n\npub fn needle(count: usize) -> Vec<String> {\n    let items = Vec::new();\n    items\n}\n",
+    )?;
+    fs::create_dir(root.join("sub"))?;
+    fs::write(root.join("sub/b.rs"), "pub fn needle() -> u32 { 0 }\n")?;
+    fs::write(root.join("use.rs"), "fn main() { crate::needle(1); }\n")?;
+    let output = fixture.run(ZG, &["--find-definition", "needle"], 0);
+    assert_eq!(
+        String::from_utf8(output.stdout.clone())?.replace('\\', "/"),
+        "needle  a.rs:3-6\n  3 | pub fn needle(count: usize) -> Vec<String> {\n  4 |     let items = Vec::new();\n  5 |     items\n  6 | }\nneedle  sub/b.rs:1\n  1 | pub fn needle() -> u32 { 0 }\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let output = fixture.run(ZG, &["--find-definition", "needle", "-g", "!use.rs"], 0);
+    assert_eq!(
+        String::from_utf8(output.stdout)?.replace('\\', "/"),
+        "needle  a.rs:3-6\n  3 | pub fn needle(count: usize) -> Vec<String> {\n  4 |     let items = Vec::new();\n  5 |     items\n  6 | }\nneedle  sub/b.rs:1\n  1 | pub fn needle() -> u32 { 0 }\n"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn find_definition_runs_from_an_explicit_root() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
+    fs::create_dir(root.join("sub"))?;
+    let output = fixture.run_in(
+        &root.join("sub"),
+        ZG,
+        &["--find-definition", "needle", ".."],
+        0,
+    );
+    assert_eq!(
+        output.stdout,
+        b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn find_definition_validates_input_and_limits_results() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
+    fixture.run(ZG, &["--find-definition"], 2);
+    fixture.run(ZG, &["--find-definition", "Foo::"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "--limit", "0"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "--limit", "51"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "--bogus"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "--preview", "long"], 2);
+    fixture.run(ZG, &["--find-definition", "needle", "-g"], 2);
+    let empty = fixture.run(ZG, &["--find-definition", "absent"], 0);
+    assert_eq!(empty.stdout, b"No matches.\n");
+    assert!(empty.stderr.is_empty());
+    let one = fixture.run(
+        ZG,
+        &["--find-definition", "needle", "--limit", "1", "-g", "a.rs"],
+        0,
+    );
+    assert_eq!(
+        one.stdout,
+        b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n"
+    );
+    let signatures = fixture.run(ZG, &["--find-definition", "needle", "--preview=none"], 0);
+    let signatures = String::from_utf8(signatures.stdout)?;
+    assert!(signatures.starts_with("needle  a.rs:1\n"), "{signatures}");
+    assert!(!signatures.contains(" | "), "{signatures}");
+    let help = fixture.run(ZG, &["--find-definition", "--help"], 0);
+    assert!(String::from_utf8(help.stdout)?.starts_with("Usage:\n  zg --find-definition"));
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn find_definition_validates_globs() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
+    fs::write(root.join("b.txt"), "needle\n")?;
+    // The pattern compiler treats an empty glob or a lone "!" as a no-op;
+    // both fail before searching, as in the full CLI.
+    let empty = fixture.run(ZG, &["--find-definition", "needle", "-g", ""], 2);
+    assert_eq!(
+        String::from_utf8(empty.stderr)?,
+        "error: invalid glob \"\": expected a non-empty pattern of at most 4096 bytes\n"
+    );
+    let negation = fixture.run(ZG, &["--find-definition", "needle", "--iglob", "!"], 2);
+    assert_eq!(
+        String::from_utf8(negation.stderr)?,
+        "error: invalid glob \"!\": expected a non-empty pattern of at most 4096 bytes\n"
+    );
+    // A missing value must not swallow the next option.
+    let missing = fixture.run(
+        ZG,
+        &["--find-definition", "needle", "-g", "--preview=none"],
+        2,
+    );
+    assert_eq!(
+        String::from_utf8(missing.stderr)?,
+        "error: -g requires a value\n"
+    );
+    // An attached value filters like the separate form.
+    let output = fixture.run(ZG, &["--find-definition", "needle", "-g*.rs"], 0);
+    assert_eq!(
+        output.stdout,
+        b"needle  a.rs:1\n  1 | fn needle() -> u32 { 0 }\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn find_definition_requires_a_directory_root() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
+    // A file root previously searched nothing and exited 0 on a miss.
+    let file = fixture.run(ZG, &["--find-definition", "needle", "a.rs"], 2);
+    let message = String::from_utf8(file.stderr)?;
+    assert!(message.starts_with("error: path must be a directory: "));
+    assert!(message.trim_end().ends_with("a.rs"));
+    let missing = fixture.run(ZG, &["--find-definition", "needle", "absent"], 2);
+    let message = String::from_utf8(missing.stderr.clone())?;
+    assert!(
+        message.starts_with("error: resolve directory 'absent': "),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn find_definition_marks_omitted_matches_beyond_the_limit() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    for index in 0..12 {
+        fs::write(
+            root.join(format!("m{index:02}.rs")),
+            format!("fn needle() -> u32 {{ {index} }}\n"),
+        )?;
+    }
+    let output = fixture.run(ZG, &["--find-definition", "needle", "--preview", "none"], 0);
+    let stdout = String::from_utf8(output.stdout)?;
+    let headers = stdout
+        .lines()
+        .filter(|line| line.starts_with("needle  "))
+        .count();
+    assert_eq!(headers, 10, "{stdout}");
+    assert_eq!(
+        stdout.lines().last(),
+        Some("... more matches omitted; narrow the scope or globs")
+    );
+    assert!(output.stderr.is_empty());
+    Ok(())
+}

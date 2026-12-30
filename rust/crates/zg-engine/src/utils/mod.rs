@@ -1,16 +1,17 @@
 //! Shared utilities.
+//!
+//! Text, encoding, hash and base64-byte helpers live in [`zg_code::utils`];
+//! this module re-exports them and adds the filesystem and image helpers owned
+//! by the full engine.
 
-pub(crate) mod base64_bytes;
-mod encoding;
+pub use zg_code::utils::base64_bytes;
 mod filesystem;
-mod hash;
 pub(crate) mod image;
-mod text;
 
 // Encoding.
-pub(crate) use encoding::DecodeFailure;
-pub(crate) use encoding::decode_index_text;
-pub(crate) use encoding::decode_text;
+pub(crate) use zg_code::utils::DecodeFailure;
+pub(crate) use zg_code::utils::decode_index_text;
+pub(crate) use zg_code::utils::decode_text;
 
 // Filesystem.
 pub(crate) use filesystem::atomic_write;
@@ -22,21 +23,19 @@ pub(crate) use filesystem::resolve_directory;
 pub(crate) use filesystem::sync_directory;
 
 // Hashes.
-pub(crate) use hash::sha256_hex;
-pub(crate) use hash::sha256_hex_parts;
-pub(crate) use hash::sha256_parts;
+pub(crate) use zg_code::utils::sha256_hex;
+pub(crate) use zg_code::utils::sha256_hex_parts;
 
 // Text.
-pub(crate) use text::byte_offset_at_utf16_ceil;
-pub(crate) use text::byte_offset_at_utf16_floor;
-pub(crate) use text::collapse_whitespace;
-pub(crate) use text::line_byte_offsets;
-pub(crate) use text::map_text_range;
-pub(crate) use text::replace_nul_with_space;
-pub(crate) use text::slice_text;
-pub(crate) use text::take_utf16;
-pub(crate) use text::text_range_from_offsets;
-pub(crate) use text::utf16_len;
+pub(crate) use zg_code::utils::byte_offset_at_utf16_ceil;
+pub(crate) use zg_code::utils::collapse_whitespace;
+pub(crate) use zg_code::utils::line_byte_offsets;
+pub(crate) use zg_code::utils::map_text_range;
+pub(crate) use zg_code::utils::replace_nul_with_space;
+pub(crate) use zg_code::utils::slice_text;
+pub(crate) use zg_code::utils::take_utf16;
+pub(crate) use zg_code::utils::text_range_from_offsets;
+pub(crate) use zg_code::utils::utf16_len;
 
 pub(crate) fn current_username() -> Option<String> {
     let names = if cfg!(windows) {

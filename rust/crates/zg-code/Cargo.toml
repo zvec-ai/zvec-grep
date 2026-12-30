@@ -1,0 +1,40 @@
+[package]
+name = "zg-code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+encoding_rs = "0.8.35"
+base64 = "0.23.1"
+hex = "0.4.3"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+zg-engine-macros = { path = "../zg-engine/macros" }
+tree-sitter.workspace = true
+tree-sitter-c.workspace = true
+tree-sitter-c-sharp.workspace = true
+tree-sitter-cpp.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-java.workspace = true
+tree-sitter-php.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-kotlin-ng.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-ruby.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+unicode-segmentation = "1.13.3"
+# Error conversions for the shared pattern-search kernel.
+zg-pattern = { path = "../zg-engine/pattern" }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

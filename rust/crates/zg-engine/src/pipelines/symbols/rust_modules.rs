@@ -10,9 +10,11 @@ use tree_sitter::Parser;
 
 use crate::{
     EngineResult,
-    domain::{CodeMetadata, Content, EntityId, FileRecord, Language, SymbolType},
+    domain::{CodeMetadata, EntityId, FileRecord, Language, SymbolType},
     storage::ReadView,
 };
+
+pub(crate) use zg_code::find::{enclosing_module, file_module, is_crate_root};
 
 #[derive(Default)]
 pub(super) struct RustModules {
@@ -148,7 +150,7 @@ impl RustModules {
             .remove(&declaration.id);
         let mut external = false;
         if let Some(entity) = entity.filter(|entity| entity.file_id() == declaration.file.id())
-            && let Content::Code(text) = entity.content()
+            && let crate::domain::Content::Code(text) = entity.content()
             && text.trim_end().ends_with(';')
         {
             let mut parser = Parser::new();
@@ -175,34 +177,5 @@ impl RustModules {
         }
         self.external.insert(declaration.id.clone(), external);
         Ok(external)
-    }
-}
-
-pub(crate) fn is_crate_root(file: &Path) -> bool {
-    matches!(
-        file.file_name().and_then(|n| n.to_str()),
-        Some("lib.rs" | "main.rs")
-    )
-}
-
-pub(crate) fn file_module<'a>(metadata: &CodeMetadata, scope: &'a str) -> Option<&'a str> {
-    if metadata.language != Some(Language::Rust) || scope.is_empty() {
-        return None;
-    }
-    let scope = if scope == "crate" {
-        ""
-    } else {
-        scope.strip_prefix("crate::").unwrap_or(scope)
-    };
-    enclosing_module(scope, metadata.scope.as_deref().unwrap_or(""))
-}
-
-fn enclosing_module<'a>(scope: &'a str, lexical_scope: &str) -> Option<&'a str> {
-    if lexical_scope.is_empty() {
-        Some(scope)
-    } else if scope == lexical_scope {
-        Some("")
-    } else {
-        scope.strip_suffix(lexical_scope)?.strip_suffix("::")
     }
 }

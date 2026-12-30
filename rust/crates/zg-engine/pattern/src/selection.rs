@@ -12,6 +12,21 @@ use serde_json::{Map, Value, json};
 
 pub const HARD_IGNORED_DIRECTORIES: [&str; 2] = [".git", ".zvec-grep"];
 
+/// Compile ordered path overrides with ripgrep's glob semantics.
+///
+/// # Errors
+/// Returns an error if an override cannot be compiled.
+pub fn compile_globs<'a>(
+    root: &Path,
+    rules: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Result<ignore::overrides::Override, ignore::Error> {
+    let mut builder = ignore::overrides::OverrideBuilder::new(root);
+    for (pattern, case_insensitive) in rules {
+        builder.case_insensitive(case_insensitive)?.add(pattern)?;
+    }
+    builder.build()
+}
+
 /// Keep configuration I/O errors distinct from invalid user input in the engine.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

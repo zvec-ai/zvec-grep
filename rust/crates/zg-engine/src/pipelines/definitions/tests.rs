@@ -154,6 +154,39 @@ async fn unindexed_rust_module_checks_respect_parent_edits_and_scan_limits() {
 }
 
 #[tokio::test]
+async fn unindexed_definition_matches_the_shared_lookup_for_utf16_source()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = "fn caller() { needle(); }\nfn needle() {}\n";
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(source.encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(root.join("api.rs"), bytes)?;
+    fs::write(root.join("ignored.rs"), "fn needle() {}")?;
+    let request = DefinitionOptions {
+        root: Some(root.into()),
+        symbol: "needle".into(),
+        globs: vec!["*.rs".into(), "!ignored.rs".into()],
+        ..DefinitionOptions::default()
+    };
+    let shared =
+        zg_code::find::search_definitions(Some(root), &request.lookup_options(), None, || false)?;
+    let result = ZvecGrep::new().find_definition(request).await?;
+    assert_eq!(result, shared);
+    assert!(!result.indexed && !result.scan_incomplete);
+    let [definition] = result.matches.as_slice() else {
+        panic!("expected one definition, got {result:?}");
+    };
+    assert_eq!(definition.symbol.file_path, PathBuf::from("api.rs"));
+    assert_eq!(definition.symbol.start_line, 2);
+    assert_eq!(
+        definition.source,
+        Some(DefinitionSource::Complete("fn needle() {}".into()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unindexed_definitions_confirm_syntax_scope_and_ordered_globs() {
     let dir = tempfile::tempdir().expect("temporary workspace");
     let root = dir.path();

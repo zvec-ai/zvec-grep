@@ -115,11 +115,16 @@ even when a Full index contains extracted text.
 
 Both CLI packages name their binary `zg`. Build them separately and use the
 Lite profile to keep Full's executable intact. The Lite package enables its
-binary only with `--features cli`. For library-only use, omit the feature.
-Run its CLI tests in a separate target directory:
+binary only with `--features cli`. This builds a pure `--rg` CLI without
+`zg-code` or Tree-sitter. Use `--features cli,code` to include
+`--find-definition`, as in the published Lite package. For library-only use,
+omit `cli`.
+
+Run the CLI tests for both builds:
 
 ```sh
-cargo test --locked -p zg-lite -p zg-pattern --features zg-lite/cli --target-dir target/lite-tests
+cargo test --locked -p zg-lite --features cli --target-dir target/lite-tests
+cargo test --locked -p zg-lite --features cli,code --target-dir target/lite-tests
 ```
 
 ## Optional: build with CUDA

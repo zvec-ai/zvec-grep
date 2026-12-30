@@ -9,7 +9,6 @@ use crate::{
         symbols::storage::{SymbolRead, read_index},
     },
     storage::read_session::ReadSessionCache,
-    utils::resolve_directory,
 };
 
 pub(crate) async fn find_definition(
@@ -34,12 +33,10 @@ pub(crate) async fn find_definition(
         move |storage| indexed::search(storage, &request),
     )
     .await?;
-    let mut result = if let Some(result) = indexed {
-        result
+    if let Some(mut result) = indexed {
+        preview::apply_budget(&mut result.matches, options.preview);
+        Ok(result)
     } else {
-        let root = resolve_directory(options.root.as_deref())?;
-        unindexed::search(pattern, &root, options).await?
-    };
-    preview::apply_budget(&mut result.matches, options.preview);
-    Ok(result)
+        unindexed::search(pattern, options).await
+    }
 }

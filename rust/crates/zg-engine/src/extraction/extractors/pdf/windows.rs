@@ -6,10 +6,11 @@ use crate::{
     extraction::{
         ChunkOptions, ExtractedEntity, chunk_options_for_metadata,
         chunking::{overlap_start, text_fragments},
-        extractors::{markdown, plain_text::chunk_text},
+        extractors::markdown,
     },
     utils::line_byte_offsets,
 };
+use zg_code::extraction::plain_text::chunk_text;
 
 use super::PdfMarkdownSource;
 

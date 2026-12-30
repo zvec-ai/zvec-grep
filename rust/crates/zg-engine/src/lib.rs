@@ -8,7 +8,6 @@ pub mod api;
 pub mod authorization;
 pub mod config;
 mod domain;
-mod error;
 mod extraction;
 mod file_selection;
 mod models;
@@ -28,7 +27,7 @@ use api::{
     relationships::{Direction, GraphEdgeKind, RelationshipOptions, RelationshipResult},
 };
 
-pub use error::{EngineError, EngineResult, ErrorReport, ErrorSite};
+pub use zg_code::{EngineError, EngineResult, ErrorReport, ErrorSite};
 
 /// Process-level resource counts used by resident daemon diagnostics.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

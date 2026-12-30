@@ -102,14 +102,15 @@ jobs:
             --env CARGO_TARGET_DIR=/work-target --env VERSION \
             zvec-grep-release-builder bash -euo pipefail -c '
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.28"
-              cargo test --locked -p zg-pattern -p zg-lite --features zg-lite/cli
-              cargo build --locked -p zg-lite --features cli --profile lite --bin zg
+              cargo test --locked -p zg-pattern -p zg-lite --features zg-lite/cli,zg-lite/code
+              cargo build --locked -p zg-lite --features cli,code --profile lite --bin zg
               binary=/work-target/lite/zg
               python3 scripts/check-glibc.py "$binary" --max 2.28
               libraries="$(ldd "$binary")"
               echo "$libraries"
               [[ "$libraries" != *libpcre2* && "$libraries" != *"not found"* ]]
               test "$("$binary" --version)" = "$VERSION"
+              "$binary" --find-definition --help >/dev/null
             '
       - name: Pack the audited Linux binary
         run: node scripts/lite-release.mjs platform "$TARGET" "$RUNNER_TEMP/lite-build/lite/zg"
