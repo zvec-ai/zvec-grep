@@ -38,6 +38,10 @@ zg-code = { path = "../zg-code" }
 zg-graph = { path = "../zg-graph" }
 zg-pattern = { path = "../zg-engine/pattern" }
 
+# `zvec.rs` simplifies Windows verbatim prefixes before handing paths to zvec.
+[target.'cfg(target_os = "windows")'.dependencies]
+dunce = "1.0.5"
+
 [features]
 default = ["zvec"]
 zvec = ["dep:zvec-rust"]
