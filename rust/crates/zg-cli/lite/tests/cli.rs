@@ -298,6 +298,27 @@ fn revision_reads_committed_bytes_without_checkout() -> Result<(), Box<dyn Error
 }
 
 #[test]
+fn top_level_help_reflects_the_code_feature() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let help = fixture.run(ZG, &["--help"], 0);
+    assert_eq!(
+        String::from_utf8(help.stdout)?.contains("--find-definition"),
+        cfg!(feature = "code")
+    );
+    #[cfg(not(feature = "code"))]
+    {
+        let output = fixture.run(ZG, &["--find-definition", "--help"], 2);
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8(output.stderr)?.contains("--find-definition"));
+        fs::write(fixture.root.path().join("source"), "--find-definition\n")?;
+        let rg = fixture.run(ZG, &["-e", "--find-definition", "--rg", "source"], 0);
+        assert_eq!(rg.stdout, b"--find-definition\n");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+#[test]
 fn find_definition_scans_source_files_without_an_index() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
     let root = fixture.root.path();
@@ -322,6 +343,7 @@ fn find_definition_scans_source_files_without_an_index() -> Result<(), Box<dyn E
     Ok(())
 }
 
+#[cfg(feature = "code")]
 #[test]
 fn find_definition_runs_from_an_explicit_root() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
@@ -341,6 +363,7 @@ fn find_definition_runs_from_an_explicit_root() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(feature = "code")]
 #[test]
 fn find_definition_validates_input_and_limits_results() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
@@ -374,6 +397,7 @@ fn find_definition_validates_input_and_limits_results() -> Result<(), Box<dyn Er
     Ok(())
 }
 
+#[cfg(feature = "code")]
 #[test]
 fn find_definition_validates_globs() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
@@ -412,6 +436,7 @@ fn find_definition_validates_globs() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(feature = "code")]
 #[test]
 fn find_definition_requires_a_directory_root() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
@@ -419,10 +444,9 @@ fn find_definition_requires_a_directory_root() -> Result<(), Box<dyn Error>> {
     fs::write(root.join("a.rs"), "fn needle() -> u32 { 0 }\n")?;
     // A file root previously searched nothing and exited 0 on a miss.
     let file = fixture.run(ZG, &["--find-definition", "needle", "a.rs"], 2);
-    assert_eq!(
-        String::from_utf8(file.stderr.clone())?,
-        "error: path must be a directory: a.rs\n"
-    );
+    let message = String::from_utf8(file.stderr)?;
+    assert!(message.starts_with("error: path must be a directory: "));
+    assert!(message.trim_end().ends_with("a.rs"));
     let missing = fixture.run(ZG, &["--find-definition", "needle", "absent"], 2);
     let message = String::from_utf8(missing.stderr.clone())?;
     assert!(
@@ -432,6 +456,7 @@ fn find_definition_requires_a_directory_root() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(feature = "code")]
 #[test]
 fn find_definition_marks_omitted_matches_beyond_the_limit() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;

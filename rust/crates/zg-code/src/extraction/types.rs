@@ -54,8 +54,8 @@ pub struct ExtractedEntity {
 /// Searchable entities and an optional file-local code graph.
 ///
 /// Code extraction can collect edges while walking the syntax tree. Indexing
-/// assigns entity IDs and assembles the resulting partition into a
-/// [`crate::domain::graph::FileGraphResult`] for storage.
+/// assigns entity IDs and assembles the partition into bound graph records
+/// for storage.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtractionOutput {
     pub fragments: Vec<ExtractedEntity>,

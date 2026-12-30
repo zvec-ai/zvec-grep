@@ -3,16 +3,16 @@
 use std::{
     ffi::OsString,
     io::{self, Write},
-    path::{Path, PathBuf},
     process::ExitCode,
 };
 
+#[cfg(feature = "code")]
+use std::path::Path;
+
+#[cfg(feature = "code")]
 use zg_code::{
-    domain::{GlobRule, validate_globs},
-    find::{
-        self, DefinitionCandidate, DefinitionOptions, DefinitionPreview, DefinitionResult,
-        DefinitionSource, MAX_DEFINITION_LIMIT,
-    },
+    domain::GlobRule,
+    find::{self, DefinitionOptions, DefinitionPreview, DefinitionResult, DefinitionSource},
 };
 use zg_pattern::selection::StorageExclusions;
 pub use zg_pattern::{
@@ -20,13 +20,11 @@ pub use zg_pattern::{
     pattern_search,
 };
 
+#[cfg(not(feature = "code"))]
+const USAGE: &str = "Usage: zg --rg [OPTIONS] PATTERN [PATH ...]";
+#[cfg(feature = "code")]
 const USAGE: &str = "Usage: zg --rg [OPTIONS] PATTERN [PATH ...]
        zg --find-definition [OPTIONS] <symbol> [root]";
-
-/// Maximum length of a symbol query in characters, as in the full CLI.
-const MAX_SYMBOL_CHARS: usize = 1024;
-/// A use or import can precede the declaration in its own file.
-const MAX_HITS_PER_FILE: usize = 2;
 
 fn print_info(message: &str) -> ExitCode {
     match writeln!(io::stdout().lock(), "{message}") {
@@ -36,6 +34,7 @@ fn print_info(message: &str) -> ExitCode {
     }
 }
 
+#[cfg(feature = "code")]
 fn print_error(message: impl std::fmt::Display) -> ExitCode {
     let _ = writeln!(io::stderr().lock(), "error: {message}");
     ExitCode::from(2)
@@ -60,6 +59,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         if arg == "--" {
             break;
         }
+        #[cfg(feature = "code")]
         if arg == "--find-definition" {
             args.remove(i);
             return find_definition(&args);
@@ -74,10 +74,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Find exact symbol definitions by scanning source files, without an index.
-///
-/// The symbol search and definition scan reuse the kernels shared with the
-/// full engine's unindexed path, so results and previews stay equivalent.
+#[cfg(feature = "code")]
 /// Parsed `--find-definition` arguments, or a request for the help text.
 enum ParsedDefinition {
     Help,
@@ -90,6 +87,7 @@ enum ParsedDefinition {
     },
 }
 
+#[cfg(feature = "code")]
 fn find_definition(args: &[OsString]) -> ExitCode {
     let parsed = match parse_definition_args(args) {
         Ok(parsed) => parsed,
@@ -112,42 +110,17 @@ fn find_definition(args: &[OsString]) -> ExitCode {
     let Some(symbol) = symbol.to_str() else {
         return print_error("symbol must be valid UTF-8");
     };
-    let symbol = symbol.trim().to_owned();
-    if let Some(error) = validate_definition(&symbol, limit) {
-        return print_error(error);
-    }
-    if let Err(error) = validate_globs(&globs) {
-        return print_error(error);
-    }
-    let root = root.map_or_else(|| PathBuf::from("."), PathBuf::from);
-    // A file or missing root silently searched nothing; the full engine
-    // resolves the root as a directory before scanning.
-    match std::fs::metadata(&root) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return print_error(format!("path must be a directory: {}", root.display()));
-        }
-        Err(error) => {
-            return print_error(format!("resolve directory '{}': {error}", root.display()));
-        }
-    }
-    let query = candidate_query(&symbol, &globs);
-    let hits = match pattern_search(&root, query) {
-        Ok(hits) => hits,
-        Err(error) => return print_error(format!("{error:#}")),
-    };
-    let candidates = definition_candidates(&hits, &root);
     let options = DefinitionOptions {
-        symbol,
+        symbol: symbol.to_owned(),
         globs,
         limit,
         preview,
     };
-    let mut result = match find::scan(candidates, &root, &options, false, || false) {
+    let root = root.as_deref().map(Path::new);
+    let result = match find::search_definitions(root, &options, None, || false) {
         Ok(result) => result,
         Err(error) => return print_error(error),
     };
-    find::apply_budget(&mut result.matches, preview);
     match write_definitions(io::stdout().lock(), &result) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
@@ -155,6 +128,7 @@ fn find_definition(args: &[OsString]) -> ExitCode {
     }
 }
 
+#[cfg(feature = "code")]
 fn parse_definition_args(args: &[OsString]) -> Result<ParsedDefinition, String> {
     let mut symbol: Option<OsString> = None;
     let mut root: Option<OsString> = None;
@@ -242,6 +216,7 @@ fn parse_definition_args(args: &[OsString]) -> Result<ParsedDefinition, String> 
     })
 }
 
+#[cfg(feature = "code")]
 const DEFINITION_USAGE: &str = "Usage:
   zg --find-definition <symbol> [root] [-g GLOB] [--iglob GLOB] [--limit N]
                        [--preview none|short|full]
@@ -255,6 +230,7 @@ Preview: short (default) shares 24 lines and 3 KiB across up to two
 definitions. Use none for signatures only or full for complete entities
 within 16 KiB total.";
 
+#[cfg(feature = "code")]
 fn push_positional(
     arg: &OsString,
     symbol: &mut Option<OsString>,
@@ -273,24 +249,7 @@ fn push_positional(
     Ok(())
 }
 
-/// Validates the trimmed symbol and the result limit as in the full CLI.
-fn validate_definition(symbol: &str, limit: Option<usize>) -> Option<String> {
-    if symbol.is_empty() || symbol.chars().count() > MAX_SYMBOL_CHARS {
-        return Some(format!(
-            "symbol must contain between 1 and {MAX_SYMBOL_CHARS} characters"
-        ));
-    }
-    if symbol.ends_with("::") {
-        return Some("expected a symbol name after '::', e.g. 'Foo::bar'".into());
-    }
-    if limit.is_some_and(|value| !(1..=MAX_DEFINITION_LIMIT).contains(&value)) {
-        return Some(format!(
-            "definition limit must be between 1 and {MAX_DEFINITION_LIMIT}"
-        ));
-    }
-    None
-}
-
+#[cfg(feature = "code")]
 fn parse_preview(value: &str) -> Result<DefinitionPreview, String> {
     match value {
         "none" => Ok(DefinitionPreview::None),
@@ -301,6 +260,7 @@ fn parse_preview(value: &str) -> Result<DefinitionPreview, String> {
 }
 
 /// Parses one `--name=value` form of a find-definition option.
+#[cfg(feature = "code")]
 fn parse_definition_option(
     flag: &str,
     value: &str,
@@ -326,39 +286,8 @@ fn parse_definition_option(
     Ok(())
 }
 
-/// Builds the fixed-string candidate search for the symbol's final name.
-fn candidate_query(symbol: &str, globs: &[GlobRule]) -> PatternQuery {
-    let literal = find::split_symbol(symbol);
-    let dotted = find::dotted_symbol(symbol, &literal.0);
-    let name = &dotted.as_ref().unwrap_or(&literal).0;
-    let mut query = PatternQuery::new(name.clone());
-    query.options.search.case = CaseMode::Sensitive;
-    query.options.search.fixed_strings = true;
-    if name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        query.options.search.boundary = Some(BoundaryMode::Word);
-    }
-    query.options.globs = globs
-        .iter()
-        .map(|rule| (rule.pattern.clone(), rule.case_insensitive))
-        .collect();
-    // Cap the collection itself: a file of a million matching lines must
-    // not pile up in memory only to be truncated here.
-    query.max_hits_per_file = Some(MAX_HITS_PER_FILE);
-    query
-}
-
-/// Converts raw search hits into definition candidates.
-fn definition_candidates(hits: &[SearchHit], root: &Path) -> Vec<DefinitionCandidate> {
-    hits.iter()
-        .map(|hit| DefinitionCandidate {
-            absolute_path: root.join(&hit.path),
-            relative_path: hit.path.clone(),
-            content: String::from_utf8_lossy(&hit.content).into_owned(),
-        })
-        .collect()
-}
-
 /// Writes the plain-text definition report, mirroring the full CLI without color.
+#[cfg(feature = "code")]
 fn write_definitions(mut writer: impl Write, result: &DefinitionResult) -> io::Result<()> {
     if result.matches.is_empty() {
         writeln!(writer, "No matches.")?;
@@ -416,6 +345,7 @@ fn write_definitions(mut writer: impl Write, result: &DefinitionResult) -> io::R
     Ok(())
 }
 
+#[cfg(feature = "code")]
 fn clean(value: &str) -> String {
     value
         .chars()
@@ -423,6 +353,7 @@ fn clean(value: &str) -> String {
         .collect()
 }
 
+#[cfg(feature = "code")]
 fn signature_preview(signature: &str) -> String {
     const MAX_CHARS: usize = 512;
     let mut chars = signature.chars();

@@ -75,6 +75,38 @@ impl Default for PatternSearchService {
 }
 
 impl PatternSearchService {
+    async fn acquire(
+        &self,
+        signal: &tokio_util::sync::CancellationToken,
+    ) -> EngineResult<tokio::sync::OwnedSemaphorePermit> {
+        tokio::select! {
+            biased;
+            () = signal.cancelled() => Err(EngineError::cancelled("pattern search was cancelled")),
+            permit = Arc::clone(&self.search_slots).acquire_owned() => permit.map_err(|_| EngineError::internal("pattern search concurrency limiter closed unexpectedly")),
+        }
+    }
+
+    pub(crate) async fn run_source_lookup<T: Send + 'static>(
+        &self,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+        lookup: impl FnOnce(usize, tokio_util::sync::CancellationToken) -> EngineResult<T>
+        + Send
+        + 'static,
+    ) -> EngineResult<T> {
+        let signal = signal.map_or_else(
+            tokio_util::sync::CancellationToken::new,
+            tokio_util::sync::CancellationToken::child_token,
+        );
+        let _cancel_on_drop = signal.clone().drop_guard();
+        let slot = self.acquire(&signal).await?;
+        let threads = self.worker_threads;
+        run_blocking(move || {
+            let _slot = slot;
+            lookup(threads, signal)
+        })
+        .await
+    }
+
     pub(crate) async fn search(
         &self,
         root: &Path,
@@ -120,11 +152,7 @@ impl PatternSearchService {
         if signal.is_cancelled() {
             return Err(EngineError::cancelled("pattern search was cancelled"));
         }
-        let search_slot = tokio::select! {
-            biased;
-            () = signal.cancelled() => return Err(EngineError::cancelled("pattern search was cancelled")),
-            permit = Arc::clone(&self.search_slots).acquire_owned() => permit.map_err(|_| EngineError::internal("pattern search concurrency limiter closed unexpectedly"))?,
-        };
+        let search_slot = self.acquire(&signal).await?;
         let root = root.to_path_buf();
         request.signal = Some(signal);
         let threads = self.worker_threads;

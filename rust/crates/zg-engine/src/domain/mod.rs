@@ -1,9 +1,11 @@
 //! Shared domain types for source content, indexing, and search.
 //!
-//! Content, entity, glob, graph, metadata and source types live in
-//! [`zg_code::domain`]; this module re-exports them and adds the index, model,
-//! resolution and workspace types owned by the full engine.
+//! Re-exports source and extraction types from [`zg_code::domain`].
+//! The full engine owns index identities, file state and bound graph records.
 
+mod entity;
+mod file;
+mod graph;
 mod index;
 pub(crate) mod model;
 pub(crate) mod resolution;
@@ -13,16 +15,11 @@ mod workspace;
 pub use zg_code::domain::Content;
 pub use zg_code::domain::ContentKind;
 pub use zg_code::domain::ImageContent;
-pub(crate) use zg_code::domain::ImageSummary;
 
-// Entities.
-pub(crate) use zg_code::domain::Entity;
-/// Standalone images resolve through the file record. Only embedding inputs carry bytes.
-pub(crate) type IndexedEntity = Entity<ImageSummary>;
-pub(crate) use zg_code::domain::EntityFragment;
-pub(crate) use zg_code::domain::EntityId;
-pub(crate) use zg_code::domain::FragmentId;
-pub(crate) use zg_code::domain::content_has_value;
+// Indexed entities.
+pub(crate) use entity::{
+    Entity, EntityFragment, EntityId, FragmentId, ImageSummary, IndexedEntity, content_has_value,
+};
 
 // Glob rules.
 pub use zg_code::domain::{GlobRule, validate_globs};
@@ -47,15 +44,11 @@ pub use zg_code::domain::SymbolType;
 #[allow(unused_imports)]
 pub use zg_code::domain::Visibility;
 
-// Shared graph contracts for extraction and persistence.
+// Graph records and shared extraction vocabulary.
+pub(crate) use graph::{FileEdge, FileGraphNode, FileGraphResult, PendingRef, PendingRefStatus};
 pub use zg_code::domain::Direction;
 pub(crate) use zg_code::domain::EdgeProvenance;
-pub(crate) use zg_code::domain::FileEdge;
-pub(crate) use zg_code::domain::FileGraphNode;
-pub(crate) use zg_code::domain::FileGraphResult;
 pub use zg_code::domain::GraphEdgeKind;
-pub(crate) use zg_code::domain::PendingRef;
-pub(crate) use zg_code::domain::PendingRefStatus;
 pub(crate) use zg_code::domain::PreprocessorDirective;
 pub(crate) use zg_code::domain::PreprocessorKind;
 
@@ -64,15 +57,12 @@ pub(crate) use model::EmbeddingMetric;
 pub(crate) use model::EmbeddingModelInfo;
 
 // Sources.
+pub(crate) use file::{
+    DirectoryId, DirectoryRecord, FileId, FileIndexStatus, FileRecord, FileSnapshot,
+};
 pub(crate) use zg_code::domain::ByteRange;
-pub(crate) use zg_code::domain::DirectoryId;
-pub(crate) use zg_code::domain::DirectoryRecord;
 pub use zg_code::domain::FileCategory;
 pub use zg_code::domain::FileFormat;
-pub(crate) use zg_code::domain::FileId;
-pub(crate) use zg_code::domain::FileIndexStatus;
-pub(crate) use zg_code::domain::FileRecord;
-pub(crate) use zg_code::domain::FileSnapshot;
 pub use zg_code::domain::PdfRect;
 pub(crate) use zg_code::domain::Range;
 pub(crate) use zg_code::domain::SourcePath;

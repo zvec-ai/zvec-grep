@@ -2,7 +2,35 @@ use std::fmt;
 
 use crate::{EngineError, EngineResult};
 
-use super::path::SourcePath;
+use super::SourcePath;
+
+/// A directory relative to the workspace root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectoryRecord {
+    pub id: DirectoryId,
+    pub relative_path: SourcePath,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DirectoryId(u32);
+
+impl DirectoryId {
+    #[must_use]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for DirectoryId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
 
 /// A file relative to the workspace root.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -14,10 +42,6 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
-    /// Builds a file record with a consistent snapshot and index status.
-    ///
-    /// # Errors
-    /// Returns an invalid-argument error when the state combination is invalid.
     pub fn new(
         id: FileId,
         relative_path: SourcePath,
@@ -55,9 +79,6 @@ impl FileRecord {
     }
 
     /// Replaces the snapshot after validating it against the index status.
-    ///
-    /// # Errors
-    /// Returns an invalid-argument error when the state combination is invalid.
     pub fn set_snapshot(&mut self, snapshot: FileSnapshot) -> EngineResult<()> {
         Self::validate_state(&self.relative_path, &snapshot, &self.index_status)?;
 
@@ -66,9 +87,6 @@ impl FileRecord {
     }
 
     /// Replaces the index status after validating it against the snapshot.
-    ///
-    /// # Errors
-    /// Returns an invalid-argument error when the state combination is invalid.
     pub fn set_index_status(&mut self, index_status: FileIndexStatus) -> EngineResult<()> {
         Self::validate_state(&self.relative_path, &self.snapshot, &index_status)?;
 

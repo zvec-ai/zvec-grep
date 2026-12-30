@@ -1,10 +1,10 @@
 use crate::{EngineError, EngineResult};
 
-use super::{Content, EntityMetadata, FileId, PdfSourceMap, Range};
+use super::{Content, EntityMetadata, FileFormat, FileId, ImageContent, PdfSourceMap, Range};
 
 /// A logical search unit.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Entity<I = super::ImageContent> {
+pub struct Entity<I = ImageContent> {
     id: EntityId,
     file_id: FileId,
     /// Range within the original source.
@@ -17,11 +17,6 @@ pub struct Entity<I = super::ImageContent> {
 }
 
 impl<I> Entity<I> {
-    /// Builds a validated entity from content and fragments.
-    ///
-    /// # Errors
-    /// Returns an invalid-argument error when the content has no value, the
-    /// fragments are empty, or a fragment range does not fit the content.
     pub fn new(
         id: EntityId,
         file_id: FileId,
@@ -52,11 +47,6 @@ impl<I> Entity<I> {
         })
     }
 
-    /// Attaches a PDF source map to a text entity.
-    ///
-    /// # Errors
-    /// Returns an invalid-argument error when the content is not text or the
-    /// map does not match the entity text.
     pub fn with_source_map(
         mut self,
         map: Option<std::sync::Arc<PdfSourceMap>>,
@@ -127,12 +117,9 @@ impl<I> Entity<I> {
     }
 }
 
-// Shared with the full engine's storage tests, which compare loaded entities
-// against this summary projection.
-#[allow(dead_code)]
+#[cfg(test)]
 impl Entity {
-    #[must_use]
-    pub fn search_projection(&self) -> Entity<super::ImageSummary> {
+    pub fn search_projection(&self) -> IndexedEntity {
         Entity {
             id: self.id.clone(),
             file_id: self.file_id,
@@ -140,13 +127,25 @@ impl Entity {
             content: match &self.content {
                 Content::Text(text) => Content::Text(text.clone()),
                 Content::Code(code) => Content::Code(code.clone()),
-                Content::Image(image) => Content::Image(image.into()),
+                Content::Image(image) => Content::Image(ImageSummary {
+                    format: image.format(),
+                    byte_len: image.data().len(),
+                }),
             },
             source_map: self.source_map.clone(),
             metadata: self.metadata.clone(),
             fragments: self.fragments.clone(),
         }
     }
+}
+
+/// Standalone images resolve through the file record. Only embedding inputs carry bytes.
+pub type IndexedEntity = Entity<ImageSummary>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImageSummary {
+    pub format: FileFormat,
+    pub byte_len: usize,
 }
 
 /// A unit used by the underlying search engine during retrieval.
@@ -164,23 +163,16 @@ pub struct EntityId(String);
 
 impl EntityId {
     /// Derives the stable identity from file, content, and source range.
-    ///
-    /// # Errors
-    /// Returns an internal error when the source range cannot be serialized.
     pub fn new(file_id: FileId, content: &Content, source_range: &Range) -> EngineResult<Self> {
         let range = serde_json::to_vec(source_range).map_err(|error| {
             EngineError::internal(format!("serialize entity source range: {error}"))
         })?;
-        let fingerprint = content.fingerprint();
+        let fingerprint = content_fingerprint(content);
         let hash = crate::utils::sha256_hex_parts([fingerprint.as_slice(), range.as_slice()]);
         Ok(Self(format!("{:08x}{}", file_id.get(), &hash[..24])))
     }
 
     /// Derives the identity including a PDF source map's document offset.
-    ///
-    /// # Errors
-    /// Returns an error from [`EntityId::new`] or an invalid-argument error
-    /// when the map's text origin exceeds `u64`.
     pub fn new_with_source_map(
         file_id: FileId,
         content: &Content,
@@ -208,6 +200,16 @@ impl EntityId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+fn content_fingerprint(content: &Content) -> [u8; 32] {
+    use zg_code::utils::sha256_parts;
+
+    match content {
+        Content::Text(text) => sha256_parts([b"text", text.as_bytes()]),
+        Content::Code(code) => sha256_parts([b"code", code.as_bytes()]),
+        Content::Image(image) => sha256_parts([b"image", image.data()]),
     }
 }
 
@@ -260,5 +262,45 @@ pub fn content_has_value<I>(content: &Content<I>) -> bool {
     match content {
         Content::Text(text) | Content::Code(text) => !text.trim().is_empty(),
         Content::Image(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{PdfBlock, PdfSourcePart};
+
+    #[test]
+    fn identical_text_in_the_same_block_keeps_distinct_entity_ids() {
+        let text = "ab c";
+        let block = PdfBlock {
+            page: 1,
+            id: 1,
+            page_width: 612.0,
+            page_height: 792.0,
+            bbox: None,
+        };
+        let source = PdfSourceMap {
+            markdown_start: 100,
+            text_len: text.len(),
+            parts: vec![PdfSourcePart {
+                range: 0..text.len(),
+                block,
+            }],
+        };
+        let content = Content::Text(text.into());
+        let range = Range::Pdf(source.locate(0..source.text_len).expect("location").into());
+        let file = FileId::new(1);
+        let id = EntityId::new_with_source_map(file, &content, &range, Some(&source)).expect("id");
+        let mut other = source.clone();
+        other.markdown_start += source.text_len;
+        let other_id =
+            EntityId::new_with_source_map(file, &content, &range, Some(&other)).expect("other id");
+        assert_ne!(id, other_id);
+        assert_eq!(
+            id,
+            EntityId::new_with_source_map(file, &content, &range, Some(&source))
+                .expect("deterministic id")
+        );
     }
 }

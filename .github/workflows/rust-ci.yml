@@ -166,16 +166,26 @@ jobs:
       - name: Check the standalone dependency tree
         shell: bash
         run: |
-          cargo tree --locked --color never -p zg-lite --features cli -e normal,build --prefix none > dependencies.txt
-          if grep -E '^(zg-[^ ]+|zvec-rust|llama-cpp-2|ort|liteparse|tree-sitter|tokio) ' dependencies.txt |
-              grep -Ev '^zg-(code|engine-macros|lite|pattern) |^tree-sitter '; then
-            echo "::error::Full-only dependency found in zg-lite"
-            exit 1
-          fi
-      - name: Lint the Lite library and CLI
-        run: cargo clippy --locked -p zg-pattern -p zg-lite --features zg-lite/cli --all-targets --target-dir target/lite-tests -- -D warnings
-      - name: Test the Lite library and CLI
-        run: cargo test --locked -p zg-pattern -p zg-lite --features zg-lite/cli --target-dir target/lite-tests
+          for features in cli cli,code; do
+            cargo tree --locked --color never -p zg-lite --features "$features" -e normal,build --prefix none > dependencies.txt
+            allowed='^zg-(lite|pattern) '
+            if [[ "$features" == cli,code ]]; then
+              allowed+='|^zg-(code|engine-macros) |^tree-sitter(-[^ ]+)? '
+            fi
+            if grep -E '^(zg-[^ ]+|zvec-rust|llama-cpp-2|ort|liteparse|tree-sitter(-[^ ]+)?|tokio) ' dependencies.txt |
+                grep -Ev "$allowed"; then
+              echo "::error::Unexpected dependency in zg-lite ($features)"
+              exit 1
+            fi
+          done
+      - name: Lint and test both Lite builds
+        shell: bash
+        run: |
+          for features in cli cli,code; do
+            cargo clippy --locked -p zg-lite --features "$features" --all-targets --target-dir target/lite-tests -- -D warnings
+            cargo test --locked -p zg-lite --features "$features" --target-dir target/lite-tests
+          done
+          cargo test --locked -p zg-pattern -p zg-code --target-dir target/lite-tests
       - name: Build and run the standalone executable outside Cargo
         shell: bash
         run: |

@@ -2,7 +2,40 @@
 use std::{cmp::Ordering, path::Path};
 
 use super::symbols::SymbolDefinition;
-use crate::domain::{CodeMetadata, Range};
+use crate::{
+    EngineError, EngineResult,
+    domain::{CodeMetadata, GlobRule, Range, validate_globs},
+};
+
+/// Maximum length of a symbol query in characters.
+pub const MAX_SYMBOL_CHARS: usize = 1024;
+
+/// Validate a symbol and its ordered glob filters before selecting a query route.
+///
+/// # Errors
+/// Returns an invalid-argument error for a malformed symbol or glob.
+pub fn validate_symbol(symbol: &str, globs: &[GlobRule]) -> EngineResult<()> {
+    let symbol = symbol.trim();
+    if symbol.is_empty() || symbol.chars().count() > MAX_SYMBOL_CHARS {
+        return Err(EngineError::invalid_argument(format!(
+            "symbol must contain between 1 and {MAX_SYMBOL_CHARS} characters"
+        )));
+    }
+    if symbol.ends_with("::") {
+        return Err(EngineError::invalid_argument(
+            "expected a symbol name after '::', e.g. 'Foo::bar'",
+        ));
+    }
+    validate_globs(globs)?;
+    zg_pattern::selection::compile_globs(
+        Path::new(""),
+        globs
+            .iter()
+            .map(|glob| (glob.pattern.as_str(), glob.case_insensitive)),
+    )
+    .map_err(|error| EngineError::invalid_argument(format!("invalid file glob: {error}")))?;
+    Ok(())
+}
 
 #[must_use]
 pub fn split_symbol(symbol: &str) -> (String, Option<String>) {

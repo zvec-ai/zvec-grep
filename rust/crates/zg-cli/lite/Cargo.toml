@@ -15,9 +15,10 @@ required-features = ["cli"]
 
 [features]
 cli = []
+code = ["dep:zg-code"]
 
 [dependencies]
-zg-code = { path = "../../zg-code" }
+zg-code = { path = "../../zg-code", optional = true }
 zg-pattern = { path = "../../zg-engine/pattern" }
 
 [dev-dependencies]

@@ -49,36 +49,6 @@ impl<I> Content<I> {
     }
 }
 
-impl Content {
-    /// Returns a platform-independent SHA-256 fingerprint of the content kind and value.
-    #[must_use]
-    pub fn fingerprint(&self) -> [u8; 32] {
-        match self {
-            Self::Text(text) => crate::utils::sha256_parts([b"text", text.as_bytes()]),
-            Self::Code(text) => crate::utils::sha256_parts([b"code", text.as_bytes()]),
-            Self::Image(image) => image.fingerprint(),
-        }
-    }
-}
-
-// --- Image ---
-
-/// Image metadata retained alongside the source file ID and vector.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ImageSummary {
-    pub format: FileFormat,
-    pub byte_len: usize,
-}
-
-impl From<&ImageContent> for ImageSummary {
-    fn from(image: &ImageContent) -> Self {
-        Self {
-            format: image.format(),
-            byte_len: image.data().len(),
-        }
-    }
-}
-
 /// Stores a complete encoded image resource and its format.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ImageContent {
@@ -114,10 +84,6 @@ impl ImageContent {
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
-    }
-
-    fn fingerprint(&self) -> [u8; 32] {
-        crate::utils::sha256_parts([b"image", self.data.as_slice()])
     }
 }
 

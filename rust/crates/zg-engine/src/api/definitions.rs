@@ -2,7 +2,6 @@
 use std::path::PathBuf;
 
 pub use super::symbols::SymbolDefinition;
-use super::symbols::validate_symbol;
 pub use crate::domain::GlobRule;
 use serde::{Deserialize, Serialize};
 
@@ -38,16 +37,7 @@ impl DefinitionOptions {
     /// # Errors
     /// Returns an invalid-argument error for malformed symbols, globs or limits.
     pub fn validate(&self) -> crate::EngineResult<()> {
-        validate_symbol(&self.symbol, &self.globs)?;
-        if self
-            .limit
-            .is_some_and(|limit| !(1..=MAX_DEFINITION_LIMIT).contains(&limit))
-        {
-            return Err(crate::EngineError::invalid_argument(format!(
-                "definition limit must be between 1 and {MAX_DEFINITION_LIMIT}",
-            )));
-        }
-        Ok(())
+        self.lookup_options().validate()
     }
 
     /// The engine-independent options consumed by the shared source scan.

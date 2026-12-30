@@ -10,4 +10,4 @@ pub use cli::run_pattern_cli;
 pub use ripgrep::{
     BoundaryMode, CaseMode, SearchConfig, SearchOptions, WalkConfig, takes_separate_value,
 };
-pub use search::{PatternQuery, SearchHit, collect_files, pattern_search};
+pub use search::{PatternQuery, SearchHit, collect_files, pattern_search, search_source};

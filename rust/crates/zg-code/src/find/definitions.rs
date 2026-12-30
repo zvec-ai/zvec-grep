@@ -1,8 +1,6 @@
 //! Exact symbol lookup in source files, without an index or storage.
 //!
-//! This module owns the definition ranking rules and the on-demand source
-//! scan shared by the full engine and the standalone binary. Callers collect
-//! candidate files with the pattern-search kernel and pass them here.
+//! Full and Lite share candidate collection, ranking, and source-scan budgets.
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -13,7 +11,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    lookup::{compare_symbols, describe_symbol, dotted_symbol, lexical_scope, split_symbol},
+    lookup::{
+        compare_symbols, describe_symbol, dotted_symbol, lexical_scope, split_symbol,
+        validate_symbol,
+    },
     preview,
     rust_modules::{file_module, is_crate_root},
     symbols::SymbolDefinition,
@@ -44,10 +45,7 @@ pub enum DefinitionPreview {
     Full,
 }
 
-/// Locate exact symbols by parsing matching source files.
-///
-/// The full engine validates symbols and globs before calling this scan and
-/// adds runtime cancellation, workspace roots and lock timeouts around it.
+/// Shared lookup options for indexed and source-only definition queries.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefinitionOptions {
@@ -61,11 +59,47 @@ pub struct DefinitionOptions {
     pub preview: DefinitionPreview,
 }
 
-/// One candidate file from a pattern search, with a matching line as a hint.
-pub struct DefinitionCandidate {
-    pub absolute_path: PathBuf,
-    pub relative_path: PathBuf,
-    pub content: String,
+impl DefinitionOptions {
+    /// Validate options before opening a workspace or collecting candidates.
+    ///
+    /// # Errors
+    /// Returns an invalid-argument error for malformed symbols, globs or limits.
+    pub fn validate(&self) -> EngineResult<()> {
+        validate_symbol(&self.symbol, &self.globs)?;
+        if self
+            .limit
+            .is_some_and(|limit| !(1..=MAX_DEFINITION_LIMIT).contains(&limit))
+        {
+            return Err(EngineError::invalid_argument(format!(
+                "definition limit must be between 1 and {MAX_DEFINITION_LIMIT}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn resolve_definition_root(root: Option<&Path>) -> EngineResult<PathBuf> {
+    let path = match root {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_dir()
+            .map_err(|error| EngineError::from_io("resolve current directory", &error))?,
+    };
+    let root = path.canonicalize().map_err(|error| {
+        EngineError::from_io(format!("resolve directory '{}'", path.display()), &error)
+    })?;
+    if !root.is_dir() {
+        return Err(EngineError::invalid_argument(format!(
+            "path must be a directory: {}",
+            root.display()
+        )));
+    }
+    Ok(root)
+}
+
+struct DefinitionCandidate {
+    absolute_path: PathBuf,
+    relative_path: PathBuf,
+    content: String,
 }
 
 /// Source from the same entity as the reported location.
@@ -107,20 +141,67 @@ pub struct DefinitionResult {
 const MAX_FILES: usize = 128;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Scan candidate files for exact definitions of `options.symbol`.
-///
-/// `candidates` carries the matches of a fixed-string search for the symbol
-/// name, ordered by relative path and byte offset; `incomplete` marks scans
-/// whose candidate collection could not inspect every path.
+/// Find exact definitions under `root`, or under the current directory if omitted.
 ///
 /// # Errors
-/// Returns an error when reading a candidate file fails or the scan is cancelled.
-pub fn scan(
+/// Returns invalid input, filesystem, parsing or cancellation errors.
+pub fn search_definitions(
+    root: Option<&Path>,
+    options: &DefinitionOptions,
+    threads: Option<usize>,
+    cancelled: impl Fn() -> bool + Sync,
+) -> EngineResult<DefinitionResult> {
+    options.validate()?;
+    check_cancelled(&cancelled)?;
+    let root = resolve_definition_root(root)?;
+    let symbol = options.symbol.trim();
+    let literal = split_symbol(symbol);
+    let dotted = dotted_symbol(symbol, &literal.0);
+    let name = &dotted.as_ref().unwrap_or(&literal).0;
+    let mut query = zg_pattern::PatternQuery::new(name.clone());
+    query.options.search.case = zg_pattern::CaseMode::Sensitive;
+    query.options.search.fixed_strings = true;
+    if name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+        query.options.search.boundary = Some(zg_pattern::BoundaryMode::Word);
+    }
+    query.options.globs = options
+        .globs
+        .iter()
+        .map(|rule| (rule.pattern.clone(), rule.case_insensitive))
+        .collect();
+    if let Some(threads) = threads {
+        query.options.threads = threads;
+    }
+    // An import or a use can precede the definition in the same file.
+    query.max_hits_per_file = Some(2);
+    let hits =
+        zg_pattern::search_source(&root, query, &cancelled, |bytes| decode_text(bytes, true));
+    check_cancelled(&cancelled)?;
+    let candidates = hits
+        .map_err(|error| {
+            let message = format!("search source candidates: {error:#}");
+            error.downcast_ref::<std::io::Error>().map_or_else(
+                || EngineError::storage_failure(&message),
+                |source| EngineError::from_io("search source candidates", source),
+            )
+        })?
+        .into_iter()
+        .map(|hit| DefinitionCandidate {
+            absolute_path: root.join(&hit.path),
+            relative_path: hit.path,
+            content: String::from_utf8_lossy(&hit.content).into_owned(),
+        })
+        .collect();
+    let mut result = scan(candidates, &root, options, &cancelled)?;
+    preview::apply_budget(&mut result.matches, options.preview);
+    Ok(result)
+}
+
+fn scan(
     candidates: Vec<DefinitionCandidate>,
     root: &Path,
     options: &DefinitionOptions,
-    incomplete: bool,
-    cancelled: impl Fn() -> bool,
+    cancelled: &impl Fn() -> bool,
 ) -> EngineResult<DefinitionResult> {
     let symbol = options.symbol.trim().to_owned();
     let literal = split_symbol(&symbol);
@@ -128,7 +209,7 @@ pub fn scan(
     let mut files = candidates;
     let mut scan = SourceScan {
         root: root.to_owned(),
-        incomplete,
+        incomplete: false,
         visited: 0,
         bytes: Vec::new(),
         modules: HashMap::new(),
@@ -142,7 +223,7 @@ pub fn scan(
     let mut relative = Vec::new();
 
     for file in files {
-        check_cancelled(&cancelled)?;
+        check_cancelled(cancelled)?;
         if scan.visited == MAX_FILES {
             scan.incomplete = true;
             break;

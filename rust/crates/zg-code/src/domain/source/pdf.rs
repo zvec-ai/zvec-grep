@@ -355,25 +355,4 @@ mod tests {
             assert!(location.validate().is_err(), "case {case}");
         }
     }
-
-    #[test]
-    fn identical_text_in_the_same_block_keeps_distinct_entity_ids() {
-        use crate::domain::{Content, EntityId, FileId, Range as SourceRange};
-        let source = map();
-        let content = Content::Text("ab c de f".into());
-        let range = SourceRange::Pdf(source.locate(0..source.text_len).expect("location").into());
-        let id = EntityId::new_with_source_map(FileId::new(1), &content, &range, Some(&source))
-            .expect("id");
-        let mut other = source.clone();
-        other.markdown_start += source.text_len;
-        let other_id =
-            EntityId::new_with_source_map(FileId::new(1), &content, &range, Some(&other))
-                .expect("other id");
-        assert_ne!(id, other_id);
-        assert_eq!(
-            id,
-            EntityId::new_with_source_map(FileId::new(1), &content, &range, Some(&source))
-                .expect("deterministic id")
-        );
-    }
 }

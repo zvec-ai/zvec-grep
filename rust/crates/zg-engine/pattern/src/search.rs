@@ -1,8 +1,9 @@
 //! Typed pattern search. No CLI state, index, process logger or stdin probes.
 
 use std::{
+    borrow::Cow,
     fs::File,
-    io,
+    io::{self, BufRead, Read},
     ops::ControlFlow,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -10,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ripgrep::{
-    Input, Plan, Reporter, SearchOptions, SearchResult,
+    Input, Plan, Reporter, SearchOptions, SearchResult, SearchWorker,
     grep::{
         matcher::Matcher,
         searcher::{Searcher, sinks::Bytes},
@@ -97,6 +98,37 @@ impl Reporter for Lines {
 /// # Errors
 /// Returns invalid query, traversal, repository or file read errors.
 pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>> {
+    search(root, query, &|| false, None)
+}
+
+/// Collect hits from source files with cooperative cancellation and strict BOM decoding.
+///
+/// # Errors
+/// Returns invalid query, traversal, read or cancellation errors.
+pub fn search_source(
+    root: &Path,
+    mut query: PatternQuery,
+    cancelled: &(impl Fn() -> bool + Sync),
+    decode_bom: fn(&[u8]) -> Option<Cow<'_, str>>,
+) -> Result<Vec<SearchHit>> {
+    ensure!(
+        query.options.revision.is_none(),
+        "source search requires the working tree"
+    );
+    // The source reader handles BOM decoding itself; do not let rg reinterpret it.
+    query.options.raw = true;
+    search(root, query, cancelled, Some(decode_bom))
+}
+
+type BomDecoder = fn(&[u8]) -> Option<Cow<'_, str>>;
+
+fn search(
+    root: &Path,
+    query: PatternQuery,
+    cancelled: &(impl Fn() -> bool + Sync),
+    decode_bom: Option<BomDecoder>,
+) -> Result<Vec<SearchHit>> {
+    ensure!(!cancelled(), "pattern search was cancelled");
     let PatternQuery {
         patterns,
         max_hits_per_file,
@@ -150,6 +182,7 @@ pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>
         None,
         worker,
         |worker, entry, hits| -> Result<()> {
+            ensure!(!cancelled(), "pattern search was cancelled");
             if entry.file_type().is_some_and(|kind| kind.is_file())
                 && within_size_limit(entry, max_filesize)?
             {
@@ -163,7 +196,12 @@ pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>
                     Ok(name) => name,
                     Err(_) => path,
                 };
-                worker.search_reader(label, &mut file)?;
+                if let Some(decode) = decode_bom {
+                    search_bom_aware(worker, label, file, cancelled, decode)
+                } else {
+                    worker.search_reader(label, &mut file).map(|_| ())
+                }
+                .with_context(|| format!("failed to search {}", path.display()))?;
                 hits.append(&mut worker.printer().hits);
             }
             Ok(())
@@ -172,6 +210,50 @@ pub fn pattern_search(root: &Path, query: PatternQuery) -> Result<Vec<SearchHit>
     )?;
     matches.sort_by(|a, b| (&a.path, a.line_number).cmp(&(&b.path, b.line_number)));
     Ok(matches)
+}
+
+fn search_bom_aware(
+    worker: &mut SearchWorker<Lines>,
+    path: &Path,
+    file: File,
+    cancelled: &impl Fn() -> bool,
+    decode: BomDecoder,
+) -> io::Result<()> {
+    let mut reader = io::BufReader::new(CancellableReader {
+        reader: file,
+        cancelled,
+    });
+    let header = reader.fill_buf()?;
+    if header.starts_with(b"\xff\xfe")
+        || header.starts_with(b"\xfe\xff")
+        || header.starts_with(b"\0\0\xfe\xff")
+    {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        if let Some(text) = decode(&bytes) {
+            worker.search_bytes(path, text.as_bytes())?;
+        }
+    } else {
+        if header.starts_with(b"\xef\xbb\xbf") {
+            reader.consume(3);
+        }
+        worker.search_reader(path, &mut reader)?;
+    }
+    Ok(())
+}
+
+struct CancellableReader<'a, R, F> {
+    reader: R,
+    cancelled: &'a F,
+}
+
+impl<R: Read, F: Fn() -> bool> Read for CancellableReader<'_, R, F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("pattern search was cancelled"));
+        }
+        self.reader.read(buffer)
+    }
 }
 
 /// Use rg's per-thread workers for both structured result collectors.
